@@ -41,9 +41,15 @@ pub fn app_executable_path() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
-/// Renders the LaunchAgent plist XML for the given executable path.
-pub fn render_plist(executable: &str) -> String {
-    let escaped = executable.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Renders the LaunchAgent plist XML for the given executable path. `inspect_socket` is where the background Pim serves
+/// Rune's owner-only inspect socket, so `pim --snap-live` keeps working whenever background mode is on.
+pub fn render_plist(executable: &str, inspect_socket: &str) -> String {
+    let escaped = xml_escape(executable);
+    let socket = xml_escape(inspect_socket);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -55,6 +61,8 @@ pub fn render_plist(executable: &str) -> String {
   <array>
     <string>{escaped}</string>
     <string>--background</string>
+    <string>--inspect-socket</string>
+    <string>{socket}</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -93,7 +101,8 @@ pub fn install() -> Result<(), String> {
         if let Some(parent) = plist.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let xml = render_plist(&exe.to_string_lossy());
+        let socket = crate::snap::socket_path(&pim_client::config::config_dir());
+        let xml = render_plist(&exe.to_string_lossy(), &socket.to_string_lossy());
         std::fs::write(&plist, xml).map_err(|e| e.to_string())?;
         let domain = gui_domain();
         let target = format!("{domain}/{LAUNCH_AGENT_LABEL}");
@@ -133,10 +142,26 @@ mod tests {
 
     #[test]
     fn render_plist_includes_background_flag_and_crash_keepalive() {
-        let xml = render_plist("/Users/test/Applications/Pim.app/Contents/MacOS/pim");
+        let xml = render_plist("/Users/test/Applications/Pim.app/Contents/MacOS/pim", "/Users/test/.config/pim/inspect.sock");
         assert!(xml.contains("<string>dev.pim.native</string>"));
         assert!(xml.contains("<string>--background</string>"));
         assert!(xml.contains("<key>RunAtLoad</key>"));
         assert!(xml.contains("<key>SuccessfulExit</key>"));
+    }
+
+    #[test]
+    fn render_plist_points_the_inspect_socket_at_the_snap_live_path() {
+        let dir = std::path::Path::new("/Users/test/Library/Application Support/pim");
+        let socket = crate::snap::socket_path(dir);
+        let xml = render_plist("/Applications/Pim.app/Contents/MacOS/pim", &socket.to_string_lossy());
+        // `--inspect-socket` is followed by exactly the path `pim --snap-live` connects to.
+        let args: Vec<&str> = xml.lines().map(str::trim).filter_map(|l| l.strip_prefix("<string>")?.strip_suffix("</string>")).collect();
+        let at = args.iter().position(|a| *a == "--inspect-socket").expect("the plist passes --inspect-socket");
+        assert_eq!(args[at + 1], socket.to_string_lossy());
+        assert!(at > args.iter().position(|a| *a == "--background").unwrap(), "after the background flag");
+
+        // A path with XML metacharacters stays well-formed.
+        let odd = render_plist("/a&b/pim", "/tmp/<x>&y/inspect.sock");
+        assert!(odd.contains("/a&amp;b/pim") && odd.contains("/tmp/&lt;x&gt;&amp;y/inspect.sock"));
     }
 }

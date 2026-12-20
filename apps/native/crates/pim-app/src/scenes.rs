@@ -521,29 +521,38 @@ pub const SCENES: &[Scene] = &[
         s.status = LiveStatus::Offline;
         s.socket_up = false;
     }),
-    ("web-parity-chat", |s| {
+    ("tabs", |s| {
         open_chat(s, false);
-        s.sidebar_collapsed = false;
-        s.canvas_tabs.clear();
-        s.canvas_active = None;
-        s.tabs.active_tab_mut().canvas_open = false;
+        s.tabs.open_chat("c2");
+        s.tabs.open_page(PageKind::Files);
+        s.tabs.open_new_tab();
+        s.tabs.select_shortcut(1);
     }),
-    ("web-parity-chat-images", |s| {
-        chat_images(s);
-        s.sidebar_collapsed = false;
-        s.tabs.active_tab_mut().canvas_open = false;
+    ("unread-bell", |s| {
+        open_chat(s, false);
+        s.popover = Some(Popover::Unread);
     }),
-    ("web-parity-canvas-openui", |s| {
+    ("unread-bell-dark", |s| {
+        open_chat(s, false);
+        dark(s);
+        s.popover = Some(Popover::Unread);
+    }),
+    ("new-tab-agents", |s| {
+        signed_in(s);
+        s.popover = Some(Popover::NewTabAgent);
+    }),
+    ("canvas-pip", |s| {
         canvas_openui(s);
-        // add second tab to show multi-tab strip
         s.canvas_tabs = vec!["/workspace/trip.openui".into(), "/workspace/notes.md".into()];
         s.canvas_active = Some("/workspace/trip.openui".into());
-        // ensure both files are present
-        s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
     }),
-    ("web-parity-sidebar-collapsed", |s| {
+    ("canvas-pip-dark", |s| {
         canvas_openui(s);
-        s.sidebar_collapsed = true;
+        dark(s);
+    }),
+    ("canvas-pip-minimized", |s| {
+        canvas_openui(s);
+        s.pip.minimized = true;
         s.canvas_tabs = vec!["/workspace/trip.openui".into()];
         s.canvas_active = Some("/workspace/trip.openui".into());
     }),

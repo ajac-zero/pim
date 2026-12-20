@@ -1,11 +1,11 @@
 #![allow(dead_code)]
-//! Shared Apple macOS Sequoia UI primitives: bundled Lucide vector icons, circular agent avatars
-//! (image -> emoji -> initial fallback), user avatars, frosted surfaces, pills, hairlines, and
+//! Shared Apple macOS Liquid Glass UI primitives: bundled Lucide vector icons, circular agent avatars
+//! (image -> emoji -> initial fallback), user avatars, Liquid Glass surfaces, pills, hairlines, and
 //! fork branch connectors.
 
 use pim_client::model::Agent;
 use rune::tok::TextStyle;
-use rune::{BackdropBlur, Color, El, LineCap, Shape, SurfaceFit, canvas, col, el, row, text};
+use rune::{BackdropBlur, Color, El, LineCap, Shadow, Shape, SurfaceFit, canvas, col, el, row, text};
 
 pub use crate::icons::LucideIcon;
 use crate::images::{ImageCache, Slot, agent_icon_cache_key};
@@ -42,13 +42,44 @@ pub fn hairline_v(t: &Tokens) -> El {
     el().w(1.0).h_full().fill(t.border)
 }
 
-/// An elevated frosted Apple popover / floating card surface.
+/// Which Liquid Glass material a surface is cut from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Glass {
+    /// An inactive tab capsule or other small pill: barely-there frost.
+    Tab,
+    /// The active tab capsule: elevated, crisp white (Daylight) or dark glass (Obsidian).
+    TabActive,
+    /// Popovers, the palette and the PiP chat card: frosted, soft contact-hardening shadow.
+    Float,
+    /// The thick floating composer / prompt bar: the strongest tint and the tallest shadow.
+    Pill,
+}
+
+/// Cuts `el` from Liquid Glass: Rune's GPU backdrop blur behind a translucent tint, a specular rim that is brightest
+/// along the top edge (`border_gradient`), a one-pixel inner top highlight, and a contact-hardening drop shadow (a
+/// tight dark core under a wide soft ambient).
+pub fn glass(el: El, t: &Tokens, radius: f32, kind: Glass) -> El {
+    let (fill, blur, contact, ambient) = match kind {
+        Glass::Tab => (t.glass_tab, 16.0, (0.0, 0.0, 0.0), None),
+        Glass::TabActive => (t.tab_active, 18.0, (1.0, 4.0, 0.9), Some((6.0, 16.0, 0.5))),
+        Glass::Float => (t.glass, 28.0, (2.0, 6.0, 0.7), Some((14.0, 36.0, 0.9))),
+        Glass::Pill => (t.glass_strong, 30.0, (2.0, 6.0, 0.7), Some((16.0, 40.0, 1.0))),
+    };
+    let top_glow = Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: if t.dark { Color::WHITE.alpha(0.10) } else { Color::WHITE.alpha(0.9) }, inset: true };
+    let mut out = el.radius(radius).continuous_corners().backdrop_blur(BackdropBlur::new(blur).saturate(1.6)).fill(fill);
+    out = if kind == Glass::Tab { out.border(1.0, t.rim_bottom) } else { out.border_gradient(1.0, t.rim_top, t.rim_bottom).box_shadow(top_glow) };
+    if contact.2 > 0.0 {
+        out = out.shadow(contact.0, contact.1, t.shadow_color.alpha(t.shadow_color.a * contact.2));
+    }
+    if let Some((y, b, k)) = ambient {
+        out = out.shadow(y, b, t.shadow_color.alpha(t.shadow_color.a * k));
+    }
+    out
+}
+
+/// An elevated Liquid Glass popover / floating card surface (a column).
 pub fn frosted_surface(t: &Tokens, radius: f32) -> El {
-    col().radius(radius).continuous_corners().backdrop_blur(BackdropBlur::new(22.0).saturate(1.5)).fill(t.glass).border(1.0, t.border).shadow(
-        10.0,
-        28.0,
-        t.shadow_color,
-    )
+    glass(col(), t, radius, Glass::Float)
 }
 
 /// A circular ghost icon button (28x28 pt). Pure icon, accessible label & tooltip.

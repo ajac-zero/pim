@@ -108,11 +108,11 @@ impl Pim {
         let dark = self.prefs.appearance.dark();
         entries.push(Entry {
             command: Command::ToggleTheme,
-            label: format!("Toggle Theme ({} to {})", if dark { "Warm Dark" } else { "Apple Daylight" }, if dark { "Apple Daylight" } else { "Warm Dark" }),
+            label: format!("Toggle Theme ({} to {})", if dark { "Dark Obsidian" } else { "Liquid Glass Daylight" }, if dark { "Liquid Glass Daylight" } else { "Dark Obsidian" }),
             group: "Theme",
         });
-        entries.push(Entry { command: Command::SetTheme(Appearance::Light), label: "Theme: Light (Apple Daylight)".into(), group: "Theme" });
-        entries.push(Entry { command: Command::SetTheme(Appearance::Dark), label: "Theme: Dark (Warm Dark)".into(), group: "Theme" });
+        entries.push(Entry { command: Command::SetTheme(Appearance::Light), label: "Theme: Light (Liquid Glass Daylight)".into(), group: "Theme" });
+        entries.push(Entry { command: Command::SetTheme(Appearance::Dark), label: "Theme: Dark (Dark Obsidian)".into(), group: "Theme" });
         entries.push(Entry { command: Command::OpenCustomize, label: "Customize Appearance".into(), group: "Theme" });
         if let Some(snap) = self.outpost.snap.as_ref().filter(|s| s.paired.is_some()) {
             let action = |action, label: &str| Entry { command: Command::Outpost(action), label: label.to_string(), group: "Outpost" };

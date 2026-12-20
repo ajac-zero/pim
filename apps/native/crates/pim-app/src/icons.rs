@@ -69,6 +69,7 @@ pub enum LucideIcon {
     Sparkles,
     // Web parity sidebar & chat
     PanelLeft,
+    PanelRight,
     Tag,
     Pin,
     PinOff,
@@ -120,6 +121,7 @@ impl LucideIcon {
         LucideIcon::Wrench,
         LucideIcon::Sparkles,
         LucideIcon::PanelLeft,
+        LucideIcon::PanelRight,
         LucideIcon::Tag,
         LucideIcon::Pin,
         LucideIcon::PinOff,
@@ -206,6 +208,7 @@ impl LucideIcon {
                 r#"<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>"#
             }
             LucideIcon::PanelLeft => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
+            LucideIcon::PanelRight => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>"#,
             LucideIcon::Tag => {
                 r#"<path d="M20 12a2 2 0 0 0-2-2h-6a2 2 0 0 0-1.41.59l-5.09 5.09a1 1 0 0 0 0 1.41l3 3a1 1 0 0 0 1.41 0l5.09-5.09A2 2 0 0 0 17 13v-1z"/><circle cx="7.5" cy="7.5" r="1.5"/>"#
             }

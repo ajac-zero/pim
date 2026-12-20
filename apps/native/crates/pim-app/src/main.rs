@@ -65,9 +65,11 @@ fn main() {
         // Quitting says goodbye to Pim first, so agents are not left calling a computer that is gone.
         .on_quit(|s, _| s.shutdown_outpost());
     if cfg!(target_os = "macos") {
-        app = app.keep_running().titlebar(rune::Titlebar::new(view::tab_bar::TAB_BAR_HEIGHT).traffic_lights(12.0, 12.0));
+        app = app.keep_running().titlebar(rune::Titlebar::new(view::tab_bar::TAB_BAR_HEIGHT).traffic_lights(16.0, 17.0));
     }
-    if cfg!(unix) && !headless && launch_tab.is_none() && !snap::is_live(&dir) {
+    // The LaunchAgent passes `--inspect-socket` itself (see `background.rs`); otherwise serve it unless another Pim already does.
+    let socket_from_args = raw_args.iter().any(|a| a == "--inspect-socket" || a.starts_with("--inspect-socket="));
+    if cfg!(unix) && !headless && !socket_from_args && launch_tab.is_none() && !snap::is_live(&dir) {
         let _ = std::fs::create_dir_all(&dir);
         app = app.inspect_socket(snap::socket_path(&dir).to_string_lossy().into_owned());
     }

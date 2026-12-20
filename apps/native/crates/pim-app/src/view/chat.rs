@@ -1,12 +1,12 @@
-//! Chat Canvas:
-//! - No persistent bottom prompt bar by default; full vertical breathing room for reading.
-//! - Right-aligned sky-blue (Daylight) / Apple-blue (Warm Dark) user bubbles with circular user avatar on the right.
-//! - Full-width unbubbled editorial assistant responses with circular agent badge on the left.
+//! The normal linear chat view:
+//! - A full-width porcelain reading canvas with a centered readable column (`MAX_WIDTH`) and generous whitespace.
+//! - Soft slate-blue user bubbles on the right; calm, unbubbled assistant responses with a circular agent badge.
+//! - The Liquid Glass composer pill floats over the bottom of the transcript (see `composer`).
 //! - Per-message action row under each assistant response: Reply, Retry, Compact, Copy, and subtle cost badge.
 //! - First-class Compaction nodes in the transcript tree.
 //! - Single-Focus Inline Forking: NO boxes around forks; centered active fork with curved branch connector and dimmed
 //!   (~30% opacity) adjacent sibling peeking at the side margin.
-//! - Balanced 50/50 split when Reply Mode is active (target conversation left, full-height Apple composer right).
+//! - Replying to an earlier turn dims the others while the composer targets it.
 
 use std::collections::HashMap;
 
@@ -16,11 +16,13 @@ use rune::{Color, El, Image as RuneImage, ScrollSpec, SurfaceFit, col, el, row, 
 use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage, Spinner};
 
 use crate::images::{Slot, fit, inline_key};
-use crate::state::{Pim, ui_key};
+use crate::state::{Pim, Popover, ui_key};
 use crate::tabs::TabKind;
 use crate::theme::Tokens;
 use crate::tree::{ActivitySummary, ConversationTree, NodeKind, TreeNode, format_cost};
 
+use crate::view::composer;
+use crate::view::popovers::context_usage_fraction;
 use crate::widgets::*;
 
 /// Readable width for centered full-width reading view.
@@ -33,117 +35,57 @@ const PEEK_OUTER: f32 = 12.0;
 const PEEK_MIN_W: f32 = 112.0;
 const PEEK_MAX_W: f32 = 180.0;
 
-pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, top_strip: f32, layer: &mut Vec<El>) -> El {
-    let header = chat_header(s, t, top_strip);
+pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
+    let header = chat_header(s, t);
     let body = match &s.tabs.active_tab().kind {
         TabKind::NewChat { .. } => new_chat_body(s, t),
         TabKind::Chat { .. } => transcript_linear(s, t, k, pane_w, layer),
         _ => col().w_full().grow(1.0),
     };
-    let composer_el = persistent_composer(s, t, k);
-    col()
-        .key("chat-pane")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .fill(t.background)
-        .child(header)
-        .child(hairline_h(t))
-        .child(body)
-        .child(hairline_h(t))
-        .child(composer_el)
+    // The transcript fills the pane edge to edge; the Liquid Glass composer pill floats over its bottom.
+    let stage = col().key("chat-stage").w_full().grow(1.0).min_h(0.0).child(body).child(composer::composer_overlay(s, t, k, layer));
+    col().key("chat-pane").w_full().h_full().min_h(0.0).fill(t.background).child(header).child(stage)
 }
 
-fn chat_header(s: &Pim, t: &Tokens, top_strip: f32) -> El {
-    let active = s.tabs.active_tab();
-    let is_chat = matches!(active.kind, crate::tabs::TabKind::Chat { .. } | crate::tabs::TabKind::NewChat { .. });
-    let title = if is_chat {
-        s.active_chat_id().and_then(|id| s.session(id)).map(|sess| sess.display_title().to_string()).unwrap_or_else(|| "New chat".into())
-    } else {
-        "Pim".into()
-    };
+/// The slim title row under the header: the agent and chat title on the left; tags, context, info, minimap and Done on
+/// the right. (Tabs, search, the Bell and Canvas live in the header.)
+fn chat_header(s: &Pim, t: &Tokens) -> El {
+    let is_chat = s.tabs.active_tab().kind.is_chat();
+    let title = s.active_chat_id().and_then(|id| s.session(id)).map(|sess| sess.display_title().to_string()).unwrap_or_else(|| "New chat".into());
     let agent = s.current_agent();
     let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
-    let mut left = row().grow(1.0).min_w(0.0).gap(8.0).center_y();
-    if s.sidebar_collapsed {
-        left = left.child(icon_button("expand-sidebar", LucideIcon::PanelLeft, "Expand sidebar", t, |s| s.toggle_sidebar()));
-    }
-    if is_chat {
-        left = left.child(agent_avatar(s, agent, agent_name, 28.0, t)).child(text(title).font(t.body_font(600.0)).color(t.foreground).truncate());
-    } else {
-        left = left.child(text(title).font(t.title_font(600.0)).color(t.foreground));
-    }
-    let mut right = row().gap(6.0).center_y();
+    let left = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
+        .child(agent_avatar(s, agent, agent_name, 26.0, t))
+        .child(text(title).key("chat-title").font(t.body_font(600.0)).color(t.foreground).truncate().shrink())
+        .child(meta(agent_name, t.muted_foreground));
+    let mut right = row().gap(2.0).center_y();
     if is_chat {
         if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
             for tag in sess.tags.iter().take(3) {
-                right = right
-                    .child(row().px(6.0).py(2.0).radius(6.0).fill(t.muted).child(text(format!("#{tag}")).font(t.meta_font(500.0)).color(t.muted_foreground)));
+                right = right.child(row().px(7.0).py(2.0).radius(7.0).fill(t.muted).child(text(format!("#{tag}")).font(t.meta_font(500.0)).color(t.muted_foreground)));
             }
-            let done_icon = if sess.done { LucideIcon::RotateCcw } else { LucideIcon::Check };
-            let done_label = if sess.done { "Reopen chat" } else { "Mark done" };
-            right = right.child(icon_button("done-toggle", done_icon, done_label, t, |s| {
-                s.toggle_done();
-            }));
         }
-        right = right.child(icon_button("open-canvas", LucideIcon::Folder, "Open files", t, |s| s.toggle_canvas())).child(icon_button(
-            "new-chat-header",
-            LucideIcon::Plus,
-            "New chat",
-            t,
-            |s| s.new_chat(None),
-        ));
+        let gauge = context_usage_fraction(s);
+        right = right
+            .child(
+                toolbar_icon_button("tb-context", LucideIcon::Gauge, &format!("Context window · {}%", (gauge * 100.0).round() as u32), s.popover == Some(Popover::Context), t, |s| {
+                    s.toggle_popover(Popover::Context)
+                }),
+            )
+            .child(toolbar_icon_button("tb-info", LucideIcon::Info, "Session info", s.popover == Some(Popover::SessionInfo), t, |s| s.toggle_popover(Popover::SessionInfo)))
+            .child(toolbar_icon_button("tb-minimap", LucideIcon::GitBranch, "Session minimap", s.popover == Some(Popover::Minimap), t, |s| {
+                s.toggle_popover(Popover::Minimap)
+            }));
+        if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
+            let (icon, label) = if sess.done { (LucideIcon::RotateCcw, "Reopen chat") } else { (LucideIcon::Check, "Mark done") };
+            right = right.child(icon_button("done-toggle", icon, label, t, |s| s.toggle_done()));
+        }
     }
-    col().w_full().pt(top_strip).fill(t.background).child(row().key("chat-header").w_full().h(44.0).px(14.0).gap(8.0).center_y().child(left).child(right))
-}
-
-fn persistent_composer(s: &Pim, t: &Tokens, _k: &Kit) -> El {
-    let running = s.active_chat_id().is_some() && s.chat.as_ref().is_some_and(|c| c.running());
-    let has_text = !s.composer.text.trim().is_empty();
-    let input = rune::text_input(&s.composer, t.body_font(400.0))
-        .key("composer-input")
-        .label("Message")
-        .placeholder("Send a message…", t.muted_foreground)
-        .color(t.foreground)
-        .w_full()
-        .min_h(44.0)
-        .max_h(160.0)
-        .on_edit(|s: &mut Pim| &mut s.composer)
-        .on_submit(|s: &mut Pim, tx| s.send(tx));
-    let send_label = if running && !has_text { "Stop" } else { "Send" };
-    let mut btn = row()
-        .key("composer-send")
-        .size(32.0, 32.0)
-        .radius(16.0)
-        .center()
-        .role("button")
-        .label(send_label.to_string())
-        .fill(if has_text || running { t.primary } else { t.secondary })
-        .child(icon_el(
-            if running && !has_text { LucideIcon::Square } else { LucideIcon::ArrowUp },
-            16.0,
-            if has_text || running { t.primary_foreground } else { t.muted_foreground },
-        ));
-    if has_text {
-        btn = btn.focusable(true).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send(tx));
-    } else if running {
-        btn = btn.focusable(true).on_press(|s: &mut Pim| s.abort());
-    }
-    let controls =
-        row().w_full().gap(8.0).center_y().child(icon_button("composer-attach", LucideIcon::Paperclip, "Attach", t, |_| {})).child(spacer()).child(btn);
-    let card = col()
-        .w_full()
-        .max_w(MAX_WIDTH)
-        .px(12.0)
-        .py(10.0)
-        .gap(8.0)
-        .radius(16.0)
-        .fill(t.surface)
-        .border(1.0, t.border)
-        .shadow(4.0, 12.0, t.shadow_color)
-        .child(input)
-        .child(controls);
-    col().key("composer").w_full().px(12.0).py(12.0).child(row().w_full().justify_center().child(card))
+    row().key("chat-header").w_full().h(46.0).px(20.0).gap(8.0).center_y().child(left).child(right)
 }
 
 fn transcript_linear(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
@@ -287,7 +229,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
         column = column.child(centered_row(center_w, pad_x, None, working(t, k), None));
     }
 
-    column = column.child(el().key("transcript-end").h(12.0));
+    column = column.child(el().key("transcript-end").h(composer::CLEARANCE));
 
     col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(column)
 }

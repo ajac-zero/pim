@@ -38,11 +38,15 @@ pub enum Phase {
     Ready,
 }
 
-/// Which toolbar / corner-circle popover is currently open (at most one at a time).
+/// Which header / chat-bar popover is currently open (at most one at a time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Popover {
+    /// The header's Computers button: this computer's Outpost, remote Outposts and connected apps.
     Outposts,
-    Terminal,
+    /// The header's Bell: every chat with an unread reply.
+    Unread,
+    /// The New Tab prompt bar's agent picker.
+    NewTabAgent,
     Context,
     SessionInfo,
     Minimap,
@@ -56,22 +60,6 @@ pub enum CustomizeScope {
     #[default]
     Global,
     Agent(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarPanel {
-    All,
-    Notifications,
-    Tags,
-}
-
-impl SidebarPanel {
-    pub fn is_notifications(self) -> bool {
-        self == SidebarPanel::Notifications
-    }
-    pub fn is_tags(self) -> bool {
-        self == SidebarPanel::Tags
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +91,29 @@ pub struct ReplyMode {
 impl ReplyMode {
     pub fn targeting(node_id: Option<String>, turn: usize) -> ReplyMode {
         ReplyMode { target_node_id: node_id, target_turn: turn, attachments: Vec::new(), attaching: false, attach_input: line("") }
+    }
+}
+
+/// The New Tab screen's prompt bar: what is typed, which agent it goes to, and attached workspace paths.
+#[derive(Debug, Clone)]
+pub struct NewTabPrompt {
+    pub input: TextEdit,
+    /// The agent chosen in the picker; `None` is the default agent.
+    pub agent: Option<String>,
+    pub attachments: Vec<String>,
+    pub attaching: bool,
+    pub attach_input: TextEdit,
+}
+
+impl NewTabPrompt {
+    pub fn new() -> NewTabPrompt {
+        NewTabPrompt { input: TextEdit::new(""), agent: None, attachments: Vec::new(), attaching: false, attach_input: line("") }
+    }
+}
+
+impl Default for NewTabPrompt {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -202,7 +213,7 @@ pub struct Pim {
     pub models: Vec<ModelInfo>,
     pub default_model: Option<ModelInfo>,
 
-    /// Browser-style multi-tab strip (no permanent sidebar).
+    /// The horizontal Liquid Glass tab strip (there is no permanent sidebar).
     pub tabs: TabStrip,
     /// Optional tab spec requested via CLI (`--chat <id>` / `--tab <spec>`) when launched as a detached window.
     pub launch_tab: Option<TabKind>,
@@ -219,7 +230,7 @@ pub struct Pim {
     pub trees: HashMap<String, ConversationTree>,
     /// Active 50/50 Reply Mode (when replying to a message or drafting a new chat).
     pub reply_mode: Option<ReplyMode>,
-    /// Draggable Picture-in-Picture chat popup when Canvas is open full-bleed.
+    /// Floating Liquid Glass popup chat (PiP) over the full-screen Canvas.
     pub pip: PipState,
     /// Live context-window stats for the active chat (`GET /api/sessions/:id/context`).
     pub session_context: Option<SessionContext>,
@@ -283,15 +294,11 @@ pub struct Pim {
     pub pending_copy: Option<String>,
     /// Spawner for detaching a tab into a new Pim window.
     pub detach_spawner: DetachSpawner,
-    // --- Web-parity shell state ---
-    pub sidebar_collapsed: bool,
-    pub sidebar_width: f32,
-    pub sidebar_search: TextEdit,
-    pub sidebar_search_open: bool,
-    pub sidebar_panel: SidebarPanel,
+    /// The New Tab screen's prompt bar.
+    pub new_tab: NewTabPrompt,
+    /// Files open in the full-screen Canvas, and the one showing.
     pub canvas_tabs: Vec<String>,
     pub canvas_active: Option<String>,
-    pub canvas_width_pct: f32,
 }
 
 impl HostState for Pim {
@@ -384,14 +391,9 @@ impl Pim {
             launch_at_login: false,
             pending_copy: None,
             detach_spawner: default_detach_spawner(),
-            sidebar_collapsed: false,
-            sidebar_width: 272.0,
-            sidebar_search: TextEdit::new(""),
-            sidebar_search_open: false,
-            sidebar_panel: SidebarPanel::All,
+            new_tab: NewTabPrompt::new(),
             canvas_tabs: Vec::new(),
             canvas_active: None,
-            canvas_width_pct: 55.0,
         }
     }
 
@@ -1017,6 +1019,86 @@ impl Pim {
         self.sync_active_tab();
     }
 
+    /// Chats with an unread reply, newest first: what the header Bell lists. Done chats and the chat being read are not
+    /// listed, since there is nothing to come back to.
+    pub fn unread_chats(&self) -> Vec<&Session> {
+        let reading = self.active_chat_id();
+        let mut chats: Vec<&Session> = self.sidebar.sessions.iter().filter(|c| c.unread && !c.done && Some(c.id.as_str()) != reading).collect();
+        chats.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+        chats
+    }
+
+    /// Opens (or focuses) an unread chat as a tab and marks it read, in the list at once and on the server.
+    pub fn open_unread_chat(&mut self, id: &str) {
+        self.popover = None;
+        if let Some(chat) = Arc::make_mut(&mut self.sidebar).sessions.iter_mut().find(|c| c.id == id) {
+            chat.unread = false;
+        }
+        self.open_chat(id);
+    }
+
+    /// The agent the New Tab prompt bar sends to: the one picked, else the default, else the first.
+    pub fn new_tab_agent(&self) -> Option<&Agent> {
+        self.new_tab.agent.as_ref().and_then(|id| self.agents.iter().find(|a| a.id == *id)).or_else(|| self.agents.iter().find(|a| a.default)).or(self.agents.first())
+    }
+
+    pub fn set_new_tab_agent(&mut self, agent_id: String) {
+        self.new_tab.agent = Some(agent_id);
+        self.popover = None;
+    }
+
+    pub fn attach_to_new_tab(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.new_tab.attachments.iter().any(|a| a == trimmed) {
+            self.new_tab.attachments.push(trimmed.to_string());
+        }
+        self.new_tab.attach_input.clear();
+        self.new_tab.attaching = false;
+    }
+
+    /// Starts a chat with what the New Tab prompt bar holds, right in that tab: the tab becomes the new chat once it exists.
+    pub fn send_new_tab(&mut self, tx: &mut Tx) {
+        let raw = self.new_tab.input.text.trim().to_string();
+        let attachments = self.new_tab.attachments.clone();
+        if (raw.is_empty() && attachments.is_empty()) || self.conn.is_none() || !self.tabs.active_tab().kind.is_new_tab() {
+            return;
+        }
+        let Some(agent) = self.new_tab_agent().map(|a| a.id.clone()) else { return };
+        let text = with_attachments(raw, &attachments);
+        let tab_id = self.tabs.active_tab().id;
+        self.new_tab.input.clear();
+        self.new_tab.attachments.clear();
+        self.new_tab.attaching = false;
+        tx.instant();
+        let operation = uuid::Uuid::new_v4().to_string();
+        self.run(
+            move |c| {
+                let id = c.create_chat(Some(agent.as_str()), None)?.id;
+                c.send_message(&id, &text, &operation, false)?;
+                Ok(id)
+            },
+            move |s, id, _| {
+                if s.tabs.promote_tab(tab_id, &id) {
+                    if s.tabs.active_tab().id == tab_id {
+                        s.sync_active_tab();
+                    }
+                } else {
+                    s.open_chat(&id);
+                }
+            },
+        );
+    }
+
+    /// Opens or closes the attachment path field of the chat composer.
+    pub fn toggle_chat_attach(&mut self) {
+        let rm = self.reply_mode.get_or_insert_with(|| ReplyMode::targeting(None, 1));
+        rm.attaching = !rm.attaching;
+        self.composer.focused = !rm.attaching;
+    }
+
     pub fn toggle_popover(&mut self, pop: Popover) {
         if self.popover == Some(pop) {
             self.popover = None;
@@ -1031,11 +1113,6 @@ impl Pim {
                 }
                 if self.mcp_servers.data.is_none() {
                     self.load_mcp_servers();
-                }
-            }
-            Popover::Terminal => {
-                if self.coding.data.is_none() {
-                    self.load_coding();
                 }
             }
             Popover::Context | Popover::SessionInfo => {
@@ -1054,7 +1131,7 @@ impl Pim {
                     self.wallpaper_input.replace_text(path);
                 }
             }
-            Popover::Minimap | Popover::UserMenu => {}
+            Popover::Minimap | Popover::UserMenu | Popover::Unread | Popover::NewTabAgent => {}
         }
     }
 
@@ -1174,12 +1251,7 @@ impl Pim {
         if (raw_text.is_empty() && attachments.is_empty()) || self.conn.is_none() {
             return;
         }
-        let text = if attachments.is_empty() {
-            raw_text
-        } else {
-            let refs = attachments.iter().map(|a| format!("[Attached: {a}]")).collect::<Vec<_>>().join("\n");
-            if raw_text.is_empty() { refs } else { format!("{raw_text}\n\n{refs}") }
-        };
+        let text = with_attachments(raw_text, &attachments);
         self.composer.clear();
         let target_node = self.reply_mode.as_ref().and_then(|r| r.target_node_id.clone());
         self.reply_mode = None;
@@ -1525,10 +1597,6 @@ impl Pim {
             self.canvas_tabs.clear();
             self.canvas_active = None;
         }
-    }
-
-    pub fn toggle_sidebar(&mut self) {
-        self.sidebar_collapsed = !self.sidebar_collapsed;
     }
 
     pub fn open_canvas_tab(&mut self, path: &str) {
@@ -1890,6 +1958,15 @@ impl Pim {
 }
 
 /// A one-line field.
+/// A message with its attached workspace paths written under it.
+fn with_attachments(text: String, attachments: &[String]) -> String {
+    if attachments.is_empty() {
+        return text;
+    }
+    let refs = attachments.iter().map(|a| format!("[Attached: {a}]")).collect::<Vec<_>>().join("\n");
+    if text.is_empty() { refs } else { format!("{text}\n\n{refs}") }
+}
+
 pub fn line(text: &str) -> TextEdit {
     let mut edit = TextEdit::new(text);
     edit.set_single_line(true);

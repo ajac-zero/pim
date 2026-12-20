@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-//! Multi-tab browser state: rounded-top tabs for New Tab, Chat tabs, and Tool/Page tabs, graceful collapse to
+//! Horizontal Liquid Glass tab state: capsule tabs for New Tab, Chat tabs, and Tool/Page tabs, graceful collapse to
 //! icon-only layout when tab width tightens, tab reorder, keyboard navigation, and detach-to-new-window CLI specs.
 
 /// Every non-chat tool/management page that can open in its own tab.
@@ -76,7 +76,7 @@ impl PageKind {
 /// What a single browser tab displays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabKind {
-    /// Safari-inspired Start Page with custom background, greeting, and agent medallions.
+    /// The Chrome-style New Tab screen: logo, prompt bar and previous chats.
     NewTab,
     /// A brand-new unsaved chat with an optional chosen agent (opens in Reply Mode).
     NewChat { agent_id: Option<String> },
@@ -164,17 +164,17 @@ pub struct TabLayout {
     pub show_close_on_inactive: bool,
 }
 
-pub const TAB_MAX_WIDTH: f32 = 216.0;
+pub const TAB_MAX_WIDTH: f32 = 208.0;
 pub const TAB_ICON_ONLY_THRESHOLD: f32 = 104.0;
 pub const TAB_MIN_ICON_WIDTH: f32 = 44.0;
 /// Horizontal gap between adjacent tabs in the top strip.
 pub const TAB_GAP: f32 = 4.0;
 /// Leading safe-area inset on macOS to clear the top-left traffic-light window controls.
-pub const TAB_BAR_MACOS_LEADING_INSET: f32 = 78.0;
+pub const TAB_BAR_MACOS_LEADING_INSET: f32 = 76.0;
 /// Leading padding on Linux and Windows (where native window controls sit outside the tab strip).
 pub const TAB_BAR_DEFAULT_LEADING_INSET: f32 = 8.0;
-/// Trailing width reserved for the `+` new-tab button, margins, and trailing window-drag region.
-pub const TAB_BAR_TRAILING_RESERVED: f32 = 52.0;
+/// Trailing width reserved for the `+` new-tab button and the header's right-hand icon cluster.
+pub const TAB_BAR_TRAILING_RESERVED: f32 = 340.0;
 
 /// Platform default leading inset before the first tab.
 #[cfg(test)]
@@ -300,6 +300,15 @@ impl TabStrip {
             return tab.id;
         }
         self.open_chat(chat_id)
+    }
+
+    /// Turns the New Tab `tab_id` into the chat `chat_id` it just started, keeping its place in the strip. `false` when
+    /// that tab is gone or no longer a New Tab.
+    pub fn promote_tab(&mut self, tab_id: u64, chat_id: &str) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id && t.kind.is_new_tab()) else { return false };
+        tab.kind = TabKind::Chat { chat_id: chat_id.to_string() };
+        tab.canvas_open = false;
+        true
     }
 
     /// Opens a new unsaved chat tab (replacing an active New Tab if empty, else adding a tab).
@@ -488,7 +497,7 @@ mod tests {
         assert!(roomy.show_close_on_inactive);
         assert_eq!(roomy.tab_width, TAB_MAX_WIDTH);
 
-        let medium = compute_tab_layout(1000.0, 8);
+        let medium = compute_tab_layout(1400.0, 8);
         assert!(!medium.icon_only);
         assert!(!medium.show_close_on_inactive);
         assert!(medium.tab_width >= TAB_ICON_ONLY_THRESHOLD);
@@ -505,7 +514,7 @@ mod tests {
 
     #[test]
     fn macos_leading_safe_area_inset_is_reserved_and_subtracted_from_tab_widths() {
-        // Windowed macOS reserves >= 78px for the traffic lights; larger OS-reported insets get breathing room.
+        // Windowed macOS reserves >= 76px for the traffic lights; larger OS-reported insets get breathing room.
         assert_eq!(effective_tab_bar_leading_inset(true, 0.0, false), TAB_BAR_MACOS_LEADING_INSET);
         assert_eq!(effective_tab_bar_leading_inset(true, 67.0, false), TAB_BAR_MACOS_LEADING_INSET);
         assert_eq!(effective_tab_bar_leading_inset(true, 76.0, false), 82.0);
@@ -514,15 +523,33 @@ mod tests {
         assert_eq!(effective_tab_bar_leading_inset(false, 76.0, false), TAB_BAR_DEFAULT_LEADING_INSET);
 
         // Subtracting the macOS leading inset narrows tabs and triggers icon-only collapse sooner without clipping.
-        let mac = compute_tab_layout_with_inset(920.0, 8, TAB_BAR_MACOS_LEADING_INSET);
-        let non_mac = compute_tab_layout_with_inset(920.0, 8, TAB_BAR_DEFAULT_LEADING_INSET);
+        let mac = compute_tab_layout_with_inset(1260.0, 8, TAB_BAR_MACOS_LEADING_INSET);
+        let non_mac = compute_tab_layout_with_inset(1260.0, 8, TAB_BAR_DEFAULT_LEADING_INSET);
         assert!(mac.tab_width < non_mac.tab_width, "macOS leading inset must reduce per-tab width: mac={mac:?} non_mac={non_mac:?}");
-        assert!(mac.icon_only, "8 tabs at 920px with 78px macOS inset should collapse to icon-only");
-        assert!(!non_mac.icon_only, "8 tabs at 920px with 8px inset still fit titles");
+        assert!(mac.icon_only, "8 tabs at 1260px with the 76px macOS inset should collapse to icon-only");
+        assert!(!non_mac.icon_only, "8 tabs at 1260px with the 8px inset still fit titles");
 
         // Total strip footprint fits cleanly inside the window width with room for the trailing drag area.
         let occupied = TAB_BAR_MACOS_LEADING_INSET + 8.0 * mac.tab_width + 7.0 * TAB_GAP + TAB_BAR_TRAILING_RESERVED;
-        assert!(occupied <= 920.0 + 0.01, "occupied width {occupied} must fit inside 920px");
+        assert!(occupied <= 1260.0 + 0.01, "occupied width {occupied} must fit inside 1260px");
+    }
+
+    #[test]
+    fn a_new_tab_is_promoted_in_place_to_the_chat_it_started() {
+        let mut strip = TabStrip::new();
+        let chat = strip.open_chat("c1");
+        let blank = strip.open_new_tab();
+        let other = strip.open_page(PageKind::Files);
+        assert_eq!(strip.len(), 3);
+        // The chat started from the New Tab keeps that tab's place, even after the person moved on.
+        assert!(strip.promote_tab(blank, "c9"));
+        assert_eq!(strip.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![chat, blank, other]);
+        assert_eq!(strip.tabs[1].kind, TabKind::Chat { chat_id: "c9".into() });
+        assert_eq!(strip.active_tab().id, other, "promoting does not steal focus");
+        // A tab that is already a chat, or was closed, is not promoted again.
+        assert!(!strip.promote_tab(blank, "c10"));
+        strip.close_tab(blank);
+        assert!(!strip.promote_tab(blank, "c9"));
     }
 
     #[test]

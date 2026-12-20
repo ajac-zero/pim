@@ -1,45 +1,29 @@
-//! Safari Start Page inspired New Tab screen:
-//! - Custom background (curated daylight/dusk gradients + optional user-picked local wallpaper image)
-//! - Centered `"Hello, <name>"` greeting (fallback `"Hello"`)
-//! - Centered horizontal row of colorful circular agent medallions + `+` medallion to create/manage agents
-//! - Quiet recent chats strip below for one-click return
-//! - Corner circles ONLY on the New Tab page: bottom-left User Avatar (`A`) utility menu + bottom-right pencil Customize button.
+//! The Chrome-style New Tab screen: the official Pim pixel-art logo beside the `Pim` wordmark, a floating Liquid Glass
+//! prompt bar (`Start a new chat with <Agent>…`, with an inline agent picker, attach and send) that starts a chat right in
+//! the tab, and a scannable list of Previous Chats under it. It opens on `+` / `⌘T` and whenever no chat tab is open.
 
-use rune::{BackdropBlur, Color, El, SurfaceFit, col, el, row, spacer, text};
+use rune::{Color, El, SurfaceFit, col, el, row, spacer, text, text_input};
 
 use crate::images::{Slot, wallpaper_key};
 use crate::state::{Pim, Popover};
-use crate::tabs::PageKind;
 use crate::theme::{Tokens, Wallpaper};
 use crate::widgets::*;
 
-pub fn greeting_text(s: &Pim) -> String {
-    let raw = s.account.as_ref().and_then(|a| a.username.as_deref()).map(str::trim).filter(|u| !u.is_empty());
-    match raw {
-        Some(name) => {
-            let mut chars = name.chars();
-            let titled = match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => name.to_string(),
-            };
-            format!("Hello, {titled}")
-        }
-        None => "Hello".into(),
-    }
-}
+/// Width of the centered column the hero, prompt bar and chat list share.
+pub const COLUMN_WIDTH: f32 = 680.0;
+/// How many previous chats the list shows.
+const PREVIOUS_CHATS: usize = 12;
 
-pub fn new_tab(s: &Pim, t: &Tokens) -> El {
+pub fn new_tab(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
     let wp = &s.prefs.wallpaper;
-    let dark_backdrop = wp.is_dark_backdrop(t.dark);
     let (top_c, mid_c, bot_c) = wp.gradient_stops(t.dark);
+    let dark_backdrop = wp.is_dark_backdrop(t.dark);
+    let ink = if dark_backdrop { rune::hex("#f5f5f7").unwrap() } else { t.foreground };
+    let muted = if dark_backdrop { rune::hex("#c7ccdb").unwrap() } else { t.muted_foreground };
 
-    let title_color = if dark_backdrop { rune::hex("#f5f5f7").unwrap() } else { rune::hex("#1d1d1f").unwrap() };
-    let sub_color = if dark_backdrop { rune::hex("#c7ccdb").unwrap() } else { rune::hex("#6e6e73").unwrap() };
-
-    // Full-bleed wallpaper base layer.
+    // A porcelain (or obsidian) canvas, or the wallpaper chosen in Customize.
     let mut root =
         col().key("new-tab").w_full().grow(1.0).min_h(0.0).fill(mid_c).linear_gradient(std::f32::consts::PI, [(0.0, top_c), (0.52, mid_c), (1.0, bot_c)]);
-
     if let Wallpaper::CustomImage(path) = wp
         && let Some(Slot::Ready { pixels, .. }) = s.images.get(&wallpaper_key(path))
     {
@@ -48,150 +32,209 @@ pub fn new_tab(s: &Pim, t: &Tokens) -> El {
             .child(el().absolute(0.0, 0.0).w_full().h_full().fill(if dark_backdrop { Color::BLACK.alpha(0.32) } else { Color::WHITE.alpha(0.36) }));
     }
 
-    // Centered greeting + horizontal row of colorful circular agent medallions.
-    let mut medallions = row().key("new-tab-agents").gap(22.0).center_y();
-    for agent in s.agents.iter().take(7) {
-        let id = agent.id.clone();
-        let color = t.agent_for(&agent.name, agent.color.as_deref());
-        medallions = medallions.child(
-            col()
-                .key(format!("medallion-{}", agent.id))
-                .w(82.0)
-                .items_center()
-                .gap(10.0)
-                .role("button")
-                .label(format!("Chat with {}", agent.name))
-                .help(if agent.role.is_empty() { format!("Start a chat with {}", agent.name) } else { format!("{} · {}", agent.name, agent.role) })
-                .focusable(true)
-                .child(
-                    agent_avatar(s, Some(agent), &agent.name, 64.0, t)
-                        .shadow(8.0, 20.0, color.alpha(if dark_backdrop { 0.34 } else { 0.24 }))
-                        .hover_brightness(1.06),
-                )
-                .child(text(agent.name.clone()).font(t.meta_font(500.0)).color(title_color).truncate().max_w(82.0))
-                .on_press(move |s: &mut Pim| s.new_chat(Some(id.clone()))),
-        );
+    let hero = row()
+        .key("new-tab-hero")
+        .gap(14.0)
+        .center_y()
+        .child(crate::icons::pim_logo_el(34.0))
+        .child(text("Pim".to_string()).key("new-tab-wordmark").font(t.text_style(46.0, 700.0).tracking(-1.2)).color(ink));
+
+    let top_pad = (viewport.1 * 0.14).clamp(28.0, 132.0);
+    let column = col()
+        .w_full()
+        .max_w(COLUMN_WIDTH)
+        .px(20.0)
+        .pt(top_pad)
+        .pb(48.0)
+        .gap(30.0)
+        .items_center()
+        .child(hero)
+        .child(prompt_bar(s, t))
+        .child(previous_chats(s, t, ink, muted));
+
+    root.child(col().key("new-tab-scroll").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(row().w_full().justify_center().child(column)))
+}
+
+/// The floating Liquid Glass prompt bar.
+fn prompt_bar(s: &Pim, t: &Tokens) -> El {
+    let agent = s.new_tab_agent();
+    let agent_name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
+    let can_send = (!s.new_tab.input.text.trim().is_empty() || !s.new_tab.attachments.is_empty()) && s.conn.is_some();
+
+    let input = text_input(&s.new_tab.input, t.body_font(400.0))
+        .key("new-tab-input")
+        .label("Start a new chat")
+        .placeholder(format!("Start a new chat with {agent_name}…"), t.muted_foreground)
+        .color(t.foreground)
+        .w_full()
+        .min_h(26.0)
+        .max_h(140.0)
+        .on_edit(|s: &mut Pim| &mut s.new_tab.input)
+        .on_submit(|s: &mut Pim, tx| s.send_new_tab(tx));
+
+    let picker_open = s.popover == Some(Popover::NewTabAgent);
+    let picker = row()
+        .key("nt-agent-pill")
+        .h(32.0)
+        .pl(5.0)
+        .pr(10.0)
+        .gap(7.0)
+        .radius(16.0)
+        .continuous_corners()
+        .center_y()
+        .fill(if picker_open { t.primary.alpha(if t.dark { 0.22 } else { 0.12 }) } else { t.secondary.alpha(0.8) })
+        .hover_fill(t.secondary)
+        .role("button")
+        .label(format!("Agent: {agent_name}"))
+        .help("Choose an agent")
+        .checked(picker_open)
+        .focusable(true)
+        .child(agent_avatar(s, agent, &agent_name, 22.0, t))
+        .child(text(agent_name).font(t.meta_font(600.0)).color(t.foreground))
+        .child(icon_el(LucideIcon::ChevronDown, 13.0, t.muted_foreground))
+        .on_press(|s: &mut Pim| s.toggle_popover(Popover::NewTabAgent));
+
+    let mut send = row()
+        .key("new-tab-send")
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .center()
+        .role("button")
+        .label("Start chat")
+        .help("Start chat")
+        .fill(if can_send { t.primary } else { t.secondary })
+        .child(icon_el(LucideIcon::ArrowUp, 16.0, if can_send { t.primary_foreground } else { t.muted_foreground }));
+    if can_send {
+        send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send_new_tab(tx));
     }
 
-    // `+` circular medallion to create / manage agents.
-    let plus_fill = if dark_backdrop { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.06) };
-    let plus_hover = if dark_backdrop { Color::WHITE.alpha(0.18) } else { Color::BLACK.alpha(0.11) };
-    medallions = medallions.child(
-        col()
-            .key("medallion-add-agent")
-            .w(82.0)
-            .items_center()
-            .gap(10.0)
-            .role("button")
-            .label("Create or manage agents")
-            .help("Create or manage agents")
-            .focusable(true)
-            .child(
-                row()
-                    .size(64.0, 64.0)
-                    .radius(32.0)
-                    .center()
-                    .fill(plus_fill)
-                    .hover_fill(plus_hover)
-                    .border(1.0, if dark_backdrop { Color::WHITE.alpha(0.16) } else { Color::BLACK.alpha(0.08) })
-                    .child(icon_el(LucideIcon::Plus, 22.0, sub_color)),
-            )
-            .child(text("Agents".to_string()).font(t.meta_font(500.0)).color(sub_color))
-            .on_press(|s: &mut Pim| s.open_page(PageKind::Agents)),
-    );
+    let controls = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(icon_button("new-tab-attach", LucideIcon::Paperclip, "Attach a workspace file", t, |s| s.new_tab.attaching = !s.new_tab.attaching))
+        .child(picker)
+        .child(spacer())
+        .child(send);
 
-    // Optional quiet recent-chats strip below the medallions so returning to an existing chat is one click away.
-    let recent: Vec<_> = s.sidebar.active().take(4).collect();
-    let mut recents_block = col().items_center().gap(10.0);
-    if !recent.is_empty() {
-        let mut chips = row().gap(10.0).center_y();
-        let chip_fill = if dark_backdrop { Color::WHITE.alpha(0.09) } else { Color::WHITE.alpha(0.76) };
-        let chip_hover = if dark_backdrop { Color::WHITE.alpha(0.15) } else { Color::WHITE.alpha(0.95) };
-        let chip_border = if dark_backdrop { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.07) };
-        for chat in recent {
-            let cid = chat.id.clone();
-            let agent = s.agent_of(&chat.id);
-            let agent_name = chat.agent.as_ref().map(|a| a.name.as_str()).unwrap_or("Pim");
+    let mut bar = glass(col().key("new-tab-prompt").w_full().px(18.0).py(14.0).gap(10.0), t, 28.0, Glass::Pill);
+    if !s.new_tab.attachments.is_empty() {
+        let mut chips = row().w_full().gap(6.0).center_y();
+        for (idx, path) in s.new_tab.attachments.iter().enumerate() {
+            let short = path.rsplit('/').next().unwrap_or(path);
             chips = chips.child(
                 row()
-                    .key(format!("recent-chat-{}", chat.id))
-                    .h(34.0)
-                    .max_w(210.0)
+                    .key(format!("new-tab-attachment-{idx}"))
+                    .h(26.0)
                     .px(10.0)
-                    .gap(8.0)
-                    .radius(17.0)
+                    .radius(13.0)
+                    .gap(6.0)
                     .center_y()
-                    .fill(chip_fill)
-                    .hover_fill(chip_hover)
-                    .border(1.0, chip_border)
-                    .role("button")
-                    .label(chat.display_title().to_string())
-                    .focusable(true)
-                    .child(agent_avatar(s, agent, agent_name, 18.0, t))
-                    .child(text(chat.display_title().to_string()).font(t.meta_font(400.0)).color(title_color).truncate().shrink())
-                    .on_press(move |s: &mut Pim| s.open_chat(&cid)),
+                    .fill(t.secondary)
+                    .child(icon_el(LucideIcon::Paperclip, 12.5, t.muted_foreground))
+                    .child(text(short.to_string()).font(font(12.0, 500.0)).color(t.foreground))
+                    .child(
+                        row()
+                            .key(format!("new-tab-attachment-rm-{idx}"))
+                            .size(16.0, 16.0)
+                            .radius(8.0)
+                            .center()
+                            .role("button")
+                            .label("Remove attachment")
+                            .focusable(true)
+                            .child(icon_el(LucideIcon::X, 10.5, t.muted_foreground))
+                            .on_press(move |s: &mut Pim| {
+                                if idx < s.new_tab.attachments.len() {
+                                    s.new_tab.attachments.remove(idx);
+                                }
+                            }),
+                    ),
             );
         }
-        recents_block = recents_block.child(text("Recent conversations".to_string()).font(font(12.0, 500.0)).color(sub_color)).child(chips);
+        bar = bar.child(chips);
     }
+    bar = bar.child(input);
+    if s.new_tab.attaching {
+        let field = text_input(&s.new_tab.attach_input, t.meta_font(400.0))
+            .key("new-tab-attach-input")
+            .label("Attach workspace file path")
+            .placeholder("/workspace/notes.md", t.muted_foreground)
+            .color(t.foreground)
+            .grow(1.0)
+            .on_edit(|s: &mut Pim| &mut s.new_tab.attach_input)
+            .on_submit(|s: &mut Pim, _| {
+                let path = s.new_tab.attach_input.text.clone();
+                s.attach_to_new_tab(&path);
+            });
+        bar = bar.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(row().grow(1.0).h(32.0).px(12.0).radius(10.0).center_y().fill(t.surface.alpha(0.7)).border(1.0, t.input).child(field))
+                .child(
+                    pill("new-tab-attach-add", "Attach", t, |s| {
+                        let path = s.new_tab.attach_input.text.clone();
+                        s.attach_to_new_tab(&path);
+                    })
+                    .h(32.0)
+                    .px(12.0),
+                ),
+        );
+    }
+    bar.child(controls)
+}
 
-    let center_content = col()
+/// The Previous Chats list under the prompt bar.
+fn previous_chats(s: &Pim, t: &Tokens, ink: Color, muted: Color) -> El {
+    let mut chats: Vec<&pim_client::model::Session> = s.sidebar.active().collect();
+    chats.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+    let mut section = col().key("previous-chats").w_full().gap(8.0);
+    section = section.child(text("Previous chats".to_string()).font(font(12.5, 600.0)).color(muted).ml(6.0));
+    if chats.is_empty() {
+        return section.child(row().w_full().h(52.0).px(6.0).center_y().child(meta("No chats yet — say hello above.", muted)));
+    }
+    let mut list = col().w_full().gap(2.0).px(6.0).py(6.0).radius(20.0).continuous_corners().fill(t.surface.alpha(if t.dark { 0.55 } else { 0.7 })).border(1.0, t.border);
+    for chat in chats.into_iter().take(PREVIOUS_CHATS) {
+        list = list.child(chat_row(s, chat, t, ink, muted));
+    }
+    section.child(list)
+}
+
+fn chat_row(s: &Pim, chat: &pim_client::model::Session, t: &Tokens, ink: Color, muted: Color) -> El {
+    let id = chat.id.clone();
+    let agent = s.agent_of(&chat.id);
+    let agent_name = chat.agent.as_ref().map(|a| a.name.as_str()).or(agent.map(|a| a.name.as_str())).unwrap_or("Pim");
+    let title = chat.display_title().to_string();
+    let mut row_el = row()
+        .key(format!("recent-chat-{}", chat.id))
         .w_full()
-        .grow(1.0)
-        .center()
-        .gap(32.0)
-        .px(32.0)
-        .pb(36.0)
-        .child(text(greeting_text(s)).key("new-tab-greeting").font(t.text_style(38.0, 600.0).tracking(-0.6)).color(title_color))
-        .child(medallions)
-        .child(recents_block);
-
-    // Bottom corner circles ONLY on the New Tab page.
-    let pending_total = s.pending_approvals().count() + s.unread_notifications();
-    let initial = account_initial(s);
-    let circle_fill = if dark_backdrop { Color::WHITE.alpha(0.14) } else { Color::WHITE.alpha(0.84) };
-    let circle_hover = if dark_backdrop { Color::WHITE.alpha(0.22) } else { Color::WHITE };
-    let circle_border = if dark_backdrop { Color::WHITE.alpha(0.16) } else { Color::BLACK.alpha(0.08) };
-
-    let mut avatar_btn = row()
-        .key("new-tab-user-avatar")
-        .size(40.0, 40.0)
-        .radius(20.0)
-        .center()
-        .backdrop_blur(BackdropBlur::new(16.0).saturate(1.4))
-        .fill(circle_fill)
-        .hover_fill(circle_hover)
-        .border(1.0, circle_border)
-        .shadow(4.0, 14.0, t.shadow_color)
+        .h(52.0)
+        .px(10.0)
+        .gap(12.0)
+        .radius(14.0)
+        .continuous_corners()
+        .center_y()
+        .hover_fill(t.secondary.alpha(0.7))
         .role("button")
-        .label("Open navigation menu")
-        .help("Menu & Pages")
+        .label(title.clone())
+        .help(format!("Open {title}"))
         .focusable(true)
-        .child(text(initial).font(font(15.0, 600.0)).color(title_color))
-        .on_press(|s: &mut Pim| s.toggle_popover(Popover::UserMenu));
-
-    if pending_total > 0 {
-        avatar_btn = avatar_btn.child(el().absolute(28.0, 2.0).size(9.0, 9.0).radius(4.5).fill(t.primary));
+        .child(agent_avatar(s, agent, agent_name, 30.0, t))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title).font(t.body_font(if chat.unread { 600.0 } else { 500.0 })).color(ink).truncate().shrink())
+                .child(meta(agent_name, muted)),
+        )
+        .child(text(ago(s.now(), chat.updated_at)).font(t.meta_font(400.0)).color(muted));
+    if chat.busy {
+        row_el = row_el.child(icon_el(LucideIcon::Loader2, 14.0, t.primary));
     }
-
-    let customize_btn = row()
-        .key("new-tab-customize")
-        .size(40.0, 40.0)
-        .radius(20.0)
-        .center()
-        .backdrop_blur(BackdropBlur::new(16.0).saturate(1.4))
-        .fill(circle_fill)
-        .hover_fill(circle_hover)
-        .border(1.0, circle_border)
-        .shadow(4.0, 14.0, t.shadow_color)
-        .role("button")
-        .label("Customize appearance")
-        .help("Customize")
-        .focusable(true)
-        .child(icon_el(LucideIcon::Pencil, 16.0, title_color))
-        .on_press(|s: &mut Pim| s.toggle_popover(Popover::Customize));
-
-    let corner_bar = row().w_full().px(22.0).pb(20.0).center_y().child(avatar_btn).child(spacer()).child(customize_btn);
-
-    root.child(center_content).child(corner_bar)
+    if chat.unread {
+        row_el = row_el.child(dot(9.0, t.primary).key(format!("recent-unread-{}", chat.id)));
+    }
+    row_el.on_press(move |s: &mut Pim| s.open_chat(&id))
 }

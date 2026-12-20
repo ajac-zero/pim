@@ -73,7 +73,7 @@ impl DeviceStore for MemoryDeviceStore {
     }
 }
 
-/// A JSON file only its owner can read (mode 0600): how Linux keeps it.
+/// A JSON file only its owner can read (mode 0600), used across all platforms.
 pub struct FileDeviceStore {
     path: PathBuf,
 }
@@ -105,50 +105,9 @@ impl DeviceStore for FileDeviceStore {
     }
 }
 
-/// The macOS Keychain: one generic password under the service `dev.pim.outpost`, which holds the credential as JSON.
-#[cfg(target_os = "macos")]
-pub struct KeychainDeviceStore;
-
-#[cfg(target_os = "macos")]
-const KEYCHAIN_SERVICE: &str = "dev.pim.outpost";
-#[cfg(target_os = "macos")]
-const KEYCHAIN_ACCOUNT: &str = "device";
-/// errSecItemNotFound
-#[cfg(target_os = "macos")]
-const NOT_FOUND: i32 = -25300;
-
-#[cfg(target_os = "macos")]
-impl DeviceStore for KeychainDeviceStore {
-    fn load(&self) -> Result<Option<DeviceCredential>> {
-        match security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| Error::Store(format!("The Keychain item is not readable: {e}"))),
-            Err(e) if e.code() == NOT_FOUND => Ok(None),
-            Err(e) => Err(Error::Store(format!("Keychain: {e}"))),
-        }
-    }
-    fn save(&self, credential: &DeviceCredential) -> Result<()> {
-        let bytes = serde_json::to_vec(credential).map_err(|e| Error::Store(e.to_string()))?;
-        security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &bytes).map_err(|e| Error::Store(format!("Keychain: {e}")))
-    }
-    fn delete(&self) -> Result<()> {
-        match security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
-            Ok(()) => Ok(()),
-            Err(e) if e.code() == NOT_FOUND => Ok(()),
-            Err(e) => Err(Error::Store(format!("Keychain: {e}"))),
-        }
-    }
-}
-
-/// The store the app uses: the Keychain on macOS, a private file in the app's folder elsewhere.
+/// The store the app uses on all platforms: a private 0600 file in the app's data folder.
 pub fn default_device_store() -> Box<dyn DeviceStore> {
-    #[cfg(target_os = "macos")]
-    {
-        Box::new(KeychainDeviceStore)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Box::new(FileDeviceStore::new(crate::paths::data_dir().join("device.json")))
-    }
+    Box::new(FileDeviceStore::new(crate::paths::data_dir().join("device.json")))
 }
 
 #[cfg(test)]

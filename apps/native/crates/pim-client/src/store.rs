@@ -1,5 +1,5 @@
-//! Where the API token is kept. The trait lets tests (and a headless run) use memory or a file, so nothing
-//! outside the macOS app ever touches the host's Keychain.
+//! Where the API token is kept: a private 0600 JSON file in the app's config folder across all platforms,
+//! with an in-memory store for tests and headless runs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,7 +39,7 @@ impl CredentialStore for MemoryStore {
     }
 }
 
-/// A JSON file only its owner can read (mode 0600), for Linux and for tests of the real thing.
+/// A JSON file only its owner can read (mode 0600), used across all platforms.
 pub struct FileStore {
     path: PathBuf,
 }
@@ -99,47 +99,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&temp, path).map_err(|e| Error::Store(e.to_string()))
 }
 
-/// The macOS Keychain: one generic password per server, under the service `dev.pim.native`.
-#[cfg(target_os = "macos")]
-pub struct KeychainStore;
-
-#[cfg(target_os = "macos")]
-const KEYCHAIN_SERVICE: &str = "dev.pim.native";
-
-#[cfg(target_os = "macos")]
-impl CredentialStore for KeychainStore {
-    fn load(&self, server: &ServerUrl) -> Result<Option<String>> {
-        use security_framework::passwords::get_generic_password;
-        match get_generic_password(KEYCHAIN_SERVICE, server.as_str()) {
-            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-            // errSecItemNotFound
-            Err(e) if e.code() == -25300 => Ok(None),
-            Err(e) => Err(Error::Store(format!("Keychain: {e}"))),
-        }
-    }
-    fn save(&self, credentials: &Credentials) -> Result<()> {
-        security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, credentials.server.as_str(), credentials.token.as_bytes())
-            .map_err(|e| Error::Store(format!("Keychain: {e}")))
-    }
-    fn delete(&self, server: &ServerUrl) -> Result<()> {
-        match security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, server.as_str()) {
-            Ok(()) => Ok(()),
-            Err(e) if e.code() == -25300 => Ok(()),
-            Err(e) => Err(Error::Store(format!("Keychain: {e}"))),
-        }
-    }
-}
-
-/// The store the app uses: the Keychain on macOS, a private file in the config folder elsewhere.
+/// The store the app uses on all platforms: a private 0600 file in the config folder.
 pub fn default_store() -> Box<dyn CredentialStore> {
-    #[cfg(target_os = "macos")]
-    {
-        Box::new(KeychainStore)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Box::new(FileStore::new(crate::config::config_dir().join("credentials.json")))
-    }
+    Box::new(FileStore::new(crate::config::config_dir().join("credentials.json")))
 }
 
 #[cfg(test)]

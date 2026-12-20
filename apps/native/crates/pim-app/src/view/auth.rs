@@ -46,7 +46,7 @@ pub fn auth(s: &Pim, t: &Tokens) -> El {
     }
     form = form.child(primary("auth-connect", if busy { "Connecting…" } else { "Connect" }, t, !busy, |s| s.submit_auth()).w_full()).child(
         meta(
-            "Make a token in Pim under Settings → Account → API tokens, name it, and copy it: it is shown once. The token stays in Keychain.",
+            "Make a token in Pim under Settings → Account → API tokens, name it, and copy it: it is shown once. The token is saved locally in a private file.",
             t.muted_foreground,
         )
         .wrap(),

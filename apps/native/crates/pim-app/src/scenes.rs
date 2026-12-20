@@ -521,6 +521,32 @@ pub const SCENES: &[Scene] = &[
         s.status = LiveStatus::Offline;
         s.socket_up = false;
     }),
+    ("web-parity-chat", |s| {
+        open_chat(s, false);
+        s.sidebar_collapsed = false;
+        s.canvas_tabs.clear();
+        s.canvas_active = None;
+        s.tabs.active_tab_mut().canvas_open = false;
+    }),
+    ("web-parity-chat-images", |s| {
+        chat_images(s);
+        s.sidebar_collapsed = false;
+        s.tabs.active_tab_mut().canvas_open = false;
+    }),
+    ("web-parity-canvas-openui", |s| {
+        canvas_openui(s);
+        // add second tab to show multi-tab strip
+        s.canvas_tabs = vec!["/workspace/trip.openui".into(), "/workspace/notes.md".into()];
+        s.canvas_active = Some("/workspace/trip.openui".into());
+        // ensure both files are present
+        s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
+    }),
+    ("web-parity-sidebar-collapsed", |s| {
+        canvas_openui(s);
+        s.sidebar_collapsed = true;
+        s.canvas_tabs = vec!["/workspace/trip.openui".into()];
+        s.canvas_active = Some("/workspace/trip.openui".into());
+    }),
 ];
 
 /// Helper used by tests that want to jump straight to a page tab.

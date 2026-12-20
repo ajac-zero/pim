@@ -37,6 +37,7 @@ pub fn auth(s: &Pim, t: &Tokens) -> El {
         .child(row().gap(10.0).center_y().child(
             row().size(40.0, 40.0).radius(20.0).center().fill(t.primary).child(text("P".to_string()).font(font(20.0, 600.0)).color(t.primary_foreground)),
         ))
+        .child(crate::icons::pim_logo_el(28.0))
         .child(text("Connect to Pim".to_string()).font(t.title_font(600.0)).color(t.foreground))
         .child(text("Enter your Pim address and API token to use it natively.".to_string()).font(t.meta_font(400.0)).color(t.muted_foreground).wrap())
         .child(field("Server", server, t))

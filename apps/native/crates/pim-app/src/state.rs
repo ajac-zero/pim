@@ -278,6 +278,7 @@ pub struct Pim {
     /// Whether the window is the one the person is looking at.
     pub focused: bool,
     pub notifier: Notifier,
+    pub launch_at_login: bool,
     /// Text a Copy button asked for, taken by the next frame (which has the `Tx` to copy with).
     pub pending_copy: Option<String>,
     /// Spawner for detaching a tab into a new Pim window.
@@ -379,7 +380,8 @@ impl Pim {
             image_scan: (0, String::new()),
             palette: None,
             focused: true,
-            notifier: Arc::new(|_, _| {}),
+            notifier: Arc::new(|_, _, _| {}),
+            launch_at_login: false,
             pending_copy: None,
             detach_spawner: default_detach_spawner(),
             sidebar_collapsed: false,
@@ -1810,10 +1812,16 @@ impl Pim {
     // ---- desktop notifications & macOS keep-alive ----
 
     /// A notification, when the person wants them and is not looking at the window.
-    pub fn alert(&self, title: &str, body: &str) {
+    pub fn alert(&self, title: &str, body: &str, chat_id: Option<&str>) {
         if self.prefs.notifications && !self.focused {
-            (self.notifier)(title, body);
+            (self.notifier)(title, body, chat_id);
         }
+    }
+
+    /// Sends a test desktop notification that opens the active (or first) chat when clicked.
+    pub fn send_test_notification(&self) {
+        let chat_id = self.active_chat_id().map(str::to_string).or_else(|| self.sidebar.sessions.first().map(|c| c.id.clone()));
+        (self.notifier)("Pim", "Notifications are working. Click to open chat.", chat_id.as_deref());
     }
 
     /// A chat that has a new answer for the person: one that was read before, or that is new to the list.
@@ -1826,7 +1834,7 @@ impl Pim {
                 continue;
             }
             let who = chat.agent.as_ref().map(|a| a.name.as_str()).unwrap_or("Pim");
-            self.alert(who, "has a new reply");
+            self.alert(who, "has a new reply", Some(&chat.id));
         }
     }
 
@@ -1835,7 +1843,7 @@ impl Pim {
         self.load_approvals();
         let Some(approval) = data.get("approval").or(Some(data)).and_then(|v| serde_json::from_value::<Approval>(v.clone()).ok()) else { return };
         if approval.is_pending() && self.seen_approvals.insert(approval.id.clone()) {
-            self.alert("Pim", "An agent needs your approval");
+            self.alert("Pim", "An agent needs your approval", approval.session.as_deref());
         }
     }
 
@@ -1843,11 +1851,10 @@ impl Pim {
     /// person did not turn that off. Elsewhere closing the window ends the app.
     pub fn keeps_running(&self, macos: bool) -> bool {
         use pim_outpost::outpost::LinkState;
-        macos
-            && self.prefs.keep_outpost_running
-            && self.outpost.snap.as_ref().is_some_and(|snap| {
-                snap.paired.is_some() && !snap.paused && matches!(snap.link, LinkState::Online | LinkState::Connecting | LinkState::Reconnecting { .. })
-            })
+        let outpost_active = self.outpost.snap.as_ref().is_some_and(|snap| {
+            snap.paired.is_some() && !snap.paused && matches!(snap.link, LinkState::Online | LinkState::Connecting | LinkState::Reconnecting { .. })
+        });
+        macos && self.prefs.keep_outpost_running && (outpost_active || self.launch_at_login)
     }
 
     /// The window was closed: end the app unless it keeps this computer's Outpost up.
@@ -1872,6 +1879,13 @@ impl Pim {
     pub fn set_notifications(&mut self, on: bool) {
         self.prefs.notifications = on;
         self.save_prefs();
+    }
+
+    pub fn set_launch_at_login(&mut self, on: bool) {
+        let res = if on { crate::background::install() } else { crate::background::uninstall() };
+        if res.is_ok() {
+            self.launch_at_login = on;
+        }
     }
 }
 

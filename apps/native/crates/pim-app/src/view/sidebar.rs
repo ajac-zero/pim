@@ -79,7 +79,9 @@ fn sidebar_header(s: &Pim, t: &Tokens, top_strip: f32) -> El {
         .px(12.0)
         .gap(2.0)
         .center_y()
-        .child(row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(text("Pim".to_string()).font(t.title_font(700.0)).color(t.foreground)))
+        .child(row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(
+            row().items_center().gap(8.0).child(crate::icons::pim_logo_el(14.0)).child(text("Pim".to_string()).font(t.title_font(700.0)).color(t.foreground)),
+        ))
         .child(toolbar_icon_button("sidebar-search-toggle", LucideIcon::Search, "Search chats", search_active, t, |s| {
             s.sidebar_search_open = !s.sidebar_search_open;
             if !s.sidebar_search_open {

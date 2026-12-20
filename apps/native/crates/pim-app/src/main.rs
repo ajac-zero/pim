@@ -2,6 +2,7 @@
 //! window directly to that tab; `pim --snap out.png --scene chat` renders a scene headless.
 
 mod app;
+mod background;
 mod hub;
 mod icons;
 mod images;
@@ -36,6 +37,7 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let launch_tab = TabKind::from_cli_args(&raw_args).or_else(|| TabKind::from_cli_args(rune::extra_args()));
     // Headless runs never touch the keychain or a real token.
+    let start_hidden = raw_args.iter().any(|a| a == "--background");
     let headless =
         rune::extra_args().iter().any(|a| a == "--headless") || raw_args.iter().any(|a| a == "--snap" || a == "--tree" || a == "--script" || a == "--video");
     let store: Arc<dyn CredentialStore> = if headless { Arc::new(pim_client::credentials::MemoryStore::new()) } else { Arc::from(default_store()) };
@@ -58,13 +60,27 @@ fn main() {
         pim.handle = Some(handle);
         pim.launch_tab = launch_tab;
         if !headless {
-            pim.notifier = notify::system_notifier();
+            let notify_handle = pim.handle.clone();
+            pim.notifier = notify::system_notifier(Arc::new(move |chat_id| {
+                if let Some(h) = &notify_handle {
+                    h.update(move |s, _| {
+                        if !chat_id.is_empty() {
+                            s.open_chat(&chat_id);
+                        }
+                    });
+                }
+            }));
+            pim.launch_at_login = background::is_installed();
         }
         // A headless run never starts an Outpost: it must not connect, touch the Keychain or run anything.
         pim.outpost.enabled = !headless;
         pim.start();
         pim
     })
-    .on_ready(|_| {})
+    .on_ready(move |_| {
+        if start_hidden {
+            notify::hide_app();
+        }
+    })
     .run();
 }

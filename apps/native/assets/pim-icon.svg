@@ -1,18 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <!-- Pim's app icon: a geometric P in Tokyo Night's blues on its night background. The body is 824 points in a 1024 canvas, as macOS app icons are. -->
-  <defs>
-    <linearGradient id="night" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#292e42"/>
-      <stop offset="1" stop-color="#16161e"/>
-    </linearGradient>
-    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#7dcfff"/>
-      <stop offset="0.55" stop-color="#7aa2f7"/>
-      <stop offset="1" stop-color="#bb9af7"/>
-    </linearGradient>
-  </defs>
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#night)"/>
-  <rect x="101" y="101" width="822" height="822" rx="185" fill="none" stroke="#414868" stroke-opacity="0.7" stroke-width="2"/>
-  <path fill-rule="evenodd" fill="url(#mark)" d="M362 300H540a152 152 0 0 1 0 304H462V724H362ZM462 392V512H540a60 60 0 0 0 0-120Z"/>
-  <circle cx="676" cy="704" r="44" fill="#9ece6a"/>
+  <!-- Official Pim pixel logo on a macOS 824pt squircle (#18181b). -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#18181b"/>
+  <rect x="101" y="101" width="822" height="822" rx="185" fill="none" stroke="#2e2e36" stroke-width="2"/>
+  <g shape-rendering="crispEdges">
+    <rect x="208" y="360" width="228" height="76" fill="#e48a7a"/>
+    <rect x="208" y="436" width="76" height="76" fill="#4f8eb3"/>
+    <rect x="360" y="436" width="76" height="76" fill="#e48a7a"/>
+    <rect x="512" y="436" width="304" height="76" fill="#a88cd6"/>
+    <rect x="208" y="512" width="152" height="76" fill="#4f8eb3"/>
+    <rect x="436" y="512" width="76" height="76" fill="#eab65d"/>
+    <rect x="588" y="512" width="76" height="76" fill="#a88cd6"/>
+    <rect x="740" y="512" width="76" height="76" fill="#a88cd6"/>
+    <rect x="208" y="588" width="76" height="76" fill="#4f8eb3"/>
+    <rect x="436" y="588" width="76" height="76" fill="#eab65d"/>
+    <rect x="588" y="588" width="76" height="76" fill="#a88cd6"/>
+    <rect x="740" y="588" width="76" height="76" fill="#a88cd6"/>
+  </g>
 </svg>

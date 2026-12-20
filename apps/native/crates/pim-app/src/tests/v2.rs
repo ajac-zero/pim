@@ -124,3 +124,42 @@ fn computer_app_opens_as_webview_app_instead_of_raw_html() {
     assert!(file.web_url.as_deref().unwrap().ends_with("/api/computer-app-assets/u1/app-42/id1/tok1/index.html"));
     assert!(h.has("canvas-webapp") && h.has("pip-chat") && h.has("canvas-reload") && h.has("canvas-open-browser"));
 }
+
+#[test]
+fn sidebar_polish_icon_favorites_collapsed_clearance_footer_and_pinned_chats() {
+    let mut h = Harness::boot(|s| scenes::open_chat(s, false));
+
+    // 1. Pinned section disappears completely when nothing is pinned.
+    assert!(!h.has("sidebar-pinned"), "pinned section must hide when no chats are pinned");
+
+    // 2. Favorites are a single horizontal row of 4 icon-only buttons.
+    let (fx, fy) = h.rt.find("hd-files").expect("hd-files");
+    let (cx, cy) = h.rt.find("hd-coding").expect("hd-coding");
+    let (sx, sy) = h.rt.find("hd-schedule").expect("hd-schedule");
+    let (mx, my) = h.rt.find("hd-computers").expect("hd-computers");
+    assert!((fy - cy).abs() < 1.0 && (fy - sy).abs() < 1.0 && (fy - my).abs() < 1.0);
+    assert!(fx < cx && cx < sx && sx < mx);
+
+    // 3. Footer collapses Personal into the user button (hd-menu).
+    assert!(h.has("hd-menu"));
+    assert!(h.rt.find_all_by_role("button", "Account and pages").len() == 1);
+
+    // 4. Pinning a chat shows the PINNED section; unpinning hides it again.
+    let chat_id = h.rt.state.sidebar.sessions[0].id.clone();
+    let pin_key = format!("pin-chat-{chat_id}");
+    assert!(h.has(&pin_key));
+    h.click(&pin_key);
+    assert!(h.rt.state.is_chat_pinned(&chat_id));
+    assert!(h.has("sidebar-pinned"), "pinned section should appear once a chat is pinned");
+    h.click(&pin_key);
+    assert!(!h.rt.state.is_chat_pinned(&chat_id));
+    assert!(!h.has("sidebar-pinned"), "pinned section should disappear once unpinned");
+
+    // 5. Closing the sidebar renders collapsed-top-bar so the inset card clears the macOS stoplights.
+    h.click("sidebar-toggle");
+    assert!(!h.rt.state.sidebar_open);
+    assert!(h.has("collapsed-top-bar"));
+    let (_, top_y) = h.rt.find("collapsed-top-bar").expect("collapsed-top-bar");
+    let (_, body_y) = h.rt.find("body").expect("body");
+    assert!(body_y > top_y + 40.0, "body must sit below collapsed top bar");
+}

@@ -1698,6 +1698,19 @@ impl Pim {
         self.sidebar_open = !self.sidebar_open;
     }
 
+    pub fn is_chat_pinned(&self, id: &str) -> bool {
+        self.prefs.pinned_chats.iter().any(|p| p == id)
+    }
+
+    pub fn toggle_pin_chat(&mut self, id: &str) {
+        if let Some(pos) = self.prefs.pinned_chats.iter().position(|p| p == id) {
+            self.prefs.pinned_chats.remove(pos);
+        } else {
+            self.prefs.pinned_chats.push(id.to_string());
+        }
+        self.save_prefs();
+    }
+
     pub fn toggle_canvas_expanded(&mut self) {
         self.canvas_expanded = !self.canvas_expanded;
     }

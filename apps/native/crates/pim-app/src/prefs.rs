@@ -44,6 +44,8 @@ pub struct Prefs {
     pub keep_outpost_running: bool,
     /// Desktop notifications for a new reply or approval while the app is not the front window.
     pub notifications: bool,
+    /// Chat session IDs pinned to the top of the sidebar, in display order.
+    pub pinned_chats: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -58,6 +60,7 @@ impl Default for Prefs {
             per_agent: BTreeMap::new(),
             keep_outpost_running: true,
             notifications: true,
+            pinned_chats: Vec::new(),
         }
     }
 }
@@ -121,6 +124,7 @@ impl Prefs {
             per_agent,
             keep_outpost_running: value.get("keep_outpost_running").and_then(Value::as_bool).unwrap_or(defaults.keep_outpost_running),
             notifications: value.get("notifications").and_then(Value::as_bool).unwrap_or(defaults.notifications),
+            pinned_chats: parse_pinned_chats(&value),
         }
     }
 
@@ -162,11 +166,26 @@ impl Prefs {
             "per_agent": Value::Object(per_agent_obj),
             "keep_outpost_running": self.keep_outpost_running,
             "notifications": self.notifications,
+            "pinned_chats": self.pinned_chats,
         });
         if std::fs::create_dir_all(dir).is_ok() {
             let _ = std::fs::write(Self::path(dir), serde_json::to_vec_pretty(&value).unwrap_or_default());
         }
     }
+}
+
+fn parse_pinned_chats(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = value.get("pinned_chats").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && !out.iter().any(|existing: &String| existing == id)
+            {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn parse_wallpaper(value: &Value) -> Option<Wallpaper> {
@@ -209,6 +228,7 @@ mod tests {
             per_agent,
             keep_outpost_running: false,
             notifications: false,
+            pinned_chats: vec!["c1".into(), "c2".into()],
         };
         prefs.save(dir.path());
         let loaded = Prefs::load(dir.path());

@@ -80,8 +80,9 @@ fn sync_canvas_webview(s: &Pim, viewport: (f32, f32), overlay_open: bool) {
     let bezel_l = if s.sidebar_open { 0.0 } else { 8.0 };
     let stage_w = (viewport.0 - sidebar_w - bezel_l - 8.0).max(320.0);
 
-    // Canvas header is 48px + 1px hairline inside the 8px top bezel and 1px card border.
-    let top_inset = 8.0 + 49.0;
+    // Canvas header is 48px + 1px hairline inside the top bezel (or collapsed top bar) and 1px card border.
+    let top_frame = if s.sidebar_open { 8.0 } else { sidebar::TOP_BAR_HEIGHT };
+    let top_inset = top_frame + 49.0;
     let wv_x = sidebar_w + bezel_l + 1.0;
     let wv_y = top_inset;
     let wv_w = (stage_w - 2.0).max(0.0);
@@ -143,17 +144,31 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .pt(8.0)
+        .pt(if s.sidebar_open { 8.0 } else { 0.0 })
         .pb(8.0)
         .pr(8.0)
         .pl(bezel_l)
         .child(stage_content);
 
-    let mut frame = row().key("arc-shell").w_full().h_full().min_h(0.0).fill(t.frame);
-    if s.sidebar_open {
-        frame = frame.child(sidebar::sidebar(s, t, leading));
-    }
-    frame = frame.child(stage);
+    let mut frame = if s.sidebar_open {
+        row()
+            .key("arc-shell")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .fill(t.frame)
+            .child(sidebar::sidebar(s, t, leading))
+            .child(stage)
+    } else {
+        col()
+            .key("arc-shell")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .fill(t.frame)
+            .child(sidebar::collapsed_top_bar(s, t, leading))
+            .child(stage)
+    };
     if s.canvas_open() && s.active_chat_id().is_some() {
         frame = frame.child(pip::pip_chat(s, t, viewport));
     }

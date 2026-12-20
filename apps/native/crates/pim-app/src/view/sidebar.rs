@@ -1,6 +1,6 @@
 //! Arc-inspired left sidebar: traffic-light bar with collapse & unread bell, ⌘K search pill,
-//! 2x2 Favorites grid (Files, Coding, Schedule, Computers), Pinned agents, + New Chat,
-//! age-grouped chat list, and bottom Space/Account/Settings footer.
+//! single-row icon Favorites bar (Files, Coding, Schedule, Computers), Pinned chats (hidden when empty),
+//! + New Chat, age-grouped chat list with per-chat pin buttons, and collapsed User/Account + Settings footer.
 
 use pim_client::model::Session;
 use rune::{Color, El, ScrollSpec, col, el, row, text};
@@ -16,43 +16,66 @@ pub const TOP_BAR_HEIGHT: f32 = 44.0;
 pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
     let top = top_bar(s, t, leading_inset);
     let search = search_pill(s, t);
-    let favs = favorites_grid(s, t);
-    let pinned = pinned_agents(s, t);
+    let favs = favorites_row(s, t);
+    let pinned = pinned_chats_section(s, t);
     let new_chat = new_chat_row(t);
     let chats = chat_list(s, t);
     let footer = sidebar_footer(s, t);
 
-    col()
+    let mut sb = col()
         .key("sidebar")
         .w(SIDEBAR_WIDTH)
         .h_full()
         .min_h(0.0)
         .fill(t.frame)
         .child(top)
-        .child(col().w_full().px(10.0).gap(10.0).pb(8.0).child(search).child(favs))
-        .child(pinned)
-        .child(col().w_full().px(10.0).py(4.0).child(hairline_h(t)))
+        .child(col().w_full().px(10.0).gap(8.0).pb(6.0).child(search).child(favs));
+
+    if let Some(pinned_el) = pinned {
+        sb = sb.child(pinned_el);
+    }
+
+    sb.child(col().w_full().px(10.0).py(4.0).child(hairline_h(t)))
         .child(col().w_full().px(10.0).py(2.0).child(new_chat))
         .child(chats)
         .child(footer)
 }
 
-fn top_bar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
-    let unread = s.unread_chats().len();
-    let collapse = row()
+/// Top frame bar rendered above the inset card when the sidebar is collapsed so the UI clears
+/// the macOS traffic lights and keeps the sidebar toggle and unread bell accessible.
+pub fn collapsed_top_bar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
+    let expand = row()
         .key("sidebar-toggle")
         .size(28.0, 28.0)
         .radius(8.0)
         .continuous_corners()
         .center()
         .role("button")
-        .label("Hide sidebar")
-        .help(format!("Hide sidebar ({})", shortcut("\\")))
+        .label("Show sidebar")
+        .help(format!("Show sidebar ({})", shortcut("\\")))
         .focusable(true)
         .hover_fill(t.frame_tile_hover)
         .child(icon_el(LucideIcon::PanelLeft, 15.5, t.muted_foreground))
         .on_press(|s: &mut Pim| s.toggle_sidebar());
 
+    let bell = unread_bell(s, t);
+
+    row()
+        .key("collapsed-top-bar")
+        .w_full()
+        .h(TOP_BAR_HEIGHT)
+        .pr(10.0)
+        .center_y()
+        .fill(t.frame)
+        .window_drag()
+        .child(el().w(leading_inset.max(10.0)).h_full().window_drag())
+        .child(expand)
+        .child(el().grow(1.0).h_full().window_drag())
+        .child(bell)
+}
+
+fn unread_bell(s: &Pim, t: &Tokens) -> El {
+    let unread = s.unread_chats().len();
     let bell_active = s.popover == Some(Popover::Unread);
     let mut bell = row()
         .key("hd-bell")
@@ -85,6 +108,25 @@ fn top_bar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
                 .child(text(if unread > 9 { "9+".to_string() } else { unread.to_string() }).font(font(9.5, 700.0)).color(t.background)),
         );
     }
+    bell
+}
+
+fn top_bar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
+    let collapse = row()
+        .key("sidebar-toggle")
+        .size(28.0, 28.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label("Hide sidebar")
+        .help(format!("Hide sidebar ({})", shortcut("\\")))
+        .focusable(true)
+        .hover_fill(t.frame_tile_hover)
+        .child(icon_el(LucideIcon::PanelLeft, 15.5, t.muted_foreground))
+        .on_press(|s: &mut Pim| s.toggle_sidebar());
+
+    let bell = unread_bell(s, t);
 
     row()
         .key("sidebar-top")
@@ -125,7 +167,7 @@ fn search_pill(s: &Pim, t: &Tokens) -> El {
         })
 }
 
-fn favorites_grid(s: &Pim, t: &Tokens) -> El {
+fn favorites_row(s: &Pim, t: &Tokens) -> El {
     let page = s.active_page();
     let (_, tone) = s.outpost.badge();
     let outpost_dot = match tone {
@@ -135,14 +177,12 @@ fn favorites_grid(s: &Pim, t: &Tokens) -> El {
         crate::outpost::Tone::Quiet => None,
     };
 
-    let r1 = row()
+    row()
+        .key("sidebar-favorites")
         .w_full()
         .gap(6.0)
         .child(fav_tile("hd-files", LucideIcon::Folder, "Files", page == Some(PageKind::Files), None, t, |s| s.open_page(PageKind::Files)))
-        .child(fav_tile("hd-coding", LucideIcon::Code2, "Coding", page == Some(PageKind::Coding), None, t, |s| s.open_page(PageKind::Coding)));
-    let r2 = row()
-        .w_full()
-        .gap(6.0)
+        .child(fav_tile("hd-coding", LucideIcon::Code2, "Coding", page == Some(PageKind::Coding), None, t, |s| s.open_page(PageKind::Coding)))
         .child(fav_tile("hd-schedule", LucideIcon::Clock, "Schedule", page == Some(PageKind::Triggers), None, t, |s| s.open_page(PageKind::Triggers)))
         .child(fav_tile(
             "hd-computers",
@@ -152,9 +192,7 @@ fn favorites_grid(s: &Pim, t: &Tokens) -> El {
             outpost_dot,
             t,
             |s| s.toggle_popover(Popover::Outposts),
-        ));
-
-    col().key("sidebar-favorites").w_full().gap(6.0).child(r1).child(r2)
+        ))
 }
 
 fn fav_tile(
@@ -170,12 +208,10 @@ fn fav_tile(
         .key(key.to_string())
         .w(0.0)
         .grow(1.0)
-        .h(40.0)
-        .px(10.0)
-        .gap(7.0)
+        .h(34.0)
         .radius(10.0)
         .continuous_corners()
-        .center_y()
+        .center()
         .role("button")
         .label(label.to_string())
         .help(label.to_string())
@@ -184,57 +220,46 @@ fn fav_tile(
         .fill(if active { t.frame_active } else { t.frame_tile })
         .border(1.0, if active { t.primary.alpha(0.35) } else { t.border })
         .hover_fill(t.frame_tile_hover)
-        .child(icon_el(icon, 14.5, if active { t.foreground } else { t.muted_foreground }))
-        .child(text(label.to_string()).font(font(12.5, if active { 600.0 } else { 500.0 })).color(t.foreground).truncate().shrink());
+        .child(icon_el(icon, 15.5, if active { t.foreground } else { t.muted_foreground }));
 
     if let Some(c) = status_dot {
-        tile = tile.child(el().absolute(92.0, 6.0).size(6.0, 6.0).radius(3.0).fill(c));
+        tile = tile.child(el().absolute(39.0, 6.0).size(6.0, 6.0).radius(3.0).fill(c));
     }
 
     tile.on_press(on_press)
 }
 
-fn pinned_agents(s: &Pim, t: &Tokens) -> El {
-    if s.agents.is_empty() {
-        return col().w_full();
+fn pinned_chats_section(s: &Pim, t: &Tokens) -> Option<El> {
+    if s.prefs.pinned_chats.is_empty() {
+        return None;
     }
+    let active_chat = s.active_chat_id();
+    let pinned: Vec<&Session> = s
+        .prefs
+        .pinned_chats
+        .iter()
+        .filter_map(|id| s.sidebar.sessions.iter().find(|c| c.id == *id))
+        .filter(|c| !c.done || active_chat == Some(c.id.as_str()))
+        .collect();
+
+    if pinned.is_empty() {
+        return None;
+    }
+
     let mut section = col()
         .key("sidebar-pinned")
         .w_full()
         .px(10.0)
-        .pt(6.0)
+        .pt(4.0)
         .pb(4.0)
         .gap(2.0)
         .child(row().px(8.0).pb(3.0).child(text("PINNED".to_string()).font(font(10.5, 600.0)).color(t.muted_foreground)));
 
-    for ag in s.agents.iter().take(5) {
-        let id = ag.id.clone();
-        let name = ag.name.clone();
-        let active = matches!(
-            &s.tabs.active_tab().kind,
-            crate::tabs::TabKind::NewChat { agent_id: Some(aid) } if aid == &ag.id
-        );
-        section = section.child(
-            row()
-                .key(format!("pinned-agent-{}", ag.id))
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(9.0)
-                .radius(8.0)
-                .continuous_corners()
-                .center_y()
-                .role("button")
-                .label(format!("New chat with {name}"))
-                .focusable(true)
-                .fill(if active { t.frame_active } else { Color::TRANSPARENT })
-                .hover_fill(t.frame_tile_hover)
-                .child(agent_avatar(s, Some(ag), &name, 20.0, t))
-                .child(text(name).font(font(13.0, if active { 600.0 } else { 500.0 })).color(t.foreground).truncate().grow(1.0))
-                .on_press(move |s: &mut Pim| s.new_chat(Some(id.clone()))),
-        );
+    for sess in pinned {
+        let is_active = active_chat == Some(sess.id.as_str());
+        section = section.child(chat_row(s, sess, is_active, true, t));
     }
-    section
+    Some(section)
 }
 
 fn new_chat_row(t: &Tokens) -> El {
@@ -263,6 +288,7 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
         .sidebar
         .sessions
         .iter()
+        .filter(|c| !s.is_chat_pinned(&c.id))
         .filter(|c| !c.done || active_chat.as_deref() == Some(c.id.as_str()))
         .collect();
     sessions.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
@@ -298,7 +324,7 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
             .child(row().px(8.0).pb(2.0).child(text(label.to_string()).font(font(10.5, 600.0)).color(t.muted_foreground)));
         for sess in group {
             let is_active = active_chat.as_deref() == Some(sess.id.as_str());
-            sec = sec.child(chat_row(s, sess, is_active, t));
+            sec = sec.child(chat_row(s, sess, is_active, false, t));
         }
         list = list.child(sec);
     }
@@ -312,8 +338,9 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
         .child(list)
 }
 
-fn chat_row(s: &Pim, sess: &Session, active: bool, t: &Tokens) -> El {
+fn chat_row(s: &Pim, sess: &Session, active: bool, pinned: bool, t: &Tokens) -> El {
     let id = sess.id.clone();
+    let pin_id = sess.id.clone();
     let title = sess.display_title().to_string();
     let waiting = s.approvals_for(&sess.id).count() > 0;
     let running = sess.busy;
@@ -329,12 +356,32 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, t: &Tokens) -> El {
         None
     };
 
+    let pin_btn = row()
+        .key(format!("pin-chat-{}", sess.id))
+        .size(22.0, 22.0)
+        .radius(6.0)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label(if pinned { "Unpin chat" } else { "Pin chat" })
+        .help(if pinned { "Unpin chat" } else { "Pin chat" })
+        .checked(pinned)
+        .focusable(true)
+        .hover_fill(t.frame_active)
+        .child(icon_el(
+            LucideIcon::Pin,
+            12.0,
+            if pinned { t.primary } else { t.muted_foreground.alpha(0.55) },
+        ))
+        .on_press(move |s: &mut Pim| s.toggle_pin_chat(&pin_id));
+
     let mut r = row()
         .key(format!("sb-chat-{}", sess.id))
         .w_full()
         .h(32.0)
-        .px(9.0)
-        .gap(8.0)
+        .pl(9.0)
+        .pr(5.0)
+        .gap(6.0)
         .radius(8.0)
         .continuous_corners()
         .center_y()
@@ -358,7 +405,7 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, t: &Tokens) -> El {
         r = r.child(dot(6.0, c));
     }
 
-    r.on_press(move |s: &mut Pim| s.open_chat(&id))
+    r.child(pin_btn).on_press(move |s: &mut Pim| s.open_chat(&id))
 }
 
 fn sidebar_footer(s: &Pim, t: &Tokens) -> El {
@@ -374,28 +421,29 @@ fn sidebar_footer(s: &Pim, t: &Tokens) -> El {
         .unwrap_or("Anibal")
         .to_string();
 
-    let mut space_row = row()
+    let mut user_btn = row()
         .key("hd-menu")
-        .w_full()
-        .h(32.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(36.0)
         .px(8.0)
-        .gap(8.0)
+        .gap(9.0)
         .radius(8.0)
         .continuous_corners()
         .center_y()
         .role("button")
         .label("Account and pages")
-        .help("Spaces, approvals, memory and agents")
+        .help("Personal space, approvals, memory and agents")
         .checked(menu_active)
         .focusable(true)
         .fill(if menu_active { t.frame_active } else { Color::TRANSPARENT })
         .hover_fill(t.frame_tile_hover)
-        .child(icon_el(LucideIcon::Package, 14.5, t.muted_foreground))
-        .child(text("Personal".to_string()).font(font(12.5, 500.0)).color(t.foreground).grow(1.0));
+        .child(user_avatar(&account_initial(s), 24.0, t))
+        .child(text(username).font(font(13.0, 500.0)).color(t.foreground).truncate().shrink().grow(1.0));
     if pending > 0 {
-        space_row = space_row.child(dot(6.5, t.warning));
+        user_btn = user_btn.child(dot(6.5, t.warning));
     }
-    space_row = space_row
+    user_btn = user_btn
         .child(icon_el(LucideIcon::MoreHorizontal, 15.0, t.muted_foreground))
         .on_press(|s: &mut Pim| s.toggle_popover(Popover::UserMenu));
 
@@ -416,24 +464,13 @@ fn sidebar_footer(s: &Pim, t: &Tokens) -> El {
         .child(icon_el(LucideIcon::Settings, 15.5, if settings_active { t.foreground } else { t.muted_foreground }))
         .on_press(|s: &mut Pim| s.open_page(PageKind::Settings));
 
-    let account_row = row()
-        .w_full()
-        .h(36.0)
-        .px(8.0)
-        .gap(9.0)
-        .center_y()
-        .child(user_avatar(&account_initial(s), 24.0, t))
-        .child(text(username).font(font(13.0, 500.0)).color(t.foreground).truncate().grow(1.0))
-        .child(settings_btn);
-
     col()
         .key("sidebar-footer")
         .w_full()
         .px(10.0)
         .pb(10.0)
         .pt(4.0)
-        .gap(4.0)
+        .gap(6.0)
         .child(hairline_h(t))
-        .child(space_row)
-        .child(account_row)
+        .child(row().w_full().gap(4.0).center_y().child(user_btn).child(settings_btn))
 }

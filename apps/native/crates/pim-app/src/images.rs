@@ -8,7 +8,9 @@ use base64::Engine as _;
 use pim_client::transcript::{Block, FenceKind, ImageSource, Item, build_transcript, reply_items};
 use rune::Pixels;
 
-use crate::state::{FileKind2, Pim, Target};
+use crate::state::{FileKind2, Pim};
+use crate::tabs::TabKind;
+use crate::theme::Wallpaper;
 
 /// The longest side a decoded picture keeps: larger ones are scaled down, so a photo does not fill the GPU.
 const MAX_EDGE: u32 = 2048;
@@ -120,10 +122,33 @@ impl Pim {
         self.images.slots.insert(key, slot);
     }
 
-    /// Asks for every picture the open chat and the open file show. Cheap when nothing changed since the last frame.
+    /// Starts decoding a user-picked local wallpaper image off the UI thread.
+    pub fn request_local_wallpaper(&mut self, path: &str) {
+        let key = wallpaper_key(path);
+        if self.images.slots.contains_key(&key) {
+            return;
+        }
+        self.images.slots.insert(key.clone(), Slot::Loading);
+        let done = key.clone();
+        let path_owned = path.to_string();
+        let Some(handle) = self.handle.clone() else {
+            let decoded = std::fs::read(&path_owned).ok().and_then(|bytes| decode(&bytes));
+            self.image_decoded(done, decoded);
+            return;
+        };
+        std::thread::spawn(move || {
+            let decoded = std::fs::read(&path_owned).ok().and_then(|bytes| decode(&bytes));
+            handle.update(move |s, _| s.image_decoded(done, decoded));
+        });
+    }
+
+    /// Asks for every picture the open chat, the open file, and any custom wallpaper show. Cheap when nothing changed since the last frame.
     pub fn request_images(&mut self) {
-        let chat_id = match &self.target {
-            Target::Chat(id) => id.clone(),
+        if let Wallpaper::CustomImage(path) = &self.prefs.wallpaper.clone() {
+            self.request_local_wallpaper(path);
+        }
+        let chat_id = match &self.tabs.active_tab().kind {
+            TabKind::Chat { chat_id } => chat_id.clone(),
             _ => String::new(),
         };
         let marker = (
@@ -169,6 +194,11 @@ impl Pim {
 /// The key an inline picture of a message is kept under.
 pub fn inline_key(message: &str, n: usize) -> String {
     format!("inline:{message}:{n}")
+}
+
+/// The key a local New Tab wallpaper is kept under.
+pub fn wallpaper_key(path: &str) -> String {
+    format!("wallpaper:{path}")
 }
 
 #[cfg(test)]

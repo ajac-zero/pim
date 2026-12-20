@@ -314,10 +314,10 @@ fn an_unpaired_computer_pairs_with_one_press_connects_pauses_runs_a_task_and_sto
 
     // Unpaired: one primary button, the name already filled in, the badge says so, and no live controls.
     assert_eq!(badge(&c.h), "Not paired");
-    c.h.click("nav-Outpost");
+    c.h.open_menu_page("outpost");
     c.h.until("the list of computers", |s| s.outposts.data.is_some());
     c.h.frames(2);
-    assert!(c.h.has("outpost-enable") && c.h.has("outpost-name") && c.h.has("outpost-badge"));
+    assert!(c.h.has("outpost-enable") && c.h.has("outpost-name") && c.h.has("tb-outposts"));
     assert!(!c.h.has("outpost-pause") && !c.h.has("outpost-stop") && !c.h.has("outpost-connect"));
     assert_eq!(c.h.rt.state.outpost.name.text, pim_outpost::pairing::default_name(), "pre-filled with this computer's name");
     assert!(c.ws.quiet_for(Duration::from_millis(300)), "nothing connects before the person says so");
@@ -414,7 +414,7 @@ fn an_unpaired_computer_pairs_with_one_press_connects_pauses_runs_a_task_and_sto
 #[test]
 fn the_computer_cannot_be_enabled_without_being_signed_in_to_pim_and_a_refused_pairing_says_why() {
     let mut c = boot(Start { signed_in: false, ..Start::default() });
-    c.h.click("outpost-badge");
+    c.h.open_menu_page("outpost");
     assert!(c.h.has("outpost-enable"));
     c.h.rt.click("outpost-enable");
     c.h.frames(2);
@@ -423,7 +423,7 @@ fn the_computer_cannot_be_enabled_without_being_signed_in_to_pim_and_a_refused_p
 
     let mut c = boot(Start::default());
     c.h.fake.answer("POST", "/api/outposts", 400, json!({ "error": "bad_request", "message": "Your plan has no more computers" }));
-    c.h.click("nav-Outpost");
+    c.h.open_menu_page("outpost");
     c.h.click("outpost-enable");
     c.h.until("the refusal", |s| s.outpost.error.is_some());
     assert!(c.h.rt.state.outpost.error.as_deref().unwrap().contains("Your plan has no more computers"));
@@ -442,13 +442,12 @@ fn a_paired_computer_connects_by_itself_at_launch_unless_it_was_left_paused() {
     assert_eq!(conn.authorization.as_deref(), Some(format!("Bearer {DEVICE_TOKEN}").as_str()));
     conn.until("hello", |f| f["type"] == "hello");
     c.h.until("online", |s| s.outpost.badge().0 == "Online");
-    assert!(c.h.has("outpost-badge"), "the sidebar badge shows it from any page");
 
     // paired and left paused: it does not connect by itself, says Paused, and Connect connects it, still paused
     let mut c = boot(Start { paired: true, paused: true, ..Start::default() });
     assert!(c.ws.quiet_for(Duration::from_millis(500)), "a paused Outpost is not started behind the person's back");
     assert_eq!(badge(&c.h), "Paused");
-    c.h.click("nav-Outpost");
+    c.h.open_menu_page("outpost");
     assert!(c.h.has("outpost-connect") && c.h.has("outpost-resume"));
     c.h.click("outpost-connect");
     let conn = c.ws.accept();
@@ -461,19 +460,19 @@ fn a_paired_computer_connects_by_itself_at_launch_unless_it_was_left_paused() {
 }
 
 #[test]
-fn the_sidebar_badge_is_on_every_page_and_takes_you_to_the_outpost() {
+fn the_toolbar_outpost_popover_is_on_every_active_tab_and_opens_the_outpost_page() {
     let mut c = boot(Start { paired: true, ..Start::default() });
     c.ws.accept();
     c.h.until("online", |s| s.outpost.badge().0 == "Online");
-    for nav in [Nav::Chats, Nav::Coding, Nav::Files, Nav::Settings] {
-        c.h.rt.state.nav = nav;
+    for page in [PageKind::Coding, PageKind::Files, PageKind::Settings] {
+        c.h.rt.update(move |s, _| s.open_page(page));
         c.h.frames(2);
-        assert!(c.h.has("outpost-badge"), "no badge on {nav:?}");
+        assert!(c.h.has("tb-outposts"), "no toolbar outpost icon on {page:?}");
     }
-    c.h.rt.state.nav = Nav::Settings;
-    c.h.frames(2);
-    c.h.click("outpost-badge");
-    assert_eq!(c.h.rt.state.nav, Nav::Outpost);
+    c.h.click("tb-outposts");
+    assert!(c.h.has("popover-outposts") && c.h.has("pop-outpost-pause") && c.h.has("pop-outpost-reconnect"));
+    c.h.click("pop-open-outpost");
+    assert_eq!(c.h.rt.state.active_page(), Some(PageKind::Outpost));
     c.h.until("the list", |s| s.outposts.data.is_some());
     c.h.frames(2);
     assert!(c.h.has("outpost-this"));
@@ -499,7 +498,7 @@ fn permissions_are_shown_as_they_are_each_opens_its_pane_and_refresh_reads_them_
         ..Start::default()
     });
     c.ws.accept();
-    c.h.click("nav-Outpost");
+    c.h.open_menu_page("outpost");
     c.h.until("the page", |s| s.outpost.snap.is_some());
     c.h.frames(3);
     for key in [
@@ -538,7 +537,7 @@ fn a_computer_another_one_took_the_token_from_stops_and_says_so_and_a_removed_on
     conn.close_with(4409);
     c.h.until("replaced", |s| s.outpost.badge().0 == "Replaced");
     assert_eq!(c.h.rt.state.outpost.badge().1, Tone::Bad);
-    c.h.click("nav-Outpost");
+    c.h.open_menu_page("outpost");
     c.h.frames(2);
     assert!(c.h.rt.accessibility_json().to_string().contains("Another computer connected"));
     assert!(c.h.has("outpost-connect"), "the person can take the token back");
@@ -594,7 +593,7 @@ fn the_command_palette_pauses_resumes_reconnects_and_stops_the_outpost_and_opens
     c.h.chord('k');
     c.h.type_text("open outpost");
     c.h.press(Key::Enter);
-    assert_eq!(c.h.rt.state.nav, Nav::Outpost);
+    assert_eq!(c.h.rt.state.active_page(), Some(PageKind::Outpost));
 }
 
 #[test]
@@ -606,5 +605,5 @@ fn an_unpaired_computer_has_no_outpost_commands_but_still_a_way_to_its_page() {
     c.h.chord('k');
     c.h.type_text("open outpost");
     c.h.press(Key::Enter);
-    assert_eq!(c.h.rt.state.nav, Nav::Outpost);
+    assert_eq!(c.h.rt.state.active_page(), Some(PageKind::Outpost));
 }

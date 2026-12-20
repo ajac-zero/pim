@@ -318,27 +318,3 @@ pub fn clock(ms: u64) -> String {
     let seconds = ms / 1000 % 86_400;
     format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
 }
-
-/// The pill at the foot of the nav: this computer's state and how much it is doing, always visible, and a way to its page.
-pub fn badge_row(s: &Pim, t: &Tokens, selected: bool) -> El {
-    let (label, tone) = s.outpost.badge();
-    row()
-        .key("outpost-badge")
-        .w_full()
-        .h(30.0)
-        .px(10.0)
-        .radius(12.0)
-        .gap(8.0)
-        .center_y()
-        .role("button")
-        .label(format!("This computer: {label}"))
-        .help("This computer as an Outpost: open its page")
-        .focusable(true)
-        .fill(if selected { t.sidebar_accent } else { rune::Color::TRANSPARENT })
-        .hover_fill(t.sidebar_accent)
-        .child(dot(8.0, tone_color(tone, t)))
-        .child(text("This computer".to_string()).font(font(META, 400.0)).color(t.muted_foreground))
-        .child(spacer())
-        .child(text(label).font(font(META, 500.0)).color(t.foreground))
-        .on_press(|s: &mut Pim| s.open_nav(crate::state::Nav::Outpost))
-}

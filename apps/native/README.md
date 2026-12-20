@@ -1,8 +1,7 @@
 # Pim for the desktop
 
 The native Pim app, drawn on the GPU by [Rune](https://github.com/anomalyco/rune) and written in Rust. It signs in to a Pim with an API
-token and does what the web app does: the sidebar, live streaming chats, the canvas beside them, ` ```ui ` blocks drawn natively by
-[openui-rune](https://github.com/ajac-zero/openui-rune), approvals, coding threads, agents, triggers, memory, notifications and files.
+token and wraps everything in an Apple macOS Sequoia browser-style multi-tab interface: rounded-top tabs, a Safari-inspired New Tab page with custom backgrounds and agent medallions, an icon-only unified toolbar with popovers, live streaming chats with single-focus inline forking and compaction nodes, a 50/50 split Reply Mode, full-bleed Canvas / ` ```ui ` apps (drawn natively by [openui-rune](https://github.com/ajac-zero/openui-rune)) with a draggable frosted PiP chat popup, approvals, coding threads, agents, triggers, memory, notifications and files.
 On a Mac it replaces both the web app and the older `PimOutpost.app`: it is its own Outpost. It is a Cargo workspace of its own, apart from the pnpm
 workspace: nothing here is built or tested by the Node tooling.
 
@@ -10,7 +9,7 @@ workspace: nothing here is built or tested by the Node tooling.
 | --- | --- |
 | `crates/pim-client` | A client of Pim with no UI in it: the REST API, the Live protocol, credentials, the transcript rules. |
 | `crates/pim-outpost` | The Outpost in pure Rust: what lets your agents use this computer. Connects out to Pim, answers its calls, no Node and no Swift. |
-| `crates/pim-app` | The window: Tokyo Night themes, sidebar, chat, canvas, settings, and this computer's Outpost. Binary `pim`. |
+| `crates/pim-app` | The window: Apple Daylight & Warm Dark themes, rounded-top tab bar, New Tab page, icon-only toolbar & popovers, chat tree with inline forking & Reply Mode, full-bleed Canvas + PiP chat, and this computer's Outpost. Binary `pim`. |
 | `assets/` | The app icon (`pim-icon.svg`, and its 1024-point `pim-icon.png`, which the build turns into `Pim.icns`). |
 | `scripts/build-macos-app.sh` | Builds `dist/Pim.app`, with its icon. |
 | `scripts/check-macos-ffi.sh` | Type-checks and lints pim-outpost's macOS code for `aarch64-apple-darwin` from any machine. |
@@ -31,7 +30,7 @@ shown once). The token is kept in the macOS Keychain (service `dev.pim.native`),
 (`~/.config/pim`, `PIM_CONFIG_DIR` to change it) elsewhere. The app checks a token with `GET /api/account` before keeping it:
 `/auth/session` only describes a browser's cookie session, so it says "signed out" for a token.
 
-Shortcuts: ⌘N (Ctrl+N) new chat, ⌘K the command palette, ⌘F search chats, ⌘, settings, ⌘B sidebar.
+Shortcuts: ⌘T (Ctrl+T) new tab, ⌘W close tab, ⌘1–9 switch tabs, ⌘⇧[ / ⌘⇧] cycle tabs, ⌘K command palette, R or ⌘↩ Reply Mode, Left/Right switch sibling forks, ⌘, settings. Pass `--chat <id>` or `--tab <spec>` to open a detached window directly into a tab.
 
 **The command palette** (⌘K) searches chats, agents, pages, and the Outpost's actions (Pause or Resume, Stop Active Task, Reconnect, Open) as
 you type, by what you typed or by its letters in order. Up and Down move, Enter runs, Escape closes. It also starts a new chat and
@@ -75,8 +74,7 @@ memory so a chat seen lately opens at once. Close code 4003, or a snapshot refus
 `transcript.rs` splits a reply into Markdown and ` ```ui `, `cards`, `gallery`, `videos`, `mermaid` and `widget` blocks and folds the
 agent's tool calls into steps; its block ids match the web app's (`uiBlockId`).
 
-**`pim-app`** keeps all state in `state.rs`, draws it in `view/`, and does network work only off the UI thread. `theme.rs` holds Tokyo
-Night as `web/DESIGN.md` names its tokens, and a test compares every value with `packages/shared/src/theme-data/tokyo-night.ts`.
+**`pim-app`** keeps all state in `state.rs` (tabs in `tabs.rs`, branching turns in `tree.rs`, PiP geometry in `pip.rs`), draws it in `view/`, and does network work only off the UI thread. `theme.rs` provides Apple Daylight (default) and Warm Tinted Dark with Global and Per-Agent Customize overrides persisted in `prefs.json`.
 
 ### OpenUI
 

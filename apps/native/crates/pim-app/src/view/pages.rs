@@ -1,44 +1,37 @@
-//! The full-pane pages: Outpost, Coding, Files and Settings.
+//! Full-width Apple macOS Sequoia tool pages: Outpost, Files, and Settings.
 
 use pim_client::live::LiveStatus;
 use pim_client::model::{FileKind, Outpost};
-use rune::{El, ScrollSpec, col, el, row, spacer, text, text_input};
+use rune::{Color, El, ScrollSpec, col, el, row, spacer, text, text_input};
 
 use crate::hub::Creating;
 use crate::state::{Loadable, Pim};
 use crate::theme::{Appearance, Tokens};
 use crate::view::outpost;
-use crate::view::sidebar::shortcut;
 use crate::widgets::*;
 
-/// A page's frame: a thin header, then content in a readable column.
-pub(super) fn page(s: &Pim, t: &Tokens, title: &str, trailing: Option<El>, body: El) -> El {
-    let mut bar = row().w_full().h(52.0).px(20.0).gap(10.0).center_y();
-    if !s.sidebar_open {
-        bar = bar.child(icon_button("show-sidebar", &SIDEBAR, "Show sidebar", t, |s| s.toggle_sidebar()));
-    }
-    bar = bar.child(text(title.to_string()).font(font(BODY, 500.0)).color(t.foreground)).child(spacer());
+/// A page's calm Apple frame below the unified icon-only toolbar.
+pub(super) fn page(_s: &Pim, t: &Tokens, title: &str, trailing: Option<El>, body: El) -> El {
+    let mut head =
+        row().w_full().h(48.0).px(24.0).gap(10.0).center_y().child(text(title.to_string()).font(t.title_font(600.0)).color(t.foreground)).child(spacer());
     if let Some(trailing) = trailing {
-        bar = bar.child(trailing);
+        head = head.child(trailing);
     }
-    bar = bar.child(icon_button("canvas-toggle", &CANVAS, if s.canvas_open { "Hide canvas" } else { "Show canvas" }, t, |s| s.toggle_canvas()));
-    col().w_full().h_full().min_h(0.0).child(bar).child(hairline_h(t)).child(
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(row().w_full().justify_center().child(col().w_full().max_w(640.0).px(24.0).py(24.0).gap(12.0).child(body))),
-    )
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(row().w_full().justify_center().child(col().w_full().max_w(720.0).pb(32.0).child(head).child(col().w_full().px(24.0).gap(12.0).child(body))))
 }
 
 pub(super) fn row_card(t: &Tokens) -> El {
-    row().w_full().px(16.0).py(12.0).radius(12.0).gap(12.0).center_y().fill(t.muted)
+    row().w_full().px(16.0).py(12.0).radius(12.0).continuous_corners().gap(12.0).center_y().fill(t.surface).border(1.0, t.border)
 }
 
 pub(super) fn note(loadable_error: &Option<String>, t: &Tokens) -> El {
     match loadable_error {
-        Some(e) => text(e.clone()).font(font(META, 400.0)).color(t.destructive).wrap(),
+        Some(e) => text(e.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap(),
         None => el().size(0.0, 0.0),
     }
 }
@@ -85,18 +78,17 @@ fn outpost_row(o: &Outpost, now: i64, t: &Tokens) -> El {
             .grow(1.0)
             .min_w(0.0)
             .gap(2.0)
-            .child(text(o.name.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink())
+            .child(text(o.name.clone()).font(t.body_font(500.0)).color(t.foreground).truncate().shrink())
             .child(meta(&format!("{} · {seen}", o.machine.clone().unwrap_or_else(|| "unknown machine".into())), t.muted_foreground)),
     )
 }
 
-/// The folder being browsed: what to do with it (search, make a file or a folder), its path, its entries, and what to do
-/// on a press. With a search typed it lists what the search found instead.
+/// The folder being browsed: search, make a file or a folder, path crumbs, and entries.
 pub fn file_list(s: &Pim, t: &Tokens) -> El {
     let dir = &s.canvas.dir;
     let searching = !s.files_ui.search.text.trim().is_empty();
-    let mut list = col().w_full().gap(2.0).child(file_tools(s, t));
-    let mut crumbs = row().w_full().h(30.0).gap(4.0).center_y().child(text(dir.clone()).font(font(META, 400.0)).color(t.muted_foreground).truncate().shrink());
+    let mut list = col().w_full().gap(4.0).child(file_tools(s, t));
+    let mut crumbs = row().w_full().h(30.0).gap(4.0).center_y().child(text(dir.clone()).font(t.meta_font(400.0)).color(t.muted_foreground).truncate().shrink());
     if dir != pim_client::model::FILES_ROOT {
         let parent =
             dir.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/workspace".to_string() } else { p.to_string() }).unwrap_or_else(|| "/workspace".into());
@@ -136,22 +128,31 @@ pub fn file_list(s: &Pim, t: &Tokens) -> El {
     list
 }
 
-/// Search, and the two ways to make something new; a name field while one is being made.
 fn file_tools(s: &Pim, t: &Tokens) -> El {
-    let search = text_input(&s.files_ui.search, font(BODY, 400.0))
+    let search = text_input(&s.files_ui.search, t.body_font(400.0))
         .key("files-search")
         .label("Search files")
         .placeholder("Search files", t.muted_foreground)
         .color(t.foreground)
         .grow(1.0)
         .on_edit(|s: &mut Pim| &mut s.files_ui.search);
-    let mut tools =
-        col().w_full().gap(6.0).pb(4.0).child(
-            row().w_full().h(34.0).px(10.0).radius(12.0).gap(8.0).center_y().fill(t.muted).child(icon_el(&SEARCH, 14.0, t.muted_foreground)).child(search),
-        );
+    let mut tools = col().w_full().gap(8.0).pb(4.0).child(
+        row()
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .radius(10.0)
+            .continuous_corners()
+            .gap(8.0)
+            .center_y()
+            .fill(t.surface)
+            .border(1.0, t.input)
+            .child(icon_el(&SEARCH, 14.0, t.muted_foreground))
+            .child(search),
+    );
     match s.files_ui.creating {
         None => {
-            tools = tools.child(row().w_full().gap(6.0).child(pill("files-new-file", "New file", t, |s| s.begin_create(Creating::File))).child(pill(
+            tools = tools.child(row().w_full().gap(8.0).child(pill("files-new-file", "New file", t, |s| s.begin_create(Creating::File))).child(pill(
                 "files-new-folder",
                 "New folder",
                 t,
@@ -159,7 +160,7 @@ fn file_tools(s: &Pim, t: &Tokens) -> El {
             )))
         }
         Some(what) => {
-            let name = text_input(&s.files_ui.name, font(BODY, 400.0))
+            let name = text_input(&s.files_ui.name, t.body_font(400.0))
                 .key("files-name")
                 .label(if what == Creating::File { "File name" } else { "Folder name" })
                 .placeholder(if what == Creating::File { "notes.md" } else { "Folder name" }, t.muted_foreground)
@@ -172,7 +173,7 @@ fn file_tools(s: &Pim, t: &Tokens) -> El {
                     .w_full()
                     .gap(6.0)
                     .center_y()
-                    .child(row().grow(1.0).h(34.0).px(10.0).radius(12.0).center_y().border(1.0, t.input).child(name))
+                    .child(row().grow(1.0).h(34.0).px(10.0).radius(10.0).center_y().fill(t.surface).border(1.0, t.input).child(name))
                     .child(pill("files-create", "Create", t, |s| s.finish_create()))
                     .child(pill("files-create-cancel", "Cancel", t, |s| s.files_ui.creating = None)),
             );
@@ -185,7 +186,7 @@ fn file_row(s: &Pim, entry: &pim_client::model::FileEntry, t: &Tokens, show_path
     let path = entry.path.clone();
     let is_dir = entry.kind == FileKind::Directory;
     let confirming = s.files_ui.confirm_delete.as_deref() == Some(entry.path.as_str());
-    let mut sub = col().grow(1.0).min_w(0.0).child(text(entry.name.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink());
+    let mut sub = col().grow(1.0).min_w(0.0).child(text(entry.name.clone()).font(t.body_font(400.0)).color(t.foreground).truncate().shrink());
     if show_path {
         sub = sub.child(meta(&entry.path, t.muted_foreground).truncate().shrink());
     }
@@ -193,16 +194,19 @@ fn file_row(s: &Pim, entry: &pim_client::model::FileEntry, t: &Tokens, show_path
         .key(format!("file-{}", entry.path))
         .grow(1.0)
         .min_w(0.0)
-        .h(if show_path { 44.0 } else { 36.0 })
-        .px(10.0)
-        .radius(12.0)
+        .h(if show_path { 46.0 } else { 38.0 })
+        .px(12.0)
+        .radius(10.0)
+        .continuous_corners()
         .gap(10.0)
         .center_y()
         .role("button")
         .label(entry.name.clone())
         .focusable(true)
+        .fill(t.surface)
+        .border(1.0, t.border)
         .hover_fill(t.muted)
-        .child(icon_el(if is_dir { &FOLDER } else { &FILE }, 16.0, t.muted_foreground))
+        .child(icon_el(if is_dir { &FOLDER } else { &FILE }, 16.0, if is_dir { t.primary } else { t.muted_foreground }))
         .child(sub)
         .child(if is_dir { el().size(0.0, 0.0) } else { meta(&human_size(entry.size), t.muted_foreground) })
         .on_press({
@@ -242,13 +246,19 @@ pub fn files(s: &Pim, t: &Tokens) -> El {
         col()
             .w_full()
             .gap(8.0)
-            .child(meta("Your Pim files, which you and your agents share. Open one to see it in the canvas.", t.muted_foreground).wrap())
+            .child(meta("Your Pim files, which you and your agents share. Open any file to view or edit it full-bleed.", t.muted_foreground).wrap())
             .child(file_list(s, t)),
     )
 }
 
 fn card(title: &str, t: &Tokens, rows: Vec<El>) -> El {
-    let mut card = col().w_full().radius(12.0).border(1.0, t.border).child(row().w_full().px(16.0).h(36.0).center_y().child(meta(title, t.muted_foreground)));
+    let mut card = col()
+        .w_full()
+        .radius(14.0)
+        .continuous_corners()
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .child(row().w_full().px(16.0).h(36.0).center_y().child(meta(title, t.muted_foreground)));
     for r in rows {
         card = card.child(hairline_h(t)).child(r);
     }
@@ -263,7 +273,7 @@ fn setting_row(label: &str, value: El, t: &Tokens) -> El {
         .py(8.0)
         .gap(12.0)
         .center_y()
-        .child(text(label.to_string()).font(font(BODY, 400.0)).color(t.foreground))
+        .child(text(label.to_string()).font(t.body_font(400.0)).color(t.foreground))
         .child(spacer())
         .child(value)
 }
@@ -273,29 +283,29 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
         let selected = s.prefs.appearance == appearance;
         row()
             .key(key.to_string())
-            .h(32.0)
+            .h(30.0)
             .px(14.0)
-            .radius(16.0)
+            .radius(15.0)
             .center()
             .role("radio")
             .label(label.to_string())
             .checked(selected)
             .focusable(true)
-            .fill(if selected { t.secondary } else { rune::Color::TRANSPARENT })
-            .border(1.0, if selected { t.input } else { t.border })
+            .fill(if selected { t.primary.alpha(if t.dark { 0.22 } else { 0.14 }) } else { Color::TRANSPARENT })
+            .border(1.0, if selected { t.primary } else { t.border })
             .hover_fill(t.muted)
-            .child(text(label.to_string()).font(font(META, 500.0)).color(if selected { t.foreground } else { t.muted_foreground }))
-            .on_press(move |s: &mut Pim| s.set_appearance(appearance))
+            .child(text(label.to_string()).font(t.meta_font(500.0)).color(if selected { t.primary } else { t.muted_foreground }))
+            .on_press(move |s: &mut Pim| s.set_global_appearance(appearance))
     };
     let appearance = card(
         "Appearance",
         t,
         vec![setting_row(
             "Theme",
-            row().gap(8.0).child(choice("theme-dark", Appearance::Dark.label(), Appearance::Dark)).child(choice(
-                "theme-light",
-                Appearance::Light.label(),
-                Appearance::Light,
+            row().gap(8.0).child(choice("theme-light", Appearance::Light.label(), Appearance::Light)).child(choice(
+                "theme-dark",
+                Appearance::Dark.label(),
+                Appearance::Dark,
             )),
             t,
         )],
@@ -320,24 +330,24 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
             setting_row("Signed in as", meta(&s.account.as_ref().map(|a| a.display_name()).unwrap_or_else(|| "…".into()), t.muted_foreground), t),
             setting_row("Server", meta(s.prefs.server.as_deref().unwrap_or(""), t.muted_foreground), t),
             setting_row("Connection", meta(status, t.muted_foreground), t),
-            setting_row("Disconnect this Mac", signout, t),
+            setting_row("Disconnect this computer", signout, t),
         ],
     );
     let toggle = |key: &str, label: &str, on: bool, f: fn(&mut Pim)| {
         row()
             .key(key.to_string())
-            .h(32.0)
+            .h(30.0)
             .px(14.0)
-            .radius(16.0)
+            .radius(15.0)
             .center()
             .role("switch")
             .label(label.to_string())
             .checked(on)
             .focusable(true)
-            .fill(if on { t.secondary } else { rune::Color::TRANSPARENT })
-            .border(1.0, if on { t.input } else { t.border })
+            .fill(if on { t.primary.alpha(if t.dark { 0.22 } else { 0.14 }) } else { Color::TRANSPARENT })
+            .border(1.0, if on { t.primary } else { t.border })
             .hover_fill(t.muted)
-            .child(text(crate::hub::on_off(on).to_string()).font(font(META, 500.0)).color(if on { t.foreground } else { t.muted_foreground }))
+            .child(text(crate::hub::on_off(on).to_string()).font(t.meta_font(500.0)).color(if on { t.primary } else { t.muted_foreground }))
             .on_press(move |s: &mut Pim| f(s))
     };
     let desktop = card(
@@ -361,10 +371,18 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
     let keys = card(
         "Keyboard shortcuts",
         t,
-        [("New chat", "N"), ("Command palette", "K"), ("Search chats", "F"), ("Settings", ","), ("Hide or show the sidebar", "B")]
-            .iter()
-            .map(|(what, key)| setting_row(what, meta(&shortcut(key), t.muted_foreground), t))
-            .collect(),
+        [
+            ("New tab", shortcut("T")),
+            ("Close tab", shortcut("W")),
+            ("Switch tabs 1–9", shortcut("1–9")),
+            ("Next / previous tab", format!("{} / {}", shortcut("⇧]"), shortcut("⇧["))),
+            ("Command palette", shortcut("K")),
+            ("Reply to latest turn", format!("R or {}", shortcut("↩"))),
+            ("Settings", shortcut(",")),
+        ]
+        .iter()
+        .map(|(what, key)| setting_row(what, meta(key, t.muted_foreground), t))
+        .collect(),
     );
     page(s, t, "Settings", None, col().w_full().gap(16.0).child(appearance).child(desktop).child(account).child(keys))
 }

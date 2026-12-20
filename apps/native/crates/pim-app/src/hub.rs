@@ -8,7 +8,8 @@ use pim_client::model::*;
 use pim_client::{Client, Error};
 use rune::{TextEdit, Tx};
 
-use crate::state::{Loadable, Menu, Nav, Pim, Target, line};
+use crate::state::{Loadable, Menu, Pim, line};
+use crate::tabs::PageKind;
 
 pub fn loaded<T>(data: T) -> Loadable<T> {
     Loadable { data: Some(data), loading: false, error: None }
@@ -462,7 +463,7 @@ impl Pim {
 
     /// A changed search asks Pim once the typing pauses.
     fn memory_tick(&mut self, now: f64, tx: &mut Tx) -> bool {
-        if self.nav != Nav::Memory {
+        if self.active_page() != Some(PageKind::Memory) {
             return false;
         }
         if self.memory.search.text.trim() == self.memory.asked {
@@ -612,37 +613,22 @@ impl Pim {
 
     /// Asks the model again in the open chat, after a failed run.
     pub fn retry_chat(&mut self) {
-        if let Target::Chat(id) = self.target.clone() {
+        if let Some(id) = self.active_chat_id().map(str::to_string) {
             self.run(move |c| c.retry(&id), |_, _, _| {});
         }
     }
 
     /// Has a queued message join the agent's work now.
     pub fn steer_queued(&mut self, id: i64) {
-        if let Target::Chat(chat) = self.target.clone() {
+        if let Some(chat) = self.active_chat_id().map(str::to_string) {
             self.run(move |c| c.steer_queued(&chat, id), |_, _, _| {});
         }
     }
 
     pub fn cancel_queued(&mut self, id: i64) {
-        if let Target::Chat(chat) = self.target.clone() {
+        if let Some(chat) = self.active_chat_id().map(str::to_string) {
             self.run(move |c| c.cancel_queued(&chat, id), |_, _, _| {});
         }
-    }
-
-    pub fn toggle_tag_filter(&mut self, tag: &str) {
-        self.tag_filter = if self.tag_filter.as_deref() == Some(tag) { None } else { Some(tag.to_string()) };
-    }
-
-    /// Every tag of the listed chats, with how many chats carry it, in name order.
-    pub fn tags(&self) -> Vec<(String, usize)> {
-        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-        for chat in self.sidebar.sessions.iter().filter(|c| !c.done) {
-            for tag in &chat.tags {
-                *counts.entry(tag.clone()).or_default() += 1;
-            }
-        }
-        counts.into_iter().collect()
     }
 
     // ---- files ----

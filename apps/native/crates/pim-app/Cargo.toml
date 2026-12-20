@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 pim-client = { path = "../pim-client" }
 pim-outpost = { path = "../pim-outpost" }
-rune = { workspace = true }
+rune = { workspace = true, features = ["tooling"] }
 rune-kit = { workspace = true }
 openui-rune = { workspace = true }
 openui-lang = { workspace = true }

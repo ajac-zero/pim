@@ -13,6 +13,7 @@ mod palette;
 mod pip;
 mod prefs;
 mod scenes;
+mod snap;
 mod state;
 mod tabs;
 mod theme;
@@ -35,6 +36,18 @@ use tabs::TabKind;
 fn main() {
     let dir = pim_client::config::config_dir();
     let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(out_path) = snap::cli_snap_live_path(&raw_args) {
+        match snap::snap_live(&dir, &out_path) {
+            Ok(saved) => {
+                println!("{saved}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
     let launch_tab = TabKind::from_cli_args(&raw_args).or_else(|| TabKind::from_cli_args(rune::extra_args()));
     // Headless runs never touch the keychain or a real token.
     let start_hidden = raw_args.iter().any(|a| a == "--background");
@@ -53,6 +66,10 @@ fn main() {
         .on_quit(|s, _| s.shutdown_outpost());
     if cfg!(target_os = "macos") {
         app = app.keep_running().titlebar(rune::Titlebar::new(view::tab_bar::TAB_BAR_HEIGHT).traffic_lights(12.0, 12.0));
+    }
+    if cfg!(unix) && !headless && launch_tab.is_none() && !snap::is_live(&dir) {
+        let _ = std::fs::create_dir_all(&dir);
+        app = app.inspect_socket(snap::socket_path(&dir).to_string_lossy().into_owned());
     }
     let handle = app.handle();
     app.init(move || {

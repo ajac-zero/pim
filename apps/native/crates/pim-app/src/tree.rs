@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Conversations modeled as a tree of turns (`ConversationTree`) supporting linear server histories, single-focus
 //! inline forking (repivot/reply/retry branches with sibling navigation), first-class Compaction nodes, and the
 //! interactive Session Minimap tree projection.

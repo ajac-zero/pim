@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Bundled Lucide vector icon pack (MIT license, 24x24 viewBox, 1.75px rounded stroke) rasterized
 //! locally via `resvg` / `usvg` at HiDPI scale and cached as tinted [`rune::Pixels`].
 //!
@@ -66,6 +67,17 @@ pub enum LucideIcon {
     ChevronLeft,
     Wrench,
     Sparkles,
+    // Web parity sidebar & chat
+    PanelLeft,
+    Tag,
+    Pin,
+    PinOff,
+    Trash2,
+    MoreHorizontal,
+    Loader2,
+    Check,
+    Contact,
+    Package,
 }
 
 impl LucideIcon {
@@ -107,6 +119,16 @@ impl LucideIcon {
         LucideIcon::ChevronLeft,
         LucideIcon::Wrench,
         LucideIcon::Sparkles,
+        LucideIcon::PanelLeft,
+        LucideIcon::Tag,
+        LucideIcon::Pin,
+        LucideIcon::PinOff,
+        LucideIcon::Trash2,
+        LucideIcon::MoreHorizontal,
+        LucideIcon::Loader2,
+        LucideIcon::Check,
+        LucideIcon::Contact,
+        LucideIcon::Package,
     ];
 
     /// Embedded Lucide SVG geometry inside a `0 0 24 24` viewBox (MIT license, https://lucide.dev).
@@ -182,6 +204,24 @@ impl LucideIcon {
             }
             LucideIcon::Sparkles => {
                 r#"<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>"#
+            }
+            LucideIcon::PanelLeft => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
+            LucideIcon::Tag => {
+                r#"<path d="M20 12a2 2 0 0 0-2-2h-6a2 2 0 0 0-1.41.59l-5.09 5.09a1 1 0 0 0 0 1.41l3 3a1 1 0 0 0 1.41 0l5.09-5.09A2 2 0 0 0 17 13v-1z"/><circle cx="7.5" cy="7.5" r="1.5"/>"#
+            }
+            LucideIcon::Pin => r#"<path d="M12 3v8"/><circle cx="12" cy="18" r="3"/><path d="M9 21h6"/>"#,
+            LucideIcon::PinOff => r#"<path d="M12 3v4"/><circle cx="12" cy="18" r="3"/><path d="M9 21h6"/><path d="m2 2 20 20"/>"#,
+            LucideIcon::Trash2 => {
+                r#"<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#
+            }
+            LucideIcon::MoreHorizontal => r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#,
+            LucideIcon::Loader2 => r#"<path d="M21 12a9 9 0 1 1-6.219-8.56"/>"#,
+            LucideIcon::Check => r#"<path d="M20 6 9 17l-5-5"/>"#,
+            LucideIcon::Contact => {
+                r#"<path d="M16 4H8a4 4 0 0 0-4 4v8a4 4 0 0 0 4 4h8a4 4 0 0 0 4-4V8a4 4 0 0 0-4-4Z"/><path d="M16 8a2 2 0 0 0-2-2 2 2 0 0 0-2 2 2 2 0 0 0 2 2 2 2 0 0 0 2-2Z"/><path d="M12 14a4 4 0 0 0-4 4"/>"#
+            }
+            LucideIcon::Package => {
+                r#"<path d="M21 8a2 2 0 0 1-1 1.73l-7 4a2 2 0 0 1-2 0l-7-4A2 2 0 0 1 3 8V8a2 2 0 0 1 1-1.73l7-4a2 2 0 0 1 2 0l7 4A2 2 0 0 1 21 8Z"/><path d="M3.3 7 12 12l8.7-5"/><path d="M12 22V12"/>"#
             }
         }
     }

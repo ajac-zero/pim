@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Multi-tab browser state: rounded-top tabs for New Tab, Chat tabs, and Tool/Page tabs, graceful collapse to
 //! icon-only layout when tab width tightens, tab reorder, keyboard navigation, and detach-to-new-window CLI specs.
 

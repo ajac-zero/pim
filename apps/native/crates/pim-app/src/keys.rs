@@ -41,7 +41,11 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
             }
             Key::Command('n') => {
                 s.new_chat(None);
-                tx.focus("composer", true);
+                tx.focus("composer-input", true);
+                true
+            }
+            Key::Command('b') => {
+                s.toggle_sidebar();
                 true
             }
             Key::Command('k') | Key::Command('f') => {
@@ -79,39 +83,12 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                 } else if s.popover.is_some() {
                     s.close_popover();
                     true
-                } else if s.reply_mode.is_some() {
-                    s.exit_reply_mode();
-                    true
                 } else if s.canvas_open() {
                     s.close_canvas();
                     true
                 } else {
                     false
                 }
-            }
-            Key::Text(ch) if ch.eq_ignore_ascii_case("r") => {
-                if matches!(s.tabs.active_tab().kind, TabKind::Chat { .. })
-                    && s.palette.is_none()
-                    && s.popover.is_none()
-                    && s.reply_mode.is_none()
-                    && !s.canvas_open()
-                {
-                    s.enter_reply_mode(None, None);
-                    tx.focus("composer", true);
-                    true
-                } else {
-                    false
-                }
-            }
-            Key::Left | Key::Right
-                if matches!(s.tabs.active_tab().kind, TabKind::Chat { .. })
-                    && s.palette.is_none()
-                    && s.popover.is_none()
-                    && s.reply_mode.is_none()
-                    && !s.canvas_open() =>
-            {
-                let delta = if matches!(key.key, Key::Right) { 1 } else { -1 };
-                s.active_tree_mut().and_then(|tr| tr.switch_active_fork(delta)).is_some()
             }
             _ => false,
         }

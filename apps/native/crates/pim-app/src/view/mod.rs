@@ -1,10 +1,3 @@
-//! Native Pim v2 window shell:
-//! - Zero permanent left sidebar; all horizontal width belongs to the active tab.
-//! - Top Chrome/Safari rounded-top tab bar.
-//! - New Tab: Safari Start Page with custom background, greeting, agent medallions, and bottom corner circles ONLY here.
-//! - Active Tabs (Chat & Tool Pages): Icon-only unified toolbar directly under the tab bar, full-width content below,
-//!   and full-bleed Canvas + draggable frosted PiP chat popup when Canvas is open from a chat tab.
-
 mod auth;
 mod canvas;
 mod chat;
@@ -15,15 +8,15 @@ mod new_tab;
 pub mod outpost;
 mod pages;
 mod palette;
-mod pip;
 mod popovers;
+mod sidebar;
 pub mod tab_bar;
 pub mod toolbar;
 
-use rune::{Cx, El, col, row, text};
+use rune::{Cx, Drag, El, Phase as DragPhase, col, row, text};
 
 use crate::state::{Phase, Pim};
-use crate::tabs::{PageKind, TabKind, effective_tab_bar_leading_inset};
+use crate::tabs::{PageKind, TabKind};
 use crate::theme::Tokens;
 use crate::widgets::*;
 
@@ -56,7 +49,6 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
     rune_kit::root(root, layer)
 }
 
-/// A subtle Apple floating toast over the bottom of the window, which fades away automatically.
 fn notice(line: &str, t: &Tokens) -> El {
     col().absolute(0.0, 0.0).w_full().h_full().justify_end().items_center().pb(24.0).child(
         row()
@@ -72,29 +64,62 @@ fn notice(line: &str, t: &Tokens) -> El {
 }
 
 fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut Cx<Pim>, layer: &mut Vec<El>) -> El {
+    let top_strip = if cfg!(target_os = "macos") && !cx.is_full_screen() { 28.0 } else { 0.0 };
+    let sidebar_w = if s.sidebar_collapsed { 0.0 } else { s.sidebar_width.clamp(220.0, 420.0) };
+    let canvas_open = s.tabs.active_tab().canvas_open;
+    let canvas_pct = s.canvas_width_pct.clamp(30.0, 75.0);
+    let handle_w = 5.0;
+    let used_handles = if s.sidebar_collapsed { 0.0 } else { handle_w } + if canvas_open { handle_w } else { 0.0 };
+    let non_sidebar_w = (viewport.0 - sidebar_w - used_handles).max(340.0);
+    let canvas_w = if canvas_open {
+        let max_c = (non_sidebar_w - 340.0).max(320.0);
+        (non_sidebar_w * canvas_pct / 100.0).clamp(320.0, max_c)
+    } else {
+        0.0
+    };
+    let main_w = (non_sidebar_w - canvas_w).max(340.0);
+
+    let mut content_row = row().w_full().grow(1.0).min_h(0.0);
+
+    if !s.sidebar_collapsed {
+        let sidebar_el = col().w(sidebar_w).h_full().min_w(0.0).fill(t.surface).child(sidebar::sidebar(s, t, top_strip));
+        content_row = content_row.child(sidebar_el);
+        let handle = row().key("sidebar-resize-handle").w(handle_w).h_full().justify_center().child(col().w(1.0).h_full().fill(t.border)).on_drag(
+            move |s: &mut Pim, d: &mut Drag, _| {
+                if d.phase == DragPhase::Move {
+                    s.sidebar_width = (s.sidebar_width + d.dx).clamp(220.0, 420.0);
+                }
+            },
+        );
+        content_row = content_row.child(handle);
+    }
+
+    let main_content = main_pane(s, t, k, main_w, top_strip, layer);
+    content_row = content_row.child(col().w(main_w).h_full().min_w(0.0).min_h(0.0).child(main_content));
+
+    if canvas_open {
+        let drag_span = non_sidebar_w.max(640.0);
+        let canvas_handle = row().key("canvas-resize-handle").w(handle_w).h_full().justify_center().child(col().w(1.0).h_full().fill(t.border)).on_drag(
+            move |s: &mut Pim, d: &mut Drag, _| {
+                if d.phase == DragPhase::Move {
+                    let delta_pct = -d.dx / drag_span * 100.0;
+                    s.canvas_width_pct = (s.canvas_width_pct + delta_pct).clamp(30.0, 75.0);
+                }
+            },
+        );
+        content_row = content_row.child(canvas_handle);
+        let canvas_el = col().w(canvas_w).h_full().min_w(0.0).fill(t.background).child(canvas::canvas(s, t, k, top_strip, layer, cx));
+        content_row = content_row.child(canvas_el);
+    }
+
+    col().w_full().h_full().min_h(0.0).fill(t.background).child(content_row)
+}
+
+fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, main_w: f32, top_strip: f32, layer: &mut Vec<El>) -> El {
     let active = s.tabs.active_tab();
-    let leading_inset = effective_tab_bar_leading_inset(cfg!(target_os = "macos"), cx.titlebar_inset(), cx.is_full_screen());
-    let mut frame = col().w_full().h_full().min_h(0.0).fill(t.background).child(tab_bar::tab_bar(s, t, viewport.0, leading_inset));
-
-    if active.kind.is_new_tab() {
-        // New Tab Start Page: no unified toolbar, corner circles sit inside new_tab().
-        return frame.child(new_tab::new_tab(s, t));
-    }
-
-    // All non-New-Tab screens share the unified icon-only toolbar directly under the tab bar.
-    frame = frame.child(toolbar::toolbar(s, t));
-
-    // Full-bleed Canvas mode: fills 100% of the viewport below the icon-only toolbar.
-    if active.canvas_open && active.kind.is_chat() {
-        return frame.child(canvas::canvas(s, t, k, layer, cx)).child(pip::pip_chat(s, t, viewport));
-    }
-    if active.canvas_open && active.kind == TabKind::Page(PageKind::Files) && s.canvas.file.is_some() {
-        return frame.child(canvas::canvas(s, t, k, layer, cx));
-    }
-
-    let main = match &active.kind {
-        TabKind::NewTab => unreachable!("handled above"),
-        TabKind::NewChat { .. } | TabKind::Chat { .. } => chat::chat_pane(s, t, k, viewport.0, layer),
+    match &active.kind {
+        TabKind::NewTab => new_tab::new_tab(s, t),
+        TabKind::NewChat { .. } | TabKind::Chat { .. } => chat::chat_pane(s, t, k, main_w, top_strip, layer),
         TabKind::Page(page) => match page {
             PageKind::Agents => lists::agents(s, t, k, layer),
             PageKind::Files => pages::files(s, t),
@@ -106,7 +131,5 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
             PageKind::Notifications => lists::notifications(s, t),
             PageKind::Settings => pages::settings(s, t),
         },
-    };
-
-    frame.child(col().w_full().grow(1.0).min_w(0.0).min_h(0.0).child(main))
+    }
 }

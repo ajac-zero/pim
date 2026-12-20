@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Shared Apple macOS Sequoia UI primitives: bundled Lucide vector icons, circular agent avatars
 //! (image -> emoji -> initial fallback), user avatars, frosted surfaces, pills, hairlines, and
 //! fork branch connectors.

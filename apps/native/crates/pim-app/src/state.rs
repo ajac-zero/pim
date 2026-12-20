@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Everything the Native Pim v2 window knows, and every change to it. Views only read this; background work (requests,
 //! Live, Outpost) reports back through [`Pim::drain`] and the `done` callbacks, so nothing on the UI thread waits on the
 //! network.
@@ -55,6 +56,22 @@ pub enum CustomizeScope {
     #[default]
     Global,
     Agent(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarPanel {
+    All,
+    Notifications,
+    Tags,
+}
+
+impl SidebarPanel {
+    pub fn is_notifications(self) -> bool {
+        self == SidebarPanel::Notifications
+    }
+    pub fn is_tags(self) -> bool {
+        self == SidebarPanel::Tags
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +282,15 @@ pub struct Pim {
     pub pending_copy: Option<String>,
     /// Spawner for detaching a tab into a new Pim window.
     pub detach_spawner: DetachSpawner,
+    // --- Web-parity shell state ---
+    pub sidebar_collapsed: bool,
+    pub sidebar_width: f32,
+    pub sidebar_search: TextEdit,
+    pub sidebar_search_open: bool,
+    pub sidebar_panel: SidebarPanel,
+    pub canvas_tabs: Vec<String>,
+    pub canvas_active: Option<String>,
+    pub canvas_width_pct: f32,
 }
 
 impl HostState for Pim {
@@ -356,6 +382,14 @@ impl Pim {
             notifier: Arc::new(|_, _| {}),
             pending_copy: None,
             detach_spawner: default_detach_spawner(),
+            sidebar_collapsed: false,
+            sidebar_width: 272.0,
+            sidebar_search: TextEdit::new(""),
+            sidebar_search_open: false,
+            sidebar_panel: SidebarPanel::All,
+            canvas_tabs: Vec::new(),
+            canvas_active: None,
+            canvas_width_pct: 55.0,
         }
     }
 
@@ -750,7 +784,7 @@ impl Pim {
         }
     }
 
-    fn handle_canvas_notice(&mut self, notice: CanvasNotice, tx: &mut Tx) {
+    pub(crate) fn handle_canvas_notice(&mut self, notice: CanvasNotice, tx: &mut Tx) {
         match notice {
             CanvasNotice::OpenFile { session, path, .. } => {
                 let for_active = session.is_none() || session.as_deref() == self.active_chat_id();
@@ -1471,6 +1505,8 @@ impl Pim {
         self.tabs.active_tab_mut().canvas_open = false;
         self.canvas.inline_ui_key = None;
         self.canvas.inline_ui_title = None;
+        self.canvas_tabs.clear();
+        self.canvas_active = None;
     }
 
     pub fn toggle_canvas(&mut self) {
@@ -1484,6 +1520,40 @@ impl Pim {
         } else {
             self.canvas.inline_ui_key = None;
             self.canvas.inline_ui_title = None;
+            self.canvas_tabs.clear();
+            self.canvas_active = None;
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
+    pub fn open_canvas_tab(&mut self, path: &str) {
+        if !self.canvas_tabs.contains(&path.to_string()) {
+            self.canvas_tabs.push(path.to_string());
+        }
+        self.canvas_active = Some(path.to_string());
+        self.tabs.active_tab_mut().canvas_open = true;
+        self.open_file(path);
+    }
+
+    pub fn select_canvas_tab(&mut self, path: &str) {
+        if self.canvas_tabs.contains(&path.to_string()) {
+            self.canvas_active = Some(path.to_string());
+            self.open_file(path);
+        }
+    }
+
+    pub fn close_canvas_tab(&mut self, path: &str) {
+        self.canvas_tabs.retain(|p| p != path);
+        if self.canvas_active.as_deref() == Some(path) {
+            self.canvas_active = self.canvas_tabs.last().cloned();
+            if let Some(next) = self.canvas_active.clone() {
+                self.open_file(&next);
+            } else {
+                self.close_canvas();
+            }
         }
     }
 
@@ -1513,6 +1583,10 @@ impl Pim {
     }
 
     pub fn open_file(&mut self, path: &str) {
+        if !self.canvas_tabs.contains(&path.to_string()) {
+            self.canvas_tabs.push(path.to_string());
+        }
+        self.canvas_active = Some(path.to_string());
         let kind = if crate::images::is_image_path(path) {
             FileKind2::Image
         } else if path.ends_with(".openui") {

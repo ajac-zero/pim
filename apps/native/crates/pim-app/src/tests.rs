@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! The whole Native Pim v2 app, driven like a person would: Rune's headless runtime runs the real view, key handling
 //! and frame loop, and a fake Pim answers the requests it makes. Nothing here opens a window or a network connection.
 
@@ -217,14 +218,27 @@ impl Harness {
         self.frames(2);
     }
 
-    /// Opens a tool page via the User Avatar menu (either New Tab corner circle or toolbar far-right avatar).
+    /// Opens a tool page via the Sidebar Footer icon bar.
     fn open_menu_page(&mut self, slug: &str) {
-        if self.has("new-tab-user-avatar") {
-            self.click("new-tab-user-avatar");
-        } else {
-            self.click("tb-user-avatar");
-        }
-        self.click(&format!("menu-{slug}"));
+        let key = match slug {
+            "outpost" => "footer-computer",
+            "notifications" => {
+                self.rt.update(|s, _| s.open_page(PageKind::Notifications));
+                self.frames(2);
+                return;
+            }
+            "memory" => {
+                self.rt.update(|s, _| s.open_page(PageKind::Memory));
+                self.frames(2);
+                return;
+            }
+            other => {
+                let k = format!("footer-{other}");
+                self.click(&k);
+                return;
+            }
+        };
+        self.click(key);
     }
 }
 
@@ -323,7 +337,7 @@ fn a_saved_token_signs_in_at_launch_and_a_refused_one_returns_to_the_screen() {
 // ---- opening chats & sending via Reply Mode ----
 
 #[test]
-fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_without_persistent_bottom_bar() {
+fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_with_sidebar_and_composer() {
     let mut h = Harness::boot(scenes::signed_in);
     h.click("recent-chat-c2");
     assert_eq!(h.rt.state.active_chat_id(), Some("c2"));
@@ -334,8 +348,8 @@ fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_without_pers
     h.frames(3);
     assert!(h.has("user-1") && h.has("assistant-4") && h.has("activity-activity:4"));
     assert!(h.has("reply-msg-4") && h.has("retry-msg-4") && h.has("compact-msg-4") && h.has("cost-msg-4"));
-    assert!(!h.has("composer"), "no persistent bottom prompt bar by default");
-    assert!(!h.has("sidebar"), "permanent left sidebar is completely removed");
+    assert!(h.has("composer"), "persistent bottom composer is always visible in chat");
+    assert!(h.has("sidebar"), "left sidebar chat list is present");
 }
 
 #[test]
@@ -343,8 +357,8 @@ fn a_first_message_from_agent_medallion_makes_the_chat_and_sends_it() {
     let mut h = Harness::boot(scenes::signed_in);
     h.click("medallion-ag2");
     assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewChat { agent_id: Some("ag2".into()) });
-    assert!(h.rt.state.reply_mode.is_some() && h.has("reply-split") && h.has("composer"));
-    h.click("composer");
+    assert!(h.has("composer") && h.has("composer-input"));
+    h.click("composer-input");
     h.type_text("Hello Bo");
     h.press(Key::Enter);
     h.until_sent("the message", "POST", "/api/sessions/new1/messages", 1);
@@ -354,16 +368,14 @@ fn a_first_message_from_agent_medallion_makes_the_chat_and_sends_it() {
     assert!(sent["operationId"].as_str().is_some_and(|id| id.len() >= 32 && sent["commandId"] == sent["operationId"]));
     h.until("the new chat open", |s| s.active_chat_id() == Some("new1"));
     assert_eq!(h.rt.state.composer.text, "");
-    assert!(h.rt.state.reply_mode.is_none(), "sending returns to full-width reading view");
+    assert!(h.has("composer"), "composer remains anchored at bottom");
 }
 
 #[test]
 fn enter_sends_and_shift_enter_adds_a_line_in_reply_mode() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
-    // Press R to open Reply Mode targeting latest turn.
-    h.press(Key::Text("r".into()));
-    assert!(h.rt.state.reply_mode.is_some() && h.has("composer"));
-    h.click("composer");
+    assert!(h.has("composer-input"));
+    h.click("composer-input");
     h.type_text("one");
     h.rt.key(KeyEvent { key: Key::Enter, mods: Mods { shift: true, ..Mods::default() } });
     h.type_text("two");
@@ -377,8 +389,7 @@ fn enter_sends_and_shift_enter_adds_a_line_in_reply_mode() {
 #[test]
 fn an_empty_composer_sends_nothing() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
-    h.press(Key::Text("r".into()));
-    h.click("composer");
+    h.click("composer-input");
     h.type_text("   ");
     h.press(Key::Enter);
     h.frames(10);
@@ -394,7 +405,7 @@ fn the_model_and_thinking_chosen_in_the_composer_are_set_on_the_chat_before_the_
         s.pending_thinking = Some("medium".into());
     });
     h.frames(2);
-    h.click("composer");
+    h.click("composer-input");
     h.type_text("hi");
     h.press(Key::Enter);
     h.until_sent("the message", "POST", "/api/sessions/c1/messages", 1);
@@ -419,7 +430,7 @@ fn while_the_agent_works_send_becomes_stop_and_stop_aborts_the_run() {
     h.frames(3);
     let tree = h.rt.accessibility_json().to_string();
     assert!(tree.contains("\"Stop\""), "the button says Stop while the agent works");
-    h.click("send");
+    h.click("composer-send");
     h.until_sent("the abort", "POST", "/api/sessions/c1/abort", 1);
     assert!(h.fake.sent("POST", "/api/sessions/c1/abort")[0]["commandId"].as_str().is_some());
 }
@@ -427,7 +438,6 @@ fn while_the_agent_works_send_becomes_stop_and_stop_aborts_the_run() {
 #[test]
 fn done_marks_a_chat_done_and_reopen_brings_it_back_via_session_info_popover() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
-    h.click("tb-info");
     h.click("done-toggle");
     h.until_sent("done", "POST", "/api/sessions/c1/done", 1);
 
@@ -435,7 +445,6 @@ fn done_marks_a_chat_done_and_reopen_brings_it_back_via_session_info_popover() {
         scenes::open_chat(s, false);
         s.tabs.open_chat("c5");
     });
-    h.click("tb-info");
     h.click("done-toggle");
     h.until_sent("reopen", "POST", "/api/sessions/c5/reopen", 1);
 }
@@ -752,6 +761,6 @@ fn an_openui_file_draws_live_in_the_canvas() {
     h.frames(3);
     assert!(h.has("canvas-openui"));
     assert!(h.rt.accessibility_json().to_string().contains("Where should I start?"));
-    h.click("canvas-back");
-    assert!(h.rt.state.canvas.file.is_none() && h.rt.state.ui.is_empty());
+    h.click("canvas-close");
+    assert!(!h.rt.state.tabs.active_tab().canvas_open);
 }

@@ -20,7 +20,7 @@ use crate::state::{Pim, ui_key};
 use crate::tabs::TabKind;
 use crate::theme::Tokens;
 use crate::tree::{ActivitySummary, ConversationTree, NodeKind, TreeNode, format_cost};
-use crate::view::composer;
+
 use crate::widgets::*;
 
 /// Readable width for centered full-width reading view.
@@ -33,29 +33,121 @@ const PEEK_OUTER: f32 = 12.0;
 const PEEK_MIN_W: f32 = 112.0;
 const PEEK_MAX_W: f32 = 180.0;
 
-pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, viewport_w: f32, layer: &mut Vec<El>) -> El {
-    let reply_open = s.reply_mode.is_some();
-    let pane_w = if reply_open { ((viewport_w - 1.0) * 0.5).max(240.0) } else { viewport_w.max(240.0) };
-    let left_body = match &s.tabs.active_tab().kind {
+pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, top_strip: f32, layer: &mut Vec<El>) -> El {
+    let header = chat_header(s, t, top_strip);
+    let body = match &s.tabs.active_tab().kind {
         TabKind::NewChat { .. } => new_chat_body(s, t),
-        TabKind::Chat { .. } => transcript(s, t, k, layer, reply_open, pane_w),
+        TabKind::Chat { .. } => transcript_linear(s, t, k, pane_w, layer),
         _ => col().w_full().grow(1.0),
     };
+    let composer_el = persistent_composer(s, t, k);
+    col()
+        .key("chat-pane")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(t.background)
+        .child(header)
+        .child(hairline_h(t))
+        .child(body)
+        .child(hairline_h(t))
+        .child(composer_el)
+}
 
-    if reply_open {
-        // Balanced 50/50 split: target conversation left, wide full-height Apple composer right.
-        let half_w = pane_w;
-        row()
-            .key("reply-split")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(col().key("reply-left-pane").w(half_w).h_full().min_w(0.0).min_h(0.0).child(left_body))
-            .child(hairline_v(t))
-            .child(col().key("reply-right-pane").grow(1.0).h_full().min_w(0.0).min_h(0.0).child(composer::reply_composer(s, t, k, layer)))
+fn chat_header(s: &Pim, t: &Tokens, top_strip: f32) -> El {
+    let active = s.tabs.active_tab();
+    let is_chat = matches!(active.kind, crate::tabs::TabKind::Chat { .. } | crate::tabs::TabKind::NewChat { .. });
+    let title = if is_chat {
+        s.active_chat_id().and_then(|id| s.session(id)).map(|sess| sess.display_title().to_string()).unwrap_or_else(|| "New chat".into())
     } else {
-        col().w_full().grow(1.0).min_h(0.0).child(left_body)
+        "Pim".into()
+    };
+    let agent = s.current_agent();
+    let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
+    let mut left = row().grow(1.0).min_w(0.0).gap(8.0).center_y();
+    if s.sidebar_collapsed {
+        left = left.child(icon_button("expand-sidebar", LucideIcon::PanelLeft, "Expand sidebar", t, |s| s.toggle_sidebar()));
     }
+    if is_chat {
+        left = left.child(agent_avatar(s, agent, agent_name, 28.0, t)).child(text(title).font(t.body_font(600.0)).color(t.foreground).truncate());
+    } else {
+        left = left.child(text(title).font(t.title_font(600.0)).color(t.foreground));
+    }
+    let mut right = row().gap(6.0).center_y();
+    if is_chat {
+        if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
+            for tag in sess.tags.iter().take(3) {
+                right = right
+                    .child(row().px(6.0).py(2.0).radius(6.0).fill(t.muted).child(text(format!("#{tag}")).font(t.meta_font(500.0)).color(t.muted_foreground)));
+            }
+            let done_icon = if sess.done { LucideIcon::RotateCcw } else { LucideIcon::Check };
+            let done_label = if sess.done { "Reopen chat" } else { "Mark done" };
+            right = right.child(icon_button("done-toggle", done_icon, done_label, t, |s| {
+                s.toggle_done();
+            }));
+        }
+        right = right.child(icon_button("open-canvas", LucideIcon::Folder, "Open files", t, |s| s.toggle_canvas())).child(icon_button(
+            "new-chat-header",
+            LucideIcon::Plus,
+            "New chat",
+            t,
+            |s| s.new_chat(None),
+        ));
+    }
+    col().w_full().pt(top_strip).fill(t.background).child(row().key("chat-header").w_full().h(44.0).px(14.0).gap(8.0).center_y().child(left).child(right))
+}
+
+fn persistent_composer(s: &Pim, t: &Tokens, _k: &Kit) -> El {
+    let running = s.active_chat_id().is_some() && s.chat.as_ref().is_some_and(|c| c.running());
+    let has_text = !s.composer.text.trim().is_empty();
+    let input = rune::text_input(&s.composer, t.body_font(400.0))
+        .key("composer-input")
+        .label("Message")
+        .placeholder("Send a message…", t.muted_foreground)
+        .color(t.foreground)
+        .w_full()
+        .min_h(44.0)
+        .max_h(160.0)
+        .on_edit(|s: &mut Pim| &mut s.composer)
+        .on_submit(|s: &mut Pim, tx| s.send(tx));
+    let send_label = if running && !has_text { "Stop" } else { "Send" };
+    let mut btn = row()
+        .key("composer-send")
+        .size(32.0, 32.0)
+        .radius(16.0)
+        .center()
+        .role("button")
+        .label(send_label.to_string())
+        .fill(if has_text || running { t.primary } else { t.secondary })
+        .child(icon_el(
+            if running && !has_text { LucideIcon::Square } else { LucideIcon::ArrowUp },
+            16.0,
+            if has_text || running { t.primary_foreground } else { t.muted_foreground },
+        ));
+    if has_text {
+        btn = btn.focusable(true).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send(tx));
+    } else if running {
+        btn = btn.focusable(true).on_press(|s: &mut Pim| s.abort());
+    }
+    let controls =
+        row().w_full().gap(8.0).center_y().child(icon_button("composer-attach", LucideIcon::Paperclip, "Attach", t, |_| {})).child(spacer()).child(btn);
+    let card = col()
+        .w_full()
+        .max_w(MAX_WIDTH)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(16.0)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .shadow(4.0, 12.0, t.shadow_color)
+        .child(input)
+        .child(controls);
+    col().key("composer").w_full().px(12.0).py(12.0).child(row().w_full().justify_center().child(card))
+}
+
+fn transcript_linear(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
+    transcript(s, t, k, layer, pane_w < 680.0, pane_w)
 }
 
 fn new_chat_body(s: &Pim, t: &Tokens) -> El {
@@ -75,10 +167,7 @@ fn new_chat_body(s: &Pim, t: &Tokens) -> El {
     if !role.is_empty() {
         inner = inner.child(meta(role, t.muted_foreground));
     }
-    inner = inner.child(meta("Write your message in the composer on the right to start.", t.muted_foreground).wrap());
-    if s.reply_mode.is_none() {
-        inner = inner.child(primary("start-reply", "Compose", t, true, |s| s.enter_reply_mode(None, Some(1))));
-    }
+    inner = inner.child(meta("Send a message below to start.", t.muted_foreground).wrap());
     inner
 }
 
@@ -769,7 +858,7 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
                     .center_y()
                     .child(row().gap(6.0).center_y().child(icon_el(LucideIcon::Sparkles, 14.0, t.primary)).child(meta("Interactive App", t.muted_foreground)))
                     .child(spacer())
-                    .child(ghost(&format!("open-canvas-ui-{key}"), "Open full-bleed", t, move |s| {
+                    .child(ghost(&format!("open-canvas-ui-{key}"), "Open in canvas", t, move |s| {
                         s.open_ui_in_canvas(&owned_canvas, "Interactive App");
                     })),
             )

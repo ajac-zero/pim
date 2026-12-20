@@ -313,11 +313,11 @@ fn an_unpaired_computer_pairs_with_one_press_connects_pauses_runs_a_task_and_sto
         { "id": "op1", "name": "Mac mini", "protocol": 2, "machine": "mini.local", "lastSeenAt": 1, "createdAt": 1, "online": true, "incarnation": "i1", "info": null } ] }));
 
     // Unpaired: one primary button, the name already filled in, the badge says so, and no live controls.
-    assert_eq!(badge(&c.h), "Not paired");
+    assert_eq!(c.h.rt.state.outpost.badge().0, "Not paired");
     c.h.open_menu_page("outpost");
     c.h.until("the list of computers", |s| s.outposts.data.is_some());
     c.h.frames(2);
-    assert!(c.h.has("outpost-enable") && c.h.has("outpost-name") && c.h.has("tb-outposts"));
+    assert!(c.h.has("outpost-enable") && c.h.has("outpost-name") && c.h.has("footer-computer"));
     assert!(!c.h.has("outpost-pause") && !c.h.has("outpost-stop") && !c.h.has("outpost-connect"));
     assert_eq!(c.h.rt.state.outpost.name.text, pim_outpost::pairing::default_name(), "pre-filled with this computer's name");
     assert!(c.ws.quiet_for(Duration::from_millis(300)), "nothing connects before the person says so");
@@ -407,7 +407,7 @@ fn an_unpaired_computer_pairs_with_one_press_connects_pauses_runs_a_task_and_sto
     assert!(c.device.load().unwrap().is_none());
     c.h.frames(3);
     assert!(c.h.has("outpost-enable") && !c.h.has("outpost-pause"));
-    assert_eq!(badge(&c.h), "Not paired");
+    assert_eq!(c.h.rt.state.outpost.badge().0, "Not paired");
     let _ = &c.root;
 }
 
@@ -428,7 +428,7 @@ fn the_computer_cannot_be_enabled_without_being_signed_in_to_pim_and_a_refused_p
     c.h.until("the refusal", |s| s.outpost.error.is_some());
     assert!(c.h.rt.state.outpost.error.as_deref().unwrap().contains("Your plan has no more computers"));
     assert!(c.device.load().unwrap().is_none(), "nothing is kept for a pairing that failed");
-    assert_eq!(badge(&c.h), "Not paired");
+    assert_eq!(c.h.rt.state.outpost.badge().0, "Not paired");
     c.h.frames(2);
     assert!(c.h.has("outpost-enable"), "it can be tried again");
     assert!(c.ws.quiet_for(Duration::from_millis(200)));
@@ -467,11 +467,10 @@ fn the_toolbar_outpost_popover_is_on_every_active_tab_and_opens_the_outpost_page
     for page in [PageKind::Coding, PageKind::Files, PageKind::Settings] {
         c.h.rt.update(move |s, _| s.open_page(page));
         c.h.frames(2);
-        assert!(c.h.has("tb-outposts"), "no toolbar outpost icon on {page:?}");
+        assert!(c.h.has("footer-computer"), "no sidebar footer computer icon on {page:?}");
     }
-    c.h.click("tb-outposts");
-    assert!(c.h.has("popover-outposts") && c.h.has("pop-outpost-pause") && c.h.has("pop-outpost-reconnect"));
-    c.h.click("pop-open-outpost");
+    c.h.click("footer-computer");
+    assert_eq!(c.h.rt.state.active_page(), Some(PageKind::Outpost));
     assert_eq!(c.h.rt.state.active_page(), Some(PageKind::Outpost));
     c.h.until("the list", |s| s.outposts.data.is_some());
     c.h.frames(2);

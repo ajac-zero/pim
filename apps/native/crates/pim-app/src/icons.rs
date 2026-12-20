@@ -317,6 +317,37 @@ pub fn lucide(icon: LucideIcon, size: f32, color: Color) -> El {
     }
 }
 
+/// Renders the official 8x4 pixel-art Pim logo (matching web/public/favicon.svg) at the requested height.
+pub fn pim_logo_el(height: f32) -> rune::El {
+    use rune::el;
+    let cell = (height / 4.0).max(1.0);
+    let w = cell * 8.0;
+    let h = cell * 4.0;
+    let coral = Color::srgb(0xe48a7a);
+    let blue = Color::srgb(0x4f8eb3);
+    let amber = Color::srgb(0xeab65d);
+    let purple = Color::srgb(0xa88cd6);
+    let rects: [(f32, f32, f32, f32, Color); 12] = [
+        (0.0, 0.0, 3.0, 1.0, coral),
+        (0.0, 1.0, 1.0, 1.0, blue),
+        (2.0, 1.0, 1.0, 1.0, coral),
+        (4.0, 1.0, 4.0, 1.0, purple),
+        (0.0, 2.0, 2.0, 1.0, blue),
+        (3.0, 2.0, 1.0, 1.0, amber),
+        (5.0, 2.0, 1.0, 1.0, purple),
+        (7.0, 2.0, 1.0, 1.0, purple),
+        (0.0, 3.0, 1.0, 1.0, blue),
+        (3.0, 3.0, 1.0, 1.0, amber),
+        (5.0, 3.0, 1.0, 1.0, purple),
+        (7.0, 3.0, 1.0, 1.0, purple),
+    ];
+    let mut box_el = el().w(w).h(h).shrink();
+    for (x, y, rw, rh, col) in rects {
+        box_el = box_el.child(el().absolute(x * cell, y * cell).w(rw * cell).h(rh * cell).fill(col));
+    }
+    box_el
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

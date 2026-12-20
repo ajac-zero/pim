@@ -1017,7 +1017,7 @@ fn cards_show_their_parts_and_open_only_safe_links_and_code_and_replies_can_be_c
 fn watch(h: &mut Harness) -> Arc<Mutex<Vec<(String, String)>>> {
     let log: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let sink = log.clone();
-    h.rt.update(move |s, _| s.notifier = Arc::new(move |title, body| sink.lock().unwrap().push((title.to_string(), body.to_string()))));
+    h.rt.update(move |s, _| s.notifier = Arc::new(move |title, body, _| sink.lock().unwrap().push((title.to_string(), body.to_string()))));
     log
 }
 

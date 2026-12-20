@@ -350,39 +350,38 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
             .child(text(crate::hub::on_off(on).to_string()).font(t.meta_font(500.0)).color(if on { t.primary } else { t.muted_foreground }))
             .on_press(move |s: &mut Pim| f(s))
     };
-    let desktop = card(
-        "Desktop",
+    let mut desktop_rows = vec![setting_row(
+        "Keep running in background when window closes",
+        toggle("setting-keep-outpost", "Keep running in background when window closes", s.prefs.keep_outpost_running, |s| {
+            s.set_keep_outpost_running(!s.prefs.keep_outpost_running)
+        }),
         t,
-        vec![
-            setting_row(
-                "Keep Outpost running when window closes",
-                toggle("setting-keep-outpost", "Keep Outpost running when window closes", s.prefs.keep_outpost_running, |s| {
-                    s.set_keep_outpost_running(!s.prefs.keep_outpost_running)
-                }),
-                t,
-            ),
-            setting_row(
-                "Desktop notifications",
-                toggle("setting-notifications", "Desktop notifications", s.prefs.notifications, |s| s.set_notifications(!s.prefs.notifications)),
-                t,
-            ),
-        ],
-    );
+    )];
+    if cfg!(target_os = "macos") {
+        desktop_rows.push(setting_row(
+            "Start in background at login",
+            toggle("setting-launch-at-login", "Start in background at login", s.launch_at_login, |s| s.set_launch_at_login(!s.launch_at_login)),
+            t,
+        ));
+    }
+    desktop_rows.push(setting_row(
+        "Desktop notifications",
+        row().items_center().gap(8.0).child(ghost("setting-test-notification", "Send test", t, |s| s.send_test_notification())).child(toggle(
+            "setting-notifications",
+            "Desktop notifications",
+            s.prefs.notifications,
+            |s| s.set_notifications(!s.prefs.notifications),
+        )),
+        t,
+    ));
+    let desktop = card("Desktop", t, desktop_rows);
     let keys = card(
         "Keyboard shortcuts",
         t,
-        [
-            ("New tab", shortcut("T")),
-            ("Close tab", shortcut("W")),
-            ("Switch tabs 1–9", shortcut("1–9")),
-            ("Next / previous tab", format!("{} / {}", shortcut("⇧]"), shortcut("⇧["))),
-            ("Command palette", shortcut("K")),
-            ("Reply to latest turn", format!("R or {}", shortcut("↩"))),
-            ("Settings", shortcut(",")),
-        ]
-        .iter()
-        .map(|(what, key)| setting_row(what, meta(key, t.muted_foreground), t))
-        .collect(),
+        [("Toggle sidebar", shortcut("B")), ("New chat", shortcut("N")), ("Command palette", shortcut("K")), ("Settings", shortcut(","))]
+            .iter()
+            .map(|(what, key)| setting_row(what, meta(key, t.muted_foreground), t))
+            .collect(),
     );
     page(s, t, "Settings", None, col().w_full().gap(16.0).child(appearance).child(desktop).child(account).child(keys))
 }

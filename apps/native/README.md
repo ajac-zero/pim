@@ -8,6 +8,7 @@ workspace: nothing here is built or tested by the Node tooling.
 | Crate | What it is |
 | --- | --- |
 | `crates/pim-client` | A client of Pim with no UI in it: the REST API, the Live protocol, credentials, the transcript rules. |
+| `crates/pim-outpost` | The Outpost engine with no UI in it: it connects this computer to a Pim as `pim-computer` does, and answers the agents' calls. |
 | `crates/pim-app` | The window: Tokyo Night themes, sidebar, chat, canvas, settings. Binary `pim`. |
 | `scripts/build-macos-app.sh` | Builds `dist/Pim.app`. |
 
@@ -77,8 +78,35 @@ puts text on the clipboard, and `@OpenUrl` opens only `https` addresses without 
 At the pinned openui-rune revision an `@OpenUrl` button reports an empty address, so the app rewrites a copy of each document's source
 to a custom `@OpenLink(url)` action (`ui_host.rs`, `through_open_link`); the file in Pim is never changed.
 
+**`pim-outpost`** is `services/computer/pim-computer.ts` and its control plane (`outpost-control.ts`) in Rust, with no Node, SwiftUI or
+Python in it. `Outpost::start` takes the device's credentials (`DeviceStore`: the Keychain on macOS, a `0600` file elsewhere; `pairing`
+makes and revokes them through `pim-client`) and keeps one WebSocket to `/api/computer/connect`, with a delay that doubles from 1 s to 60 s
+between attempts. The app reads `subscribe()` (events) and `snapshot()` (connection, capabilities, running tasks, recent receipts, log) and
+calls `pause`, `resume`, `stop_tasks` and `refresh_permissions`; it never sees a token.
+
+- `protocol` and `link` are the wire: `hello`, `reply`, `capabilities_update`, `cdp`, `ws_exec` and the `triggers.v1` envelope. A call is
+  answered from a thread of its own; when the connection ends, what it opened and what it was running end with it, and a reply that comes
+  late is dropped rather than sent to the next connection.
+- `control` gives each capability (`files`, `exec`, `browser`, `desktop`, `coding`, `triggers`) one truthful state. Pause and local
+  revocation win over anything the space approved, and each change moves the epoch, so a call planned on an older one is refused
+  (`ESTALE`). Stop signals the process group of each running task and nothing else. `journal` keeps a `0600` receipt file in a `0700` folder
+  and reads an interrupted call back as `unknown`, never as done and never run again.
+- `exec`, `files`, `scoped`, `coding`: a login shell with `~/.local/bin`, Homebrew and `~/.cargo/bin` on `PATH`; files confined to
+  `/workspace` with `expectedHash` conflicts and links refused (`O_NOFOLLOW`, one descriptor per folder for a hosted app's folder);
+  coding workspaces with freeze and safe destroy.
+- `browser` starts Chrome with its own profile and `--use-mock-keychain` and relays the space's DevTools messages; `browser::driver` drives a
+  page from Rust the same way.
+- `triggers` is the `triggers.v1` runtime: exact grants, generations, epochs, a lease, and a bounded spool on disk. A `process` source
+  needs a managed launcher this computer does not have, so it says it cannot start.
+- `platform::macos` (permissions, Keychain, CoreGraphics screenshot, `AXUIElement` tree, `CGEvent` input that checks its target window
+  and lets go of held modifiers) compiles only on macOS; `desktop` holds the parts of it that need no system and is tested everywhere.
+  Linux offers no desktop, terminals or apps, and says so in `hello`.
+
+Not offered yet, and answered `ENOSYS` so the space falls back: interactive terminals, app backends, the desktop stream, skills, and file
+watches.
+
 ## Not in Milestone 1
 
-The Outpost screen lists paired computers (`GET /api/outposts`) and `pim-client` can pair and revoke them, but the Outpost itself is
-Milestone 2. Also not done: images and attachments in replies and the composer, approvals, message times and hover actions, chat tabs
+The Outpost screen lists paired computers (`GET /api/outposts`) and `pim-client` can pair and revoke them; the Outpost engine is
+`pim-outpost`, and showing it in the app is Milestone 2b. Also not done: images and attachments in replies and the composer, approvals, message times and hover actions, chat tabs
 and folders, and the app's icon.

@@ -62,9 +62,7 @@ fn notice(line: &str, t: &Tokens) -> El {
 }
 
 fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut Cx<Pim>, layer: &mut Vec<El>) -> El {
-    let leading_inset = if cfg!(target_os = "macos") && !cx.is_full_screen() {
-        cx.titlebar_inset().max(28.0)
-    } else { 8.0 };
+    let leading_inset = if cfg!(target_os = "macos") && !cx.is_full_screen() { cx.titlebar_inset().max(28.0) } else { 8.0 };
     // Sidebar
     let sidebar_w = if s.sidebar_collapsed { 0.0 } else { s.sidebar_width.clamp(220.0, 420.0) };
     let canvas_open = s.tabs.active_tab().canvas_open;
@@ -80,16 +78,11 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
         let sidebar_el = col().w(sidebar_w).h_full().min_w(0.0).fill(t.surface).border(1.0, t.border).child(sidebar::sidebar(s, t));
         content_row = content_row.child(sidebar_el);
         // draggable handle
-        let handle = col()
-            .key("sidebar-resize-handle")
-            .w(6.0)
-            .h_full()
-            .cursor_resize_col()
-            .on_drag(move |s: &mut Pim, d: &mut Drag, _| {
-                if d.phase == DragPhase::Move {
-                    s.sidebar_width = (s.sidebar_width + d.dx).clamp(220.0, 420.0);
-                }
-            });
+        let handle = col().key("sidebar-resize-handle").w(6.0).h_full().cursor_resize_col().on_drag(move |s: &mut Pim, d: &mut Drag, _| {
+            if d.phase == DragPhase::Move {
+                s.sidebar_width = (s.sidebar_width + d.dx).clamp(220.0, 420.0);
+            }
+        });
         content_row = content_row.child(handle);
     }
 
@@ -98,13 +91,8 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
     content_row = content_row.child(col().w(main_w).h_full().min_w(0.0).min_h(0.0).child(main_content));
 
     if canvas_open {
-        let canvas_handle = col()
-            .key("canvas-resize-handle")
-            .w(6.0)
-            .h_full()
-            .cursor_resize_col()
-            .fill(t.border)
-            .on_drag(move |s: &mut Pim, d: &mut Drag, _| {
+        let canvas_handle =
+            col().key("canvas-resize-handle").w(6.0).h_full().cursor_resize_col().fill(t.border).on_drag(move |s: &mut Pim, d: &mut Drag, _| {
                 if d.phase == DragPhase::Move {
                     // d.dx positive moves handle right -> canvas shrinks
                     let non_sidebar = 800.0; // approximate, will be recalculated next frame

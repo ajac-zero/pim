@@ -32,26 +32,54 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, _cx: &mut Cx<Pi
                     .border(1.0, if is_active { t.border } else { rune::Color::TRANSPARENT })
                     .child(text(name.to_string()).font(t.meta_font(500.0)).color(if is_active { t.foreground } else { t.muted_foreground }))
                     .child(
-                        row().key(format!("close-{}", tab)).size(16.0,16.0).radius(8.0).center().role("button").label("Close".into()).child(icon_el(LucideIcon::X, 10.0, t.muted_foreground))
-                            .on_press(move |s: &mut Pim| s.close_canvas_tab(&close_path))
+                        row()
+                            .key(format!("close-{}", tab))
+                            .size(16.0, 16.0)
+                            .radius(8.0)
+                            .center()
+                            .role("button")
+                            .label("Close".into())
+                            .child(icon_el(LucideIcon::X, 10.0, t.muted_foreground))
+                            .on_press(move |s: &mut Pim| s.close_canvas_tab(&close_path)),
                     )
                     .role("button")
                     .label(name.to_string())
                     .focusable(true)
-                    .on_press(move |s: &mut Pim| s.select_canvas_tab(&select_path))
+                    .on_press(move |s: &mut Pim| s.select_canvas_tab(&select_path)),
             );
         }
-        bar = row().key("canvas-tab-bar").w_full().h(40.0).px(8.0).gap(8.0).center_y().fill(t.surface).child(inner).child(spacer()).child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()));
+        bar = row().key("canvas-tab-bar").w_full().h(40.0).px(8.0).gap(8.0).center_y().fill(t.surface).child(inner).child(spacer()).child(icon_button(
+            "canvas-close",
+            LucideIcon::X,
+            "Close canvas",
+            t,
+            |s| s.close_canvas(),
+        ));
         // wrap with border
         col().w_full().child(bar).child(hairline_h(t))
     } else if let Some(tab) = tabs.first() {
         let name = tab.rsplit('/').next().unwrap_or(tab);
-        row().key("canvas-tab-single").w_full().h(40.0).px(12.0).gap(8.0).center_y().fill(t.surface)
+        row()
+            .key("canvas-tab-single")
+            .w_full()
+            .h(40.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .fill(t.surface)
             .child(text(name.to_string()).font(t.meta_font(600.0)).color(t.foreground))
             .child(spacer())
             .child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
     } else {
-        row().w_full().h(40.0).px(12.0).center_y().fill(t.surface).child(text("Canvas".to_string()).font(t.meta_font(600.0)).color(t.foreground)).child(spacer()).child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
+        row()
+            .w_full()
+            .h(40.0)
+            .px(12.0)
+            .center_y()
+            .fill(t.surface)
+            .child(text("Canvas".to_string()).font(t.meta_font(600.0)).color(t.foreground))
+            .child(spacer())
+            .child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
     };
 
     let body = if let Some(file) = &s.canvas.file {
@@ -70,7 +98,9 @@ fn file_view(s: &Pim, file: &crate::state::OpenFile, max_w: f32, t: &Tokens, k: 
     let mut header = row().w_full().h(36.0).px(12.0).gap(8.0).center_y().fill(t.surface);
     let name = file.path.rsplit('/').next().unwrap_or("File");
     header = header.child(text(name.to_string()).font(t.meta_font(500.0)).color(t.foreground));
-    if file.dirty() { header = header.child(dot(6.0, t.primary)); }
+    if file.dirty() {
+        header = header.child(dot(6.0, t.primary));
+    }
     header = header.child(spacer());
     if file.kind == FileKind2::OpenUi {
         header = header.child(ghost("canvas-mode", if file.editing { "Preview" } else { "Source" }, t, |s| {
@@ -84,7 +114,9 @@ fn file_view(s: &Pim, file: &crate::state::OpenFile, max_w: f32, t: &Tokens, k: 
         }));
     } else if file.kind != FileKind2::Image {
         header = header.child(ghost("canvas-mode", if file.editing { "Preview" } else { "Edit" }, t, |s| {
-            if let Some(f) = s.canvas.file.as_mut() { f.editing = !f.editing; }
+            if let Some(f) = s.canvas.file.as_mut() {
+                f.editing = !f.editing;
+            }
         }));
     }
     if file.dirty() {
@@ -96,16 +128,30 @@ fn file_view(s: &Pim, file: &crate::state::OpenFile, max_w: f32, t: &Tokens, k: 
     }
     let editing = file.editing;
     body = body.child(if editing {
-        text_input(&file.edit, font(14.0, 400.0).mono()).key("canvas-editor").label("File contents".into()).color(t.foreground).w_full().min_h(360.0).return_inserts_newline(true).on_edit(|s: &mut Pim| &mut s.canvas.file.as_mut().expect("file open").edit)
+        text_input(&file.edit, font(14.0, 400.0).mono())
+            .key("canvas-editor")
+            .label("File contents".into())
+            .color(t.foreground)
+            .w_full()
+            .min_h(360.0)
+            .return_inserts_newline(true)
+            .on_edit(|s: &mut Pim| &mut s.canvas.file.as_mut().expect("file open").edit)
     } else {
         match file.kind {
-            FileKind2::Markdown => chat::markdown_el(s, &file.edit.text, "canvas-markdown".to_string(), false, (max_w - 32.0).max(200.0), t, &chat::markdown_style(t, k)),
+            FileKind2::Markdown => {
+                chat::markdown_el(s, &file.edit.text, "canvas-markdown".to_string(), false, (max_w - 32.0).max(200.0), t, &chat::markdown_style(t, k))
+            }
             FileKind2::OpenUi => openui(s, file, max_w, t, k, layer),
             FileKind2::Image => chat::image_el(s, &file.path, "canvas-image".to_string(), max_w, 640.0, t),
-            FileKind2::Text => text(file.edit.text.clone()).font(font(14.0,400.0).mono()).color(t.foreground).wrap().selectable(true),
+            FileKind2::Text => text(file.edit.text.clone()).font(font(14.0, 400.0).mono()).color(t.foreground).wrap().selectable(true),
         }
     });
-    col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(col().w_full().child(header).child(hairline_h(t)).child(row().w_full().justify_center().child(body)))
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(col().w_full().child(header).child(hairline_h(t)).child(row().w_full().justify_center().child(body)))
 }
 
 fn openui(s: &Pim, file: &crate::state::OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -133,8 +179,29 @@ fn openui(s: &Pim, file: &crate::state::OpenFile, max_w: f32, t: &Tokens, k: &Ki
     }
     let owned = key.clone();
     let source = file.saved.clone();
-    row().key("canvas-openui-card").w_full().px(16.0).py(14.0).radius(16.0).gap(12.0).center_y().fill(t.surface).border(1.0, t.border).role("button").label("Make this view live".into()).focusable(true)
+    row()
+        .key("canvas-openui-card")
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .radius(16.0)
+        .gap(12.0)
+        .center_y()
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .role("button")
+        .label("Make this view live".into())
+        .focusable(true)
         .child(icon_el(LucideIcon::Sparkles, 16.0, t.primary))
-        .child(col().grow(1.0).gap(2.0).child(text("Interactive view".to_string()).font(t.body_font(500.0)).color(t.foreground)).child(meta("One view is live at a time. Open this one.", t.muted_foreground)))
-        .on_press(move |s: &mut Pim| { s.ui.feed(&owned, &source, true); s.ui.focus(&owned); })
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(text("Interactive view".to_string()).font(t.body_font(500.0)).color(t.foreground))
+                .child(meta("One view is live at a time. Open this one.", t.muted_foreground)),
+        )
+        .on_press(move |s: &mut Pim| {
+            s.ui.feed(&owned, &source, true);
+            s.ui.focus(&owned);
+        })
 }

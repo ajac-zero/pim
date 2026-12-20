@@ -65,8 +65,12 @@ pub enum SidebarPanel {
 }
 
 impl SidebarPanel {
-    pub fn is_notifications(self) -> bool { self == SidebarPanel::Notifications }
-    pub fn is_tags(self) -> bool { self == SidebarPanel::Tags }
+    pub fn is_notifications(self) -> bool {
+        self == SidebarPanel::Notifications
+    }
+    pub fn is_tags(self) -> bool {
+        self == SidebarPanel::Tags
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -51,9 +51,13 @@ fn chat_header(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
     }
     let mut right = row().gap(6.0).center_y();
     if is_chat {
-        right = right
-            .child(icon_button("open-canvas", LucideIcon::Folder, "Open files", t, |s| s.toggle_canvas()))
-            .child(icon_button("new-chat-header", LucideIcon::Plus, "New chat", t, |s| s.new_chat(None)));
+        right = right.child(icon_button("open-canvas", LucideIcon::Folder, "Open files", t, |s| s.toggle_canvas())).child(icon_button(
+            "new-chat-header",
+            LucideIcon::Plus,
+            "New chat",
+            t,
+            |s| s.new_chat(None),
+        ));
     }
     row().key("chat-header").w_full().h(52.0).px(12.0).gap(8.0).center_y().fill(t.background).child(left).child(right)
 }
@@ -81,7 +85,8 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
     for queued in &chat.queue {
-        column = column.child(row().w_full().justify_end().child(meta(&format!("Queued: {}", pim_client::transcript::truncate(&queued.text(), 80)), t.muted_foreground)));
+        column = column
+            .child(row().w_full().justify_end().child(meta(&format!("Queued: {}", pim_client::transcript::truncate(&queued.text(), 80)), t.muted_foreground)));
     }
     if let Some(chat_id) = s.active_chat_id() {
         for approval in s.approvals_for(chat_id) {
@@ -89,7 +94,12 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
     if chat.can_retry() {
-        column = column.child(row().w_full().gap(10.0).center_y().child(meta("The model could not answer.", t.muted_foreground)).child(pill("retry", "Try again", t, |s| s.retry_chat())));
+        column = column.child(row().w_full().gap(10.0).center_y().child(meta("The model could not answer.", t.muted_foreground)).child(pill(
+            "retry",
+            "Try again",
+            t,
+            |s| s.retry_chat(),
+        )));
     }
     let has_running = tree.is_some_and(|tr| tr.trailing_activity.as_ref().is_some_and(|a| a.running))
         || tree.is_some_and(|tr| tr.active_path().last().is_some_and(|n| matches!(n.kind, NodeKind::Assistant { streaming: true, .. })));
@@ -102,7 +112,15 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     col().key("thread").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(row().w_full().justify_center().child(centered))
 }
 
-fn linear_node(s: &Pim, tree: &crate::tree::ConversationTree, node: &crate::tree::TreeNode, t: &Tokens, k: &Kit, style: &MarkdownStyle, layer: &mut Vec<El>) -> El {
+fn linear_node(
+    s: &Pim,
+    tree: &crate::tree::ConversationTree,
+    node: &crate::tree::TreeNode,
+    t: &Tokens,
+    k: &Kit,
+    style: &MarkdownStyle,
+    layer: &mut Vec<El>,
+) -> El {
     render_node_body(s, node, MAX_WIDTH - 40.0, t, k, style, layer)
 }
 
@@ -114,51 +132,95 @@ fn render_node_body(s: &Pim, node: &crate::tree::TreeNode, content_max_w: f32, t
                 bubble = bubble.child(text(body.clone()).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
             }
             for (n, source) in sources.iter().enumerate() {
-                let key = match source { ImageSource::Url(url) => url.clone(), ImageSource::Inline { .. } => inline_key(&node.id, n) };
+                let key = match source {
+                    ImageSource::Url(url) => url.clone(),
+                    ImageSource::Inline { .. } => inline_key(&node.id, n),
+                };
                 bubble = bubble.child(image_el(s, &key, format!("user-image-{}-{n}", node.id), 340.0, 260.0, t));
             }
             if *images > sources.len() {
-                bubble = bubble.child(meta(&format!("{} image{}", *images - sources.len(), if *images - sources.len()==1 {""} else {"s"}), t.bubble_foreground.alpha(0.75)));
+                bubble = bubble.child(meta(
+                    &format!("{} image{}", *images - sources.len(), if *images - sources.len() == 1 { "" } else { "s" }),
+                    t.bubble_foreground.alpha(0.75),
+                ));
             }
-            row().key(format!("row-user-{}", node.id)).w_full().justify_end().items_end().gap(10.0).child(bubble).child(user_avatar(&account_initial(s), 28.0, t))
+            row().key(format!("row-user-{}", node.id)).w_full().justify_end().items_end().gap(10.0).child(bubble).child(user_avatar(
+                &account_initial(s),
+                28.0,
+                t,
+            ))
         }
         NodeKind::System { text: line } => row().key(format!("system-{}", node.id)).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
-        NodeKind::Compaction { summary, compacted_turns, server_synced } => {
-            row().key(format!("compaction-{}", node.id)).w_full().gap(10.0).center_y()
-                .child(col().grow(1.0).h(1.0).fill(t.border))
-                .child(row().px(12.0).py(6.0).radius(14.0).gap(8.0).center_y().fill(t.warning.alpha(if t.dark {0.16} else {0.12})).child(text(format!("{summary} · {compacted_turns}t")).font(font(12.0,500.0)).color(t.foreground)))
-                .child(col().grow(1.0).h(1.0).fill(t.border))
-        }
+        NodeKind::Compaction { summary, compacted_turns, server_synced } => row()
+            .key(format!("compaction-{}", node.id))
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(col().grow(1.0).h(1.0).fill(t.border))
+            .child(
+                row()
+                    .px(12.0)
+                    .py(6.0)
+                    .radius(14.0)
+                    .gap(8.0)
+                    .center_y()
+                    .fill(t.warning.alpha(if t.dark { 0.16 } else { 0.12 }))
+                    .child(text(format!("{summary} · {compacted_turns}t")).font(font(12.0, 500.0)).color(t.foreground)),
+            )
+            .child(col().grow(1.0).h(1.0).fill(t.border)),
         NodeKind::Assistant { text: whole, blocks, sources: attached_images, error, streaming, cost_usd, activity: act } => {
             let agent = s.current_agent();
             let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
             let message_id = node.id.clone();
-            let sources: Vec<&str> = blocks.iter().filter_map(|b| match b { Block::Fence { kind: FenceKind::Ui, source, .. } => Some(source.as_str()), _ => None }).collect();
+            let sources: Vec<&str> = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Fence { kind: FenceKind::Ui, source, .. } => Some(source.as_str()),
+                    _ => None,
+                })
+                .collect();
             let mut ids = ui_block_ids(&sources).into_iter();
             let mut content = col().key(format!("assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(10.0);
-            if let Some(act_summary) = act { content = content.child(activity(s, act_summary, t, k)); }
+            if let Some(act_summary) = act {
+                content = content.child(activity(s, act_summary, t, k));
+            }
             for (n, block) in blocks.iter().enumerate() {
                 content = content.child(match block {
-                    Block::Markdown(src) => markdown_el(s, src, format!("md-{}-{n}", node.id), *streaming && n+1==blocks.len(), content_max_w, t, style),
+                    Block::Markdown(src) => markdown_el(s, src, format!("md-{}-{n}", node.id), *streaming && n + 1 == blocks.len(), content_max_w, t, style),
                     Block::Fence { kind: FenceKind::Ui, source, open, .. } => {
                         let block_id = ids.next().unwrap_or_default();
                         ui_block(s, &crate::state::ui_key(&message_id, &block_id), source, *open, t, k, layer)
                     }
                     Block::Fence { kind: FenceKind::Gallery, source, open, .. } => gallery(s, source, *open, n, content_max_w, t),
-                    Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Videos), source, open, .. } => cards(s, source, *open, *kind, n, content_max_w, t),
+                    Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Videos), source, open, .. } => {
+                        cards(s, source, *open, *kind, n, content_max_w, t)
+                    }
                     Block::Fence { language, source, .. } => {
                         let copied = source.clone();
-                        col().key(format!("code-{}-{n}", node.id)).w_full().gap(2.0)
-                            .child(row().w_full().justify_end().child(ghost(&format!("copy-code-{}-{n}", node.id), "Copy", t, move |s| s.pending_copy=Some(copied.clone()))))
+                        col()
+                            .key(format!("code-{}-{n}", node.id))
+                            .w_full()
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_end()
+                                    .child(ghost(&format!("copy-code-{}-{n}", node.id), "Copy", t, move |s| s.pending_copy = Some(copied.clone()))),
+                            )
                             .child(markdown_el(s, &format!("```{language}\n{source}\n```"), format!("md-code-{}-{n}", node.id), false, content_max_w, t, style))
                     }
                 });
             }
             for (n, source) in attached_images.iter().enumerate() {
-                let key = match source { ImageSource::Url(url) => url.clone(), ImageSource::Inline { .. } => inline_key(&node.id, n) };
+                let key = match source {
+                    ImageSource::Url(url) => url.clone(),
+                    ImageSource::Inline { .. } => inline_key(&node.id, n),
+                };
                 content = content.child(image_el(s, &key, format!("assistant-image-{}-{n}", node.id), content_max_w, 420.0, t));
             }
-            if let Some(err) = error { content = content.child(text(err.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap()); }
+            if let Some(err) = error {
+                content = content.child(text(err.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap());
+            }
             row().w_full().items_start().gap(12.0).child(col().pt(2.0).child(agent_avatar(s, agent, agent_name, 28.0, t))).child(content)
         }
     }
@@ -168,14 +230,24 @@ fn new_chat_empty(s: &Pim, t: &Tokens) -> El {
     let agent = s.current_agent();
     let name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
     let color = t.agent_for(&name, agent.and_then(|a| a.color.as_deref()));
-    col().w_full().grow(1.0).center().gap(12.0).px(28.0)
-        .child(agent_avatar(s, agent, &name, 56.0, t).shadow(6.0,18.0,color.alpha(0.24)))
+    col()
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(12.0)
+        .px(28.0)
+        .child(agent_avatar(s, agent, &name, 56.0, t).shadow(6.0, 18.0, color.alpha(0.24)))
         .child(text(format!("Chat with {name}")).font(t.title_font(600.0)).color(t.foreground))
         .child(meta("Start a new conversation", t.muted_foreground))
 }
 
 fn working(t: &Tokens, k: &Kit) -> El {
-    row().h(24.0).gap(8.0).center_y().child(Spinner::new().size(14.0).color(t.muted_foreground).essential(true).build(k)).child(meta("Working…", t.muted_foreground))
+    row()
+        .h(24.0)
+        .gap(8.0)
+        .center_y()
+        .child(Spinner::new().size(14.0).color(t.muted_foreground).essential(true).build(k))
+        .child(meta("Working…", t.muted_foreground))
 }
 
 pub fn markdown_style(t: &Tokens, k: &Kit) -> MarkdownStyle {
@@ -185,7 +257,9 @@ pub fn markdown_style(t: &Tokens, k: &Kit) -> MarkdownStyle {
 pub(super) fn markdown_el(s: &Pim, src: &str, key: String, streaming: bool, max_w: f32, t: &Tokens, style: &MarkdownStyle) -> El {
     let mut ready_images: HashMap<String, rune::Image> = HashMap::new();
     for url in markdown_image_urls(src) {
-        if let Some(img) = s.images.rune_image(&url) { ready_images.insert(url, img); }
+        if let Some(img) = s.images.rune_image(&url) {
+            ready_images.insert(url, img);
+        }
     }
     let img_max_w = max_w.max(200.0);
     Markdown::new(src.to_string()).key(key).max_w(img_max_w).images(ready_images).style(style.clone()).build()
@@ -208,23 +282,34 @@ fn composer_bar(s: &Pim, t: &Tokens, k: &Kit) -> El {
     let send_label = if running && !has_text { "Stop" } else { "Send" };
     let mut btn = row()
         .key("composer-send")
-        .size(32.0,32.0)
+        .size(32.0, 32.0)
         .radius(16.0)
         .center()
         .role("button")
         .label(send_label.into())
         .fill(if has_text || running { t.primary } else { t.secondary })
-        .child(icon_el(if running && !has_text { LucideIcon::Square } else { LucideIcon::ArrowUp }, 16.0, if has_text || running { t.primary_foreground } else { t.muted_foreground }));
+        .child(icon_el(
+            if running && !has_text { LucideIcon::Square } else { LucideIcon::ArrowUp },
+            16.0,
+            if has_text || running { t.primary_foreground } else { t.muted_foreground },
+        ));
     if has_text {
         btn = btn.focusable(true).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send(tx));
     } else if running {
         btn = btn.focusable(true).on_press(|s: &mut Pim| s.abort());
     }
-    let controls = row().w_full().gap(8.0).center_y()
-        .child(icon_button("composer-attach", LucideIcon::Paperclip, "Attach", t, |_| {}))
-        .child(spacer())
-        .child(btn);
-    let card = col().w_full().max_w(MAX_WIDTH).px(12.0).py(10.0).gap(8.0).radius(16.0).fill(t.surface).border(1.0, t.border).shadow(4.0,12.0,t.shadow_color)
+    let controls =
+        row().w_full().gap(8.0).center_y().child(icon_button("composer-attach", LucideIcon::Paperclip, "Attach", t, |_| {})).child(spacer()).child(btn);
+    let card = col()
+        .w_full()
+        .max_w(MAX_WIDTH)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(16.0)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .shadow(4.0, 12.0, t.shadow_color)
         .child(input)
         .child(controls);
     col().key("composer").w_full().px(12.0).py(12.0).child(row().w_full().justify_center().child(card))

@@ -228,6 +228,24 @@ pub enum Role {
     Notice,
 }
 
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageUsage {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    /// Optional dollar cost of this turn/message when reported by the server.
+    #[serde(default)]
+    pub cost: Option<f64>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -253,12 +271,23 @@ pub struct Message {
     /// What Pim kept of this message's ```ui blocks, by block id.
     #[serde(default)]
     pub ui_state: Option<Value>,
+    /// Optional per-message token usage and dollar cost.
+    #[serde(default)]
+    pub usage: Option<MessageUsage>,
+    /// Optional direct dollar cost field on a message.
+    #[serde(default)]
+    pub cost: Option<f64>,
 }
 
 impl Message {
     /// The message's text parts joined as the chat draws them.
     pub fn text(&self) -> String {
         self.parts.iter().filter_map(|p| if let MessagePart::Text { text } = p { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// The per-message dollar cost if present in either `cost` or `usage`.
+    pub fn cost_usd(&self) -> Option<f64> {
+        self.cost.or_else(|| self.usage.as_ref().and_then(|u| u.cost.or(u.cost_usd))).filter(|c| c.is_finite() && *c >= 0.0)
     }
 }
 
@@ -510,4 +539,110 @@ impl CodingThread {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Created {
     pub id: String,
+}
+
+// ---- session context, cost, compaction, forks and connected MCPs ----
+
+/// Context window fullness for a chat (`GET /api/sessions/:id/context`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContext {
+    #[serde(default)]
+    pub tokens: i64,
+    #[serde(default)]
+    pub window: i64,
+    #[serde(default)]
+    pub compact_at: Option<i64>,
+    #[serde(default)]
+    pub keep_recent: Option<i64>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub input_price_per_m: Option<f64>,
+    #[serde(default)]
+    pub last_call_at: Option<String>,
+}
+
+impl SessionContext {
+    /// Fraction of the context window currently in use, clamped to `0.0..=1.0`.
+    pub fn fraction(&self) -> f32 {
+        if self.window <= 0 {
+            return 0.0;
+        }
+        (self.tokens.max(0) as f32 / self.window as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Cost breakdown for one model in a chat (`GET /api/sessions/:id/cost`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSpend {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub cost: f64,
+}
+
+/// Total spend and cache hit ratio of a chat (`GET /api/sessions/:id/cost`).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCost {
+    #[serde(default)]
+    pub total: f64,
+    #[serde(default)]
+    pub cache_hit_ratio: Option<f64>,
+    #[serde(default)]
+    pub models: Vec<ModelSpend>,
+    #[serde(default)]
+    pub coding: Vec<ModelSpend>,
+}
+
+/// Result of `POST /api/sessions/:id/compact`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactResult {
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub command_id: String,
+    #[serde(default)]
+    pub tokens: Option<i64>,
+    #[serde(default)]
+    pub duplicate: bool,
+}
+
+/// Result of `POST /api/sessions/:id/fork`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkedSession {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// A connected app / MCP server (`GET /api/mcp`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedMcp {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub tool_count: Option<usize>,
 }

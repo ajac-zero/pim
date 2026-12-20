@@ -7,6 +7,7 @@ use rune_kit::{ControlSize, Kit, Select, SelectOption};
 use crate::hub::AgentEdit;
 use crate::state::{Loadable, Menu, Pim};
 use crate::theme::Tokens;
+use crate::view::chat::approval_card;
 use crate::view::pages::{note, page, row_card};
 use crate::widgets::*;
 
@@ -343,6 +344,28 @@ pub fn notifications(s: &Pim, t: &Tokens) -> El {
     let unread = s.unread_notifications();
     let trailing = if unread > 0 { Some(pill("notifs-read-all", "Mark all read", t, |s| s.mark_all_notifications_read())) } else { None };
     page(s, t, "Notifications", trailing, body)
+}
+
+// ---- approvals ----
+
+pub fn approvals(s: &Pim, t: &Tokens) -> El {
+    let pending: Vec<&pim_client::model::Approval> = s.pending_approvals().collect();
+    let mut body = col().w_full().gap(10.0).child(note(&s.approvals.error, t));
+    if s.approvals.loading && s.approvals.data.is_none() {
+        body = body.child(meta("Loading…", t.muted_foreground));
+    } else if pending.is_empty() {
+        body = body.child(meta("No approvals waiting. Tool calls that ask permission appear here and inline in their chats.", t.muted_foreground).wrap());
+    } else {
+        for a in pending {
+            let mut wrap = col().w_full().gap(6.0).child(approval_card(s, a, t));
+            if let Some(chat_id) = &a.session {
+                let cid = chat_id.clone();
+                wrap = wrap.child(row().px(4.0).child(ghost(&format!("approval-open-chat-{}", a.id), "Open chat", t, move |s| s.open_chat(&cid))));
+            }
+            body = body.child(wrap);
+        }
+    }
+    page(s, t, "Approvals", Some(ghost("approvals-refresh", "Refresh", t, |s| s.load_approvals())), body)
 }
 
 fn notification_row(s: &Pim, n: &Notification, t: &Tokens) -> El {

@@ -78,8 +78,6 @@ fn pending_approvals_show_a_badge_and_an_inline_card_that_approves_or_denies() {
     h.until("the approvals", |s| s.approvals.data.is_some());
     h.frames(3);
     assert_eq!(h.rt.state.pending_approvals().count(), 2);
-    assert!(h.has("approvals-row") && h.has("approvals-badge"), "the sidebar says approvals wait");
-    assert!(h.has("chat-approval-c1") && h.has("chat-approval-c2"), "and in which chats");
     assert!(h.has("approval-a1") && h.has("approve-a1") && h.has("deny-a1"), "the open chat's own approval is a card");
     assert!(h.has("approve-always-a1"), "a tool that can be remembered offers it");
     assert!(!h.has("approval-a2"), "another chat's approval is not in this chat");
@@ -92,13 +90,13 @@ fn pending_approvals_show_a_badge_and_an_inline_card_that_approves_or_denies() {
     assert_eq!(h.fake.sent("POST", "/api/approvals/a1/approve")[0], json!({}), "a plain approval remembers nothing");
     h.until("it leaves the list", |s| s.pending_approvals().count() == 1);
     h.frames(3);
-    assert!(!h.has("approval-a1") && !h.has("chat-approval-c1") && h.has("chat-approval-c2"));
+    assert!(!h.has("approval-a1"));
     assert!(h.rt.state.deciding.is_empty());
 
-    // The sidebar row takes the person to the chat that waits; its card names who asked and has no "always".
-    h.click("approvals-row");
-    assert_eq!(h.rt.state.target, Target::Chat("c2".into()));
-    h.until("the chat", |s| s.chat.as_ref().is_some_and(|c| c.id == "c2"));
+    // The User Menu shows the remaining approval count and opens the dedicated Approvals page.
+    h.click("tb-user-avatar");
+    assert!(h.has("menu-approvals-badge"));
+    h.click("menu-approvals");
     h.frames(3);
     assert!(h.has("approval-a2") && !h.has("approve-always-a2"));
     assert!(h.rt.accessibility_json().to_string().contains("Asked by bo"));
@@ -107,7 +105,7 @@ fn pending_approvals_show_a_badge_and_an_inline_card_that_approves_or_denies() {
     h.until_sent("the denial", "POST", "/api/approvals/a2/deny", 1);
     h.until("nothing waits", |s| s.pending_approvals().count() == 0);
     h.frames(3);
-    assert!(!h.has("approvals-row") && !h.has("approval-a2"));
+    assert!(!h.has("approval-a2"));
 }
 
 #[test]
@@ -195,8 +193,9 @@ fn notifications_show_an_unread_count_and_are_marked_read_one_by_one_or_all_at_o
     h.until("the list", |s| s.notifications.data.is_some());
     h.frames(3);
     assert_eq!(h.rt.state.unread_notifications(), 2);
-    assert!(h.has("notifications-badge"), "the sidebar shows how many are unread");
-    h.click("nav-Notifications");
+    h.click("new-tab-user-avatar");
+    assert!(h.has("menu-notifications-badge"), "the user menu shows how many are unread");
+    h.click("menu-notifications");
     h.until_sent("a fresh read", "GET", "/api/notifications", 2);
     h.until("loaded", |s| !s.notifications.loading);
     h.frames(3);
@@ -212,16 +211,15 @@ fn notifications_show_an_unread_count_and_are_marked_read_one_by_one_or_all_at_o
     // Pressing a notification opens its chat and reads it.
     h.rt.update(|s, _| s.notifications.data.as_mut().unwrap()[0].read_at = None);
     h.click("notif-n1");
-    assert_eq!(h.rt.state.target, Target::Chat("c2".into()));
-    assert_eq!(h.rt.state.nav, Nav::Chats);
+    assert_eq!(h.rt.state.active_chat_id(), Some("c2"));
 
-    h.click("nav-Notifications");
+    h.open_menu_page("notifications");
     h.frames(3);
     h.click("notifs-read-all");
     h.until_sent("the last read mark", "POST", "/api/notifications/n2/read", 1);
     assert_eq!(h.rt.state.unread_notifications(), 0);
     h.frames(3);
-    assert!(!h.has("notifications-badge") && !h.has("notifs-read-all"));
+    assert!(!h.has("notifs-read-all"));
 }
 
 // ---- agents ----
@@ -233,7 +231,7 @@ fn agent_json(id: &str, name: &str, role: &str, instructions: &str) -> Value {
 #[test]
 fn agents_are_listed_edited_given_a_model_and_made() {
     let mut h = Harness::boot(scenes::signed_in);
-    h.click("nav-Agents");
+    h.open_menu_page("agents");
     h.frames(3);
     assert!(h.has("agent-row-ag1") && h.has("agent-row-ag2") && h.has("agents-new"));
 
@@ -275,7 +273,7 @@ fn agents_are_listed_edited_given_a_model_and_made() {
 #[test]
 fn a_refused_agent_save_keeps_what_was_typed_and_says_why() {
     let mut h = Harness::boot(scenes::signed_in);
-    h.click("nav-Agents");
+    h.open_menu_page("agents");
     h.fake.answer("PUT", "/api/agents/ag2", 400, json!({ "error": "bad_request", "message": "An agent named Bo already exists" }));
     h.click("agent-row-ag2");
     h.click("agent-save");
@@ -308,7 +306,7 @@ fn triggers_list_with_status_and_next_run_pause_resume_delete_and_show_recent_ru
         { "id": "r1", "state": "completed", "dueAt": scenes::NOW - 3_600_000, "chatId": "c3" },
         { "id": "r2", "state": "failed", "dueAt": scenes::NOW - 90_000_000, "chatId": null } ], "nextCursor": null }),
     );
-    h.click("nav-Triggers");
+    h.open_menu_page("triggers");
     h.until("the triggers", |s| s.triggers.list.data.is_some());
     h.frames(3);
     assert!(h.has("trigger-t1") && h.has("trigger-t2") && !h.has("trigger-t3"), "a deleted trigger is not listed");
@@ -322,9 +320,9 @@ fn triggers_list_with_status_and_next_run_pause_resume_delete_and_show_recent_ru
     assert!(h.has("trigger-runs-t1") && h.has("run-r1") && h.has("run-r2") && h.has("trigger-toggle-t1"));
     assert!(!h.has("trigger-toggle-t2"), "only the open trigger has its controls");
     h.click("run-r1");
-    assert_eq!(h.rt.state.target, Target::Chat("c3".into()), "a run's chat opens");
+    assert_eq!(h.rt.state.active_chat_id(), Some("c3"), "a run's chat opens");
 
-    h.click("nav-Triggers");
+    h.open_menu_page("triggers");
     h.until("loaded again", |s| !s.triggers.list.loading);
     h.frames(3);
     h.click("trigger-t1");
@@ -355,7 +353,7 @@ fn triggers_list_with_status_and_next_run_pause_resume_delete_and_show_recent_ru
 fn triggers_that_are_off_in_this_pim_say_so() {
     let mut h = Harness::boot(scenes::signed_in);
     h.fake.answer("GET", "/api/triggers", 404, json!({ "error": "not_found", "message": "No such route" }));
-    h.click("nav-Triggers");
+    h.open_menu_page("triggers");
     h.until("the answer", |s| s.triggers.list.error.is_some());
     h.frames(2);
     assert!(h.rt.accessibility_json().to_string().contains("Triggers are not turned on in this Pim."));
@@ -382,7 +380,7 @@ fn memory_is_browsed_by_scope_and_searched_as_text_after_the_typing_pauses() {
         { "id": 4, "date": "2026-12-01", "text": "Drinks black tea (no sugar)", "scope": "private" },
         { "id": 5, "date": "2026-12-02", "text": "Prefers window seats", "scope": "trips" } ] }),
     );
-    h.click("nav-Memory");
+    h.open_menu_page("memory");
     h.until("the entries", |s| s.memory.entries.data.is_some() && s.memory.summary.data.is_some());
     h.frames(3);
     assert!(h.has("memory-entry-4") && h.has("memory-entry-5") && h.has("memory-scope-private") && h.has("memory-scope-trips"));
@@ -432,7 +430,7 @@ fn answer_thread(h: &Harness, state: &str) {
 fn a_coding_thread_is_inspected_steered_and_interrupted() {
     let mut h = Harness::boot(scenes::signed_in);
     answer_thread(&h, "running");
-    h.click("nav-Coding");
+    h.open_menu_page("coding");
     h.until("the threads", |s| s.coding.data.is_some());
     h.frames(2);
     assert!(h.has("coding-new"));
@@ -528,7 +526,7 @@ fn a_coding_thread_is_inspected_steered_and_interrupted() {
 fn a_new_coding_thread_is_checked_then_started_with_the_chosen_model() {
     let mut h = Harness::boot(scenes::signed_in);
     answer_thread(&h, "running");
-    h.click("nav-Coding");
+    h.open_menu_page("coding");
     h.click("coding-new");
     for key in ["coding-form", "coding-repo", "coding-task", "coding-start"] {
         assert!(h.has(key), "no {key}");
@@ -597,7 +595,7 @@ fn the_palette_opens_searches_everything_runs_with_enter_and_closes_with_escape(
     h.type_text("lisb");
     assert_eq!(h.rt.state.palette_results()[0].command, Command::OpenChat("c1".into()));
     h.press(Key::Enter);
-    assert_eq!(h.rt.state.target, Target::Chat("c1".into()));
+    assert_eq!(h.rt.state.active_chat_id(), Some("c1"));
     assert!(h.rt.state.palette.is_none() && !h.has("palette-input"));
 
     // An agent starts a new chat with it; letters in order are enough.
@@ -605,29 +603,29 @@ fn the_palette_opens_searches_everything_runs_with_enter_and_closes_with_escape(
     h.type_text("cy");
     assert_eq!(h.rt.state.palette_results()[0].command, Command::NewChatWith("ag3".into()));
     h.press(Key::Enter);
-    assert_eq!((h.rt.state.target.clone(), h.rt.state.new_chat_agent.clone()), (Target::NewChat, Some("ag3".into())));
+    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewChat { agent_id: Some("ag3".into()) });
 
     // A page, a new chat, a theme.
     h.chord('k');
     h.type_text("memo");
-    assert_eq!(h.rt.state.palette_results()[0].command, Command::Go(Nav::Memory));
+    assert_eq!(h.rt.state.palette_results()[0].command, Command::Go(PageKind::Memory));
     h.press(Key::Enter);
-    assert_eq!(h.rt.state.nav, Nav::Memory);
+    assert_eq!(h.rt.state.active_page(), Some(PageKind::Memory));
     h.chord('k');
     h.type_text("new chat");
     assert_eq!(h.rt.state.palette_results()[0].command, Command::NewChat);
     h.press(Key::Enter);
-    assert_eq!((h.rt.state.nav, h.rt.state.target.clone()), (Nav::Chats, Target::NewChat));
+    assert!(matches!(h.rt.state.tabs.active_tab().kind, TabKind::NewChat { .. }));
     h.chord('k');
-    h.type_text("theme light");
-    assert_eq!(h.rt.state.palette_results()[0].command, Command::SetTheme(Appearance::Light));
+    h.type_text("theme dark");
+    assert_eq!(h.rt.state.palette_results()[0].command, Command::SetTheme(Appearance::Dark));
     h.press(Key::Enter);
-    assert_eq!(h.rt.state.prefs.appearance, Appearance::Light);
+    assert_eq!(h.rt.state.prefs.appearance, Appearance::Dark);
     h.chord('k');
     h.type_text("toggle");
     h.press(Key::Enter);
-    assert_eq!(h.rt.state.prefs.appearance, Appearance::Dark);
-    assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Dark, "the theme is remembered");
+    assert_eq!(h.rt.state.prefs.appearance, Appearance::Light);
+    assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Light, "the theme is remembered");
 
     // Nothing typed lists the pages and actions; nothing matching says so.
     h.chord('k');
@@ -657,9 +655,8 @@ fn the_palette_moves_with_the_arrows_closes_on_a_press_outside_and_on_the_shortc
     h.press(Key::Down);
     assert_eq!(h.rt.state.palette.as_ref().unwrap().selected, 0, "and down from the end to the top");
     h.press(Key::Down);
-    h.press(Key::Down);
     h.press(Key::Enter);
-    assert_eq!(h.rt.state.nav, Nav::Agents, "the highlighted one runs, not the first");
+    assert_eq!(h.rt.state.tabs.len(), 2, "the highlighted New Tab entry runs, not the first");
 
     h.chord('k');
     h.rt.pointer_down(4.0, 4.0);
@@ -705,7 +702,7 @@ fn files_are_made_deleted_and_searched() {
     );
     h.fake.answer("PUT", "/api/files/content", 200, json!({ "path": "/workspace/ideas", "sha256": "c".repeat(64), "size": 0 }));
     h.fake.answer("DELETE", "/api/files", 200, json!({ "deleted": true }));
-    h.click("nav-Files");
+    h.open_menu_page("files");
     h.until("the files", |s| s.canvas.entries.data.is_some());
     h.frames(3);
     assert!(
@@ -767,7 +764,7 @@ fn a_picture_in_the_files_is_drawn_not_read_as_text() {
     );
     h.fake.answer_bytes("/api/files/content?path=%2Fworkspace%2Flogo.png", png(40, 20));
     h.fake.answer_bytes("/api/files/content?path=%2Fworkspace%2Fbroken.png", b"not a picture".to_vec());
-    h.click("nav-Files");
+    h.open_menu_page("files");
     h.until("the files", |s| s.canvas.entries.data.is_some());
     h.frames(2);
     h.click("file-/workspace/logo.png");
@@ -786,7 +783,7 @@ fn a_picture_in_the_files_is_drawn_not_read_as_text() {
 
 fn message_with_pictures(s: &mut Pim) {
     scenes::signed_in(s);
-    s.target = Target::Chat("c1".into());
+    s.tabs.open_chat("c1");
     let inline = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png(8, 8));
     let page: ChatPage = serde_json::from_value(json!({ "messages": [
         { "id": "m1", "role": "user", "timestamp": 1, "parts": [
@@ -796,7 +793,11 @@ fn message_with_pictures(s: &mut Pim) {
             { "type": "image", "mimeType": "image/png", "url": "https://evil.example/track.png" } ] },
         { "id": "m2", "role": "assistant", "timestamp": 2, "parts": [{ "type": "text", "text": "A gallery:\n\n```gallery\n[{\"image\":\"/workspace/logo.png\",\"caption\":\"Logo\"}]\n```" }] }
     ], "liveCursor": "c:1:1" })).unwrap();
-    s.chat = Some(Arc::new(ChatView::from_page("c1", &page, false)));
+    let view = ChatView::from_page("c1", &page, false);
+    let mut tree = crate::tree::ConversationTree::new("c1");
+    tree.sync_from_chat(&view);
+    s.trees.insert("c1".into(), tree);
+    s.chat = Some(Arc::new(view));
 }
 
 #[test]
@@ -824,13 +825,17 @@ fn pictures_in_chat_are_drawn_and_only_this_pims_own_addresses_are_fetched() {
 
 fn failed_chat(s: &mut Pim) {
     scenes::signed_in(s);
-    s.target = Target::Chat("c1".into());
+    s.tabs.open_chat("c1");
     let page: ChatPage = serde_json::from_value(json!({ "messages": [
         { "id": "m1", "role": "user", "timestamp": 1, "parts": [{ "type": "text", "text": "Plan it" }] },
         { "id": "m2", "role": "assistant", "timestamp": 2, "parts": [], "stopReason": "error", "error": "The model is overloaded" }
     ], "queue": [{ "id": 4, "mode": "followUp", "content": "and also this" }], "liveCursor": "c:1:1" }))
     .unwrap();
-    s.chat = Some(Arc::new(ChatView::from_page("c1", &page, false)));
+    let view = ChatView::from_page("c1", &page, false);
+    let mut tree = crate::tree::ConversationTree::new("c1");
+    tree.sync_from_chat(&view);
+    s.trees.insert("c1".into(), tree);
+    s.chat = Some(Arc::new(view));
 }
 
 #[test]
@@ -861,27 +866,25 @@ fn a_failed_run_can_be_tried_again_and_a_queued_message_sent_now_or_taken_back()
 }
 
 #[test]
-fn tags_are_shown_and_filter_the_chats() {
+fn tags_are_shown_in_session_info_popover() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
-    assert!(h.has("tag-work") && h.has("tag-ideas"));
-    assert!(h.rt.accessibility_json().to_string().contains("#work"), "a chat's tags are on its row and its header");
-    assert!(h.has("chat-c1") && h.has("chat-c2") && h.has("chat-c3") && h.has("chat-c4"));
-    h.click("tag-work");
-    assert!(h.has("chat-c1") && h.has("chat-c3") && !h.has("chat-c2") && !h.has("chat-c4"));
-    h.click("tag-ideas");
-    assert!(h.has("chat-c3") && !h.has("chat-c1"), "one tag at a time");
-    h.click("tag-ideas");
-    assert!(h.has("chat-c2") && h.has("chat-c4"), "pressing it again clears it");
+    h.click("tb-info");
+    assert!(h.has("popover-session-info"));
+    assert!(h.rt.accessibility_json().to_string().contains("#work"), "a chat's tags appear in its Session Info popover");
 }
 
 fn reply_with_code_and_cards(s: &mut Pim) {
     scenes::signed_in(s);
-    s.target = Target::Chat("c1".into());
+    s.tabs.open_chat("c1");
     let reply = "Here:\n\n```rust\nfn main() {}\n```\n\n```cards\n[{\"title\":\"Docs\",\"meta\":\"Reference\",\"text\":\"Read the guide.\",\"url\":\"https://example.com/docs\"},{\"title\":\"Plain\",\"url\":\"http://example.com/insecure\"},{\"title\":\"Nothing to open\"}]\n```";
     let page: ChatPage = serde_json::from_value(json!({ "messages": [
         { "id": "m1", "role": "assistant", "timestamp": 2, "parts": [{ "type": "text", "text": reply }] } ], "liveCursor": "c:1:1" }))
     .unwrap();
-    s.chat = Some(Arc::new(ChatView::from_page("c1", &page, false)));
+    let view = ChatView::from_page("c1", &page, false);
+    let mut tree = crate::tree::ConversationTree::new("c1");
+    tree.sync_from_chat(&view);
+    s.trees.insert("c1".into(), tree);
+    s.chat = Some(Arc::new(view));
 }
 
 #[test]
@@ -977,10 +980,7 @@ fn a_new_reply_or_approval_notifies_only_when_the_app_is_not_in_front_and_notifi
 
 #[test]
 fn the_settings_toggles_keep_the_outpost_and_mute_notifications_and_remember_both() {
-    let mut h = Harness::boot(|s| {
-        scenes::signed_in(s);
-        s.nav = Nav::Settings;
-    });
+    let mut h = Harness::boot(|s| scenes::open_page(s, PageKind::Settings));
     assert!(h.rt.state.prefs.keep_outpost_running && h.rt.state.prefs.notifications, "both are on until the person turns them off");
     assert!(h.has("setting-keep-outpost") && h.has("setting-notifications"));
     h.click("setting-keep-outpost");

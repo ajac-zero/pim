@@ -1,145 +1,409 @@
-//! The center pane for chats: a thin header, the transcript, and the composer.
+//! Chat Canvas:
+//! - No persistent bottom prompt bar by default; full vertical breathing room for reading.
+//! - Right-aligned sky-blue (Daylight) / Apple-blue (Warm Dark) user bubbles with circular user avatar on the right.
+//! - Full-width unbubbled editorial assistant responses with circular agent badge on the left.
+//! - Per-message action row under each assistant response: Reply, Retry, Compact, Copy, and subtle cost badge.
+//! - First-class Compaction nodes in the transcript tree.
+//! - Single-Focus Inline Forking: NO boxes around forks; centered active fork with curved branch connector and dimmed
+//!   (~30% opacity) adjacent sibling peeking at the side margin.
+//! - Balanced 50/50 split when Reply Mode is active (target conversation left, full-height Apple composer right).
 
 use pim_client::model::Approval;
-use pim_client::transcript::{Block, FenceKind, ImageSource, Item, Step, StepStatus, build_transcript, reply_items, ui_block_ids};
-use rune::{El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
+use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
+use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle, Spinner};
 
 use crate::images::{Slot, fit, inline_key};
-use crate::state::{Menu, Pim, Target, ui_key};
+use crate::state::{Pim, ui_key};
+use crate::tabs::TabKind;
 use crate::theme::Tokens;
+use crate::tree::{ActivitySummary, ConversationTree, NodeKind, TreeNode, format_cost};
 use crate::view::composer;
 use crate::widgets::*;
 
-/// The transcript's readable width.
-pub const MAX_WIDTH: f32 = 720.0;
+/// Readable width for centered full-width reading view.
+pub const MAX_WIDTH: f32 = 760.0;
 
-pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
-    match &s.target {
-        Target::Empty => empty(s, t),
-        Target::NewChat => col().w_full().h_full().min_h(0.0).child(header(s, t)).child(new_chat_body(s, t)).child(composer::composer(s, t, k, layer)),
-        Target::Chat(_) => col().w_full().h_full().min_h(0.0).child(header(s, t)).child(transcript(s, t, k, layer)).child(composer::composer(s, t, k, layer)),
-    }
-}
-
-fn empty(s: &Pim, t: &Tokens) -> El {
-    col().w_full().h_full().child(row().w_full().h(52.0).px(20.0).center_y().child(opener(s, t))).child(
-        col().w_full().grow(1.0).center().gap(14.0).child(meta("No chat open", t.muted_foreground)).child(primary(
-            "empty-new-chat",
-            "New chat",
-            t,
-            true,
-            |s| s.new_chat(None),
-        )),
-    )
-}
-
-/// What shows at the left of a header while the sidebar is hidden.
-fn opener(s: &Pim, t: &Tokens) -> El {
-    if s.sidebar_open { el().size(0.0, 0.0) } else { icon_button("show-sidebar", &SIDEBAR, "Show sidebar", t, |s| s.toggle_sidebar()) }
-}
-
-fn header(s: &Pim, t: &Tokens) -> El {
-    let agent = s.current_agent();
-    let agent_name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
-    let color = t.agent(agent.and_then(|a| a.color.as_deref()));
-    let (title, done) = match &s.target {
-        Target::Chat(id) => s.session(id).map(|c| (c.display_title().to_string(), c.done)).unwrap_or_else(|| ("Chat".into(), false)),
-        _ => ("New chat".into(), false),
+pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, viewport_w: f32, layer: &mut Vec<El>) -> El {
+    let reply_open = s.reply_mode.is_some();
+    let left_body = match &s.tabs.active_tab().kind {
+        TabKind::NewChat { .. } => new_chat_body(s, t),
+        TabKind::Chat { .. } => transcript(s, t, k, layer, reply_open),
+        _ => col().w_full().grow(1.0),
     };
-    let model = s.effective_model();
-    let level = s.effective_thinking();
-    let summary = match (&model, &level) {
-        (Some(m), Some(l)) => format!("{} · {l}", m.display_name()),
-        (Some(m), None) => m.display_name().to_string(),
-        _ => String::new(),
-    };
-    let mut bar = row().w_full().h(52.0).px(20.0).gap(10.0).center_y().child(opener(s, t));
-    bar = bar
-        .child(agent_tile(&agent_name, color, 26.0, t))
-        .child(text(title).font(font(BODY, 500.0)).color(t.foreground).truncate().shrink())
-        .child(tag(&agent_name, t));
-    if let Target::Chat(id) = &s.target
-        && let Some(chat) = s.session(id)
-    {
-        for name in chat.tags.iter().take(3) {
-            bar = bar.child(tag(&format!("#{name}"), t));
-        }
+
+    if reply_open {
+        // Balanced 50/50 split: target conversation left, wide full-height Apple composer right.
+        let half_w = ((viewport_w - 1.0) * 0.5).max(240.0);
+        row()
+            .key("reply-split")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(col().key("reply-left-pane").w(half_w).h_full().min_w(0.0).min_h(0.0).child(left_body))
+            .child(hairline_v(t))
+            .child(col().key("reply-right-pane").grow(1.0).h_full().min_w(0.0).min_h(0.0).child(composer::reply_composer(s, t, k, layer)))
+    } else {
+        col().w_full().grow(1.0).min_h(0.0).child(left_body)
     }
-    bar = bar.child(spacer());
-    // With the canvas beside it the pane is narrow: the composer's pickers say the same.
-    if !summary.is_empty() && !s.canvas_open {
-        bar = bar.child(
-            row()
-                .key("header-model")
-                .h(28.0)
-                .px(10.0)
-                .radius(14.0)
-                .center_y()
-                .role("button")
-                .label("Choose model")
-                .focusable(true)
-                .hover_fill(t.muted)
-                .child(text(summary).font(font(META, 400.0)).color(t.muted_foreground))
-                .on_press(|s: &mut Pim| s.menu = Some(Menu::Model)),
-        );
-    }
-    if let Target::Chat(_) = &s.target {
-        bar = bar.child(pill("done-toggle", if done { "Reopen" } else { "Mark done" }, t, |s| s.toggle_done()));
-    }
-    bar = bar.child(icon_button("canvas-toggle", &CANVAS, if s.canvas_open { "Hide canvas" } else { "Show canvas" }, t, |s| s.toggle_canvas()));
-    col().w_full().child(bar).child(hairline_h(t))
 }
 
 fn new_chat_body(s: &Pim, t: &Tokens) -> El {
-    let name = s.current_agent().map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
-    col()
+    let agent = s.current_agent();
+    let name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
+    let role = agent.map(|a| a.role.as_str()).unwrap_or("");
+    let color = t.agent_for(&name, agent.and_then(|a| a.color.as_deref()));
+    let mut inner = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .center()
-        .gap(8.0)
-        .child(text(format!("Chat with {name}")).font(font(TITLE, 600.0)).color(t.foreground))
-        .child(meta("Say what you want done. The first message starts the chat.", t.muted_foreground))
+        .gap(12.0)
+        .px(28.0)
+        .child(agent_tile(&name, color, 56.0, t).shadow(6.0, 18.0, color.alpha(0.24)))
+        .child(text(format!("Chat with {name}")).font(t.title_font(600.0)).color(t.foreground));
+    if !role.is_empty() {
+        inner = inner.child(meta(role, t.muted_foreground));
+    }
+    inner = inner.child(meta("Write your message in the composer on the right to start.", t.muted_foreground).wrap());
+    if s.reply_mode.is_none() {
+        inner = inner.child(primary("start-reply", "Compose", t, true, |s| s.enter_reply_mode(None, Some(1))));
+    }
+    inner
 }
 
-fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: bool) -> El {
     let Some(chat) = &s.chat else {
         return col().w_full().grow(1.0).min_h(0.0).center().child(meta("Loading…", t.muted_foreground));
     };
-    let items = build_transcript(&chat.messages, chat.writing.as_ref(), &chat.queue, chat.running());
+    let tree = s.active_tree();
     let style = markdown_style(t, k);
-    let mut column = col().w_full().max_w(MAX_WIDTH).px(24.0).py(20.0).gap(18.0);
+    let max_w = if compact_width { 620.0 } else { MAX_WIDTH };
+    let target_id = s.reply_mode.as_ref().and_then(|r| r.target_node_id.as_deref());
+
+    let mut column = col().w_full().max_w(max_w).px(if compact_width { 20.0 } else { 28.0 }).py(22.0).gap(20.0);
+
     if chat.next_before.is_some() {
         column = column.child(row().w_full().justify_center().child(ghost("load-earlier", "Show earlier messages", t, |s| s.load_earlier())));
     }
-    for item in &items {
-        column = column.child(item_el(s, item, t, k, &style, layer));
+
+    if let Some(tree) = tree {
+        let path = tree.active_path();
+        if path.is_empty() && !chat.running() {
+            column = column.child(col().w_full().py(40.0).center().gap(12.0).child(meta("No messages yet", t.muted_foreground)).child(primary(
+                "empty-reply",
+                "Reply",
+                t,
+                true,
+                |s| s.enter_reply_mode(None, Some(1)),
+            )));
+        }
+        for node in path {
+            let dimmed_by_reply = target_id.is_some_and(|tid| tid != node.id);
+            let is_reply_target = target_id == Some(node.id.as_str());
+            column = column.child(tree_node_el(s, tree, node, is_reply_target, dimmed_by_reply, compact_width, t, k, &style, layer));
+        }
+        if let Some(act) = &tree.trailing_activity {
+            column = column.child(activity(s, act, t, k));
+        }
     }
-    if let Target::Chat(id) = &s.target {
-        for approval in s.approvals_for(id) {
+
+    for queued in &chat.queue {
+        let (steer, cancel) = (queued.id, queued.id);
+        column = column.child(
+            row()
+                .key(format!("queued-{}", queued.id))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_end()
+                .child(meta(&format!("Queued: {}", pim_client::transcript::truncate(&queued.text(), 80)), t.muted_foreground))
+                .child(ghost(&format!("queued-steer-{}", queued.id), "Send now", t, move |s| s.steer_queued(steer)))
+                .child(ghost(&format!("queued-cancel-{}", queued.id), "Cancel", t, move |s| s.cancel_queued(cancel))),
+        );
+    }
+
+    if let Some(chat_id) = s.active_chat_id() {
+        for approval in s.approvals_for(chat_id) {
             column = column.child(approval_card(s, approval, t));
         }
     }
+
     if chat.can_retry() {
-        column = column.child(row().w_full().gap(8.0).center_y().child(meta("The model could not answer this time.", t.muted_foreground)).child(pill(
+        column = column.child(row().w_full().gap(10.0).center_y().child(meta("The model could not answer this time.", t.muted_foreground)).child(pill(
             "retry",
             "Try again",
             t,
             |s| s.retry_chat(),
         )));
     }
-    if chat.running()
-        && !matches!(items.last(), Some(Item::Activity { running: true, .. }))
-        && !matches!(items.last(), Some(Item::Assistant { streaming: true, .. }))
-    {
+
+    let has_running_tail = tree.is_some_and(|tr| tr.trailing_activity.as_ref().is_some_and(|a| a.running))
+        || tree.is_some_and(|tr| tr.active_path().last().is_some_and(|n| matches!(n.kind, NodeKind::Assistant { streaming: true, .. })));
+    if chat.running() && !has_running_tail {
         column = column.child(working(t, k));
     }
-    column = column.child(el().key("transcript-end").h(1.0));
+
+    column = column.child(el().key("transcript-end").h(12.0));
+
     col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(row().w_full().justify_center().child(column))
 }
 
-/// Three quiet dots' worth of "the agent is working".
+/// Renders one node along the active branch, including single-focus inline fork connectors & dimmed (~30% opacity)
+/// side-margin sibling peeks (with ZERO boxes around forks).
+#[allow(clippy::too_many_arguments)]
+fn tree_node_el(
+    s: &Pim,
+    tree: &ConversationTree,
+    node: &TreeNode,
+    is_reply_target: bool,
+    dimmed_by_reply: bool,
+    compact_width: bool,
+    t: &Tokens,
+    k: &Kit,
+    style: &MarkdownStyle,
+    layer: &mut Vec<El>,
+) -> El {
+    let (siblings, sib_idx) = tree.siblings_of(&node.id);
+    let has_forks = siblings.len() > 1;
+
+    let main_el = render_node_body(s, node, is_reply_target, t, k, style, layer);
+    let main_el = if dimmed_by_reply { main_el.opacity(0.52) } else { main_el };
+
+    if !has_forks {
+        return main_el;
+    }
+
+    // Single-Focus Inline Forking: curved connector + compact switcher + dimmed 30% peeking sibling at the margin.
+    let peek = tree.peeking_sibling(&node.id);
+    let peeks_right = peek.as_ref().map(|(_, r)| *r).unwrap_or(true);
+    let prev_id = node.id.clone();
+    let next_id = node.id.clone();
+
+    let connector_bar = row()
+        .key(format!("fork-bar-{}", node.id))
+        .w_full()
+        .justify_center()
+        .center_y()
+        .gap(8.0)
+        .child(icon_button(&format!("fork-prev-{}", node.id), &CHEVRON_LEFT, "Previous fork", t, move |s| {
+            s.switch_fork_sibling(&prev_id, -1);
+        }))
+        .child(branch_connector_el(peeks_right, t.muted_foreground.alpha(0.55)))
+        .child(meta(&format!("{}/{}", sib_idx + 1, siblings.len()), t.muted_foreground))
+        .child(icon_button(&format!("fork-next-{}", node.id), &CHEVRON_RIGHT, "Next fork", t, move |s| {
+            s.switch_fork_sibling(&next_id, 1);
+        }));
+
+    let mut stage = row().w_full().gap(16.0).items_start();
+    if let Some((sib_id, on_right)) = peek
+        && !compact_width
+        && let Some(sib_node) = tree.nodes.get(&sib_id)
+    {
+        let peek_el = dimmed_sibling_peek(sib_node, t);
+        if on_right {
+            stage = stage.child(col().grow(1.0).min_w(0.0).child(main_el)).child(peek_el);
+        } else {
+            stage = stage.child(peek_el).child(col().grow(1.0).min_w(0.0).child(main_el));
+        }
+    } else {
+        stage = stage.child(col().grow(1.0).min_w(0.0).child(main_el));
+    }
+
+    col().key(format!("fork-group-{}", node.id)).w_full().gap(4.0).child(connector_bar).child(stage)
+}
+
+/// Dimmed (~30% opacity) unboxed sibling fork peeking at the side margin; clicking switches it into center focus.
+fn dimmed_sibling_peek(sib: &TreeNode, t: &Tokens) -> El {
+    let preview = match &sib.kind {
+        NodeKind::User { text, .. } => pim_client::transcript::truncate(text, 90),
+        NodeKind::Assistant { text, .. } => pim_client::transcript::truncate(text, 110),
+        NodeKind::Compaction { summary, .. } => format!("Compacted: {}", pim_client::transcript::truncate(summary, 70)),
+        NodeKind::System { text } => pim_client::transcript::truncate(text, 80),
+    };
+    let sib_id = sib.id.clone();
+    col()
+        .key(format!("fork-peek-{}", sib.id))
+        .w(148.0)
+        .pt(4.0)
+        .gap(4.0)
+        .opacity(0.30)
+        .role("button")
+        .label("Switch to sibling fork")
+        .help("Click to focus this fork")
+        .focusable(true)
+        .child(text(preview).font(t.meta_font(400.0)).color(t.foreground).wrap())
+        .on_press(move |s: &mut Pim| s.focus_tree_node(&sib_id))
+}
+
+fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens, k: &Kit, style: &MarkdownStyle, layer: &mut Vec<El>) -> El {
+    match &node.kind {
+        NodeKind::User { text: body, images, sources } => {
+            let mut bubble = col().key(format!("user-{}", node.id)).max_w(520.0).px(16.0).py(11.0).radius(20.0).continuous_corners().gap(6.0).fill(t.bubble);
+            if !body.trim().is_empty() {
+                bubble = bubble.child(text(body.clone()).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
+            }
+            for (n, source) in sources.iter().enumerate() {
+                let key = match source {
+                    ImageSource::Url(url) => url.clone(),
+                    ImageSource::Inline { .. } => inline_key(&node.id, n),
+                };
+                bubble = bubble.child(image_el(s, &key, format!("user-image-{}-{n}", node.id), 340.0, 260.0, t));
+            }
+            if *images > sources.len() {
+                let hidden = *images - sources.len();
+                bubble = bubble.child(meta(&format!("{hidden} image{}", if hidden == 1 { "" } else { "s" }), t.bubble_foreground.alpha(0.75)));
+            }
+            row().w_full().justify_end().items_end().gap(10.0).child(bubble).child(user_avatar(&account_initial(s), 28.0, t))
+        }
+        NodeKind::System { text: line } => row().key(format!("system-{}", node.id)).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
+        NodeKind::Compaction { summary, compacted_turns, server_synced } => {
+            let reply_id = node.id.clone();
+            let turn = node.turn_index;
+            let status_note = if *server_synced { "Synced" } else { "Branch" };
+            let reply_btn = action_chip(&format!("reply-msg-{}", node.id), &REPLY, "Reply", is_reply_target, t, move |s| {
+                s.enter_reply_mode(Some(reply_id.clone()), Some(turn))
+            });
+            row()
+                .key(format!("compaction-{}", node.id))
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(el().grow(1.0).h(1.0).fill(t.border))
+                .child(
+                    row()
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(14.0)
+                        .gap(8.0)
+                        .center_y()
+                        .fill(t.warning.alpha(if t.dark { 0.16 } else { 0.12 }))
+                        .child(icon_el(&COMPACT, 13.5, t.warning))
+                        .child(text(format!("{summary} · {compacted_turns}t · {status_note}")).font(font(12.0, 500.0)).color(t.foreground))
+                        .child(reply_btn),
+                )
+                .child(el().grow(1.0).h(1.0).fill(t.border))
+        }
+        NodeKind::Assistant { text: whole, blocks, error, streaming, cost_usd, activity: act } => {
+            let agent = s.current_agent();
+            let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
+            let agent_color = t.agent_for(agent_name, agent.and_then(|a| a.color.as_deref()));
+
+            let message_id = node.id.clone();
+            let sources: Vec<&str> = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Fence { kind: FenceKind::Ui, source, .. } => Some(source.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let mut ids = ui_block_ids(&sources).into_iter();
+
+            let mut content = col().key(format!("assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(10.0);
+            if let Some(act_summary) = act {
+                content = content.child(activity(s, act_summary, t, k));
+            }
+            for (n, block) in blocks.iter().enumerate() {
+                content = content.child(match block {
+                    Block::Markdown(src) => markdown(src, format!("md-{}-{n}", node.id), *streaming && n + 1 == blocks.len(), t, style),
+                    Block::Fence { kind: FenceKind::Ui, source, open, .. } => {
+                        let block_id = ids.next().unwrap_or_default();
+                        ui_block(s, &ui_key(&message_id, &block_id), source, *open, t, k, layer)
+                    }
+                    Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Gallery | FenceKind::Videos), source, open, .. } => {
+                        cards(s, source, *open, *kind, n, t)
+                    }
+                    Block::Fence { language, source, .. } => {
+                        let copied = source.clone();
+                        col()
+                            .key(format!("code-{}-{n}", node.id))
+                            .w_full()
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_end()
+                                    .child(ghost(&format!("copy-code-{}-{n}", node.id), "Copy", t, move |s| s.pending_copy = Some(copied.clone()))),
+                            )
+                            .child(markdown(&format!("```{language}\n{source}\n```"), format!("md-code-{}-{n}", node.id), false, t, style))
+                    }
+                });
+            }
+            if let Some(err) = error {
+                content = content.child(text(err.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap());
+            }
+
+            // Per-message action row directly under each assistant response: Reply, Retry, Compact, Copy, and subtle cost badge.
+            if !*streaming {
+                let id_reply = node.id.clone();
+                let id_retry = node.id.clone();
+                let id_compact = node.id.clone();
+                let turn = node.turn_index;
+                let mut actions = row()
+                    .key(format!("actions-{}", node.id))
+                    .w_full()
+                    .pt(2.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(action_chip(&format!("reply-msg-{}", node.id), &REPLY, "Reply", is_reply_target, t, move |s| {
+                        s.enter_reply_mode(Some(id_reply.clone()), Some(turn));
+                    }))
+                    .child(action_chip(&format!("retry-msg-{}", node.id), &RETRY, "Retry", false, t, move |s| {
+                        s.retry_message(&id_retry);
+                    }))
+                    .child(action_chip(&format!("compact-msg-{}", node.id), &COMPACT, "Compact", false, t, move |s| {
+                        s.compact_at(&id_compact);
+                    }));
+                if !whole.trim().is_empty() {
+                    let copied = whole.clone();
+                    actions = actions.child(action_chip(&format!("copy-msg-{}", node.id), &COPY, "Copy", false, t, move |s| {
+                        s.pending_copy = Some(copied.clone());
+                    }));
+                }
+                if let Some(cost) = cost_usd {
+                    actions = actions.child(spacer()).child(
+                        row()
+                            .key(format!("cost-msg-{}", node.id))
+                            .h(22.0)
+                            .px(8.0)
+                            .radius(11.0)
+                            .center()
+                            .fill(t.muted)
+                            .child(text(format_cost(*cost)).font(font(11.5, 500.0)).color(t.muted_foreground)),
+                    );
+                }
+                content = content.child(actions);
+            }
+
+            // Full-width unbubbled editorial assistant layout with circular agent badge on the left.
+            row().w_full().items_start().gap(12.0).child(col().pt(2.0).child(agent_tile(agent_name, agent_color, 28.0, t))).child(content)
+        }
+    }
+}
+
+/// Subtle per-message action pill (`Reply`, `Retry`, `Compact`, `Copy`); highlights in Apple cobalt when active.
+fn action_chip(key: &str, ic: &'static rune::Icon, label: &str, active: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
+    let fg = if active { t.primary_foreground } else { t.muted_foreground };
+    let bg = if active { t.primary } else { Color::TRANSPARENT };
+    let hover = if active { t.primary } else { t.secondary };
+    row()
+        .key(key.to_string())
+        .h(26.0)
+        .px(9.0)
+        .radius(13.0)
+        .gap(5.0)
+        .center_y()
+        .role("button")
+        .label(label.to_string())
+        .checked(active)
+        .focusable(true)
+        .fill(bg)
+        .hover_fill(hover)
+        .child(icon_el(ic, 12.5, fg))
+        .child(text(label.to_string()).font(font(12.0, 500.0)).color(fg))
+        .on_press(move |s: &mut Pim| on_press(s))
+}
+
 fn working(t: &Tokens, k: &Kit) -> El {
     row()
         .h(24.0)
@@ -153,90 +417,6 @@ pub fn markdown_style(t: &Tokens, k: &Kit) -> MarkdownStyle {
     MarkdownStyle::from_kit(k).link(t.link)
 }
 
-fn item_el(s: &Pim, item: &Item, t: &Tokens, k: &Kit, style: &MarkdownStyle, layer: &mut Vec<El>) -> El {
-    match item {
-        Item::User { id, text: body, images, sources, .. } => {
-            let mut bubble = col().key(format!("user-{id}")).max_w(520.0).px(16.0).py(10.0).radius(18.0).gap(6.0).fill(t.bubble);
-            if !body.trim().is_empty() {
-                bubble = bubble.child(text(body.clone()).font(font(BODY, 400.0)).color(t.bubble_foreground).wrap().selectable(true));
-            }
-            for (n, source) in sources.iter().enumerate() {
-                let key = match source {
-                    ImageSource::Url(url) => url.clone(),
-                    ImageSource::Inline { .. } => inline_key(id, n),
-                };
-                bubble = bubble.child(image_el(s, &key, format!("user-image-{id}-{n}"), 360.0, 280.0, t));
-            }
-            // A picture the message names but does not carry is only counted.
-            if *images > sources.len() {
-                let hidden = *images - sources.len();
-                bubble = bubble.child(meta(&format!("{hidden} image{}", if hidden == 1 { "" } else { "s" }), t.muted_foreground));
-            }
-            row().w_full().justify_end().child(bubble)
-        }
-        Item::System { id, text: line } => row().key(format!("system-{id}")).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
-        Item::Queued { id, text: line } => {
-            let (steer, cancel) = (*id, *id);
-            row()
-                .key(format!("queued-{id}"))
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .justify_end()
-                .child(meta(&format!("Queued: {}", pim_client::transcript::truncate(line, 80)), t.muted_foreground))
-                .child(ghost(&format!("queued-steer-{id}"), "Send now", t, move |s| s.steer_queued(steer)))
-                .child(ghost(&format!("queued-cancel-{id}"), "Cancel", t, move |s| s.cancel_queued(cancel)))
-        }
-        Item::Activity { id, steps, running, seconds } => activity(s, id, steps, *running, *seconds, t, k),
-        Item::Assistant { id, text: whole, blocks, error, streaming, .. } => {
-            let message_id = id.clone();
-            let sources: Vec<&str> = blocks
-                .iter()
-                .filter_map(|b| match b {
-                    Block::Fence { kind: FenceKind::Ui, source, .. } => Some(source.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let mut ids = ui_block_ids(&sources).into_iter();
-            let mut column = col().key(format!("assistant-{id}")).w_full().gap(10.0);
-            for (n, block) in blocks.iter().enumerate() {
-                column = column.child(match block {
-                    Block::Markdown(src) => markdown(src, format!("md-{id}-{n}"), *streaming && n + 1 == blocks.len(), t, style),
-                    Block::Fence { kind: FenceKind::Ui, source, open, .. } => {
-                        let block_id = ids.next().unwrap_or_default();
-                        ui_block(s, &ui_key(&message_id, &block_id), source, *open, t, k, layer)
-                    }
-                    Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Gallery | FenceKind::Videos), source, open, .. } => {
-                        cards(s, source, *open, *kind, n, t)
-                    }
-                    Block::Fence { language, source, .. } => {
-                        let copied = source.clone();
-                        col()
-                            .key(format!("code-{id}-{n}"))
-                            .w_full()
-                            .gap(2.0)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .justify_end()
-                                    .child(ghost(&format!("copy-code-{id}-{n}"), "Copy", t, move |s| s.pending_copy = Some(copied.clone()))),
-                            )
-                            .child(markdown(&format!("```{language}\n{source}\n```"), format!("md-code-{id}-{n}"), false, t, style))
-                    }
-                });
-            }
-            if let Some(error) = error {
-                column = column.child(text(error.clone()).font(font(META, 400.0)).color(t.destructive).wrap());
-            }
-            if !*streaming && !whole.trim().is_empty() {
-                let copied = whole.clone();
-                column = column.child(row().w_full().child(ghost(&format!("copy-msg-{id}"), "Copy", t, move |s| s.pending_copy = Some(copied.clone()))));
-            }
-            column
-        }
-    }
-}
-
 fn markdown(src: &str, key: String, streaming: bool, _t: &Tokens, style: &MarkdownStyle) -> El {
     Markdown::new(src.to_string())
         .key(key)
@@ -246,26 +426,25 @@ fn markdown(src: &str, key: String, streaming: bool, _t: &Tokens, style: &Markdo
         .render(style)
 }
 
-/// "Worked for 42s", which opens to its steps; while it works the steps show as they come.
-fn activity(s: &Pim, id: &str, steps: &[Step], running: bool, seconds: Option<i64>, t: &Tokens, k: &Kit) -> El {
-    let open = running || s.expanded.contains(id);
-    let label = if running {
+fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
+    let open = act.running || s.expanded.contains(&act.id);
+    let label = if act.running {
         "Working…".to_string()
     } else {
-        match seconds {
+        match act.seconds {
             Some(n) if n > 0 => format!("Worked for {n}s"),
-            _ => format!("Used {} step{}", steps.len(), if steps.len() == 1 { "" } else { "s" }),
+            _ => format!("Used {} step{}", act.steps.len(), if act.steps.len() == 1 { "" } else { "s" }),
         }
     };
-    let toggle_id = id.to_string();
-    let mut head = row().key(format!("activity-{id}")).h(24.0).gap(6.0).center_y().role("button").label(label.clone()).expanded(open).focusable(true);
-    if running {
+    let toggle_id = act.id.clone();
+    let mut head = row().key(format!("activity-{}", act.id)).h(24.0).gap(6.0).center_y().role("button").label(label.clone()).expanded(open).focusable(true);
+    if act.running {
         head = head.child(Spinner::new().size(14.0).color(t.muted_foreground).essential(true).build(k));
     } else {
         head = head.child(icon_el(if open { &CHEVRON_DOWN } else { &CHEVRON_RIGHT }, 12.0, t.muted_foreground));
     }
     head = head.child(meta(&label, t.muted_foreground));
-    if !running {
+    if !act.running {
         head = head.on_press(move |s: &mut Pim| {
             if !s.expanded.remove(&toggle_id) {
                 s.expanded.insert(toggle_id.clone());
@@ -275,48 +454,45 @@ fn activity(s: &Pim, id: &str, steps: &[Step], running: bool, seconds: Option<i6
     let mut column = col().w_full().gap(4.0).child(head);
     if open {
         let mut list = col().w_full().pl(18.0).gap(3.0).border_sides([1.0, 0.0, 0.0, 0.0], t.border);
-        for step in steps {
+        for step in &act.steps {
             let (mark, ink) = match step {
                 Step::Thinking { .. } => (&SPARK, t.muted_foreground),
                 Step::Tool { status: StepStatus::Failed, .. } => (&WRENCH, t.destructive),
                 Step::Tool { .. } => (&WRENCH, t.muted_foreground),
             };
             let running_step = matches!(step, Step::Tool { status: StepStatus::Running, .. });
-            list = list.child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(icon_el(mark, 13.0, ink))
-                    .child(text(step.label().to_string()).font(font(META, 400.0)).color(if running_step { t.foreground } else { ink }).truncate().shrink()),
-            );
+            list =
+                list.child(
+                    row().gap(8.0).center_y().child(icon_el(mark, 13.0, ink)).child(
+                        text(step.label().to_string()).font(t.meta_font(400.0)).color(if running_step { t.foreground } else { ink }).truncate().shrink(),
+                    ),
+                );
         }
         column = column.child(list);
     }
     column
 }
 
-/// A picture of the app's own cache: drawn once it is decoded, a quiet box while it loads.
 pub(super) fn image_el(s: &Pim, key: &str, element_key: String, max_w: f32, max_h: f32, t: &Tokens) -> El {
     match s.images.get(key) {
         Some(Slot::Ready { pixels, size }) => {
             let (w, h) = fit(*size, max_w, max_h);
-            el().key(element_key).w(w).h(h).radius(12.0).pixels_fit(pixels, SurfaceFit::Fit)
+            el().key(element_key).w(w).h(h).radius(12.0).continuous_corners().pixels_fit(pixels, SurfaceFit::Fit)
         }
         Some(Slot::Failed) => row().key(element_key).h(28.0).center_y().child(meta("Could not load this image", t.muted_foreground)),
         _ => row().key(element_key).w(160.0).h(96.0).radius(12.0).fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
     }
 }
 
-/// A ```cards, ```gallery or ```videos block: a title, a line of meta, some text, a picture, and a button for a link that is safe to open.
 fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, t: &Tokens) -> El {
     let Some(items) = reply_items(source) else {
-        // Half an array is not yet cards.
         return row().h(24.0).center_y().child(meta(if open { "Loading…" } else { "Could not read these cards" }, t.muted_foreground));
     };
     let mut list = col().key(format!("cards-{n}")).w_full().gap(8.0);
     for (i, item) in items.iter().enumerate() {
         let title = item.title.clone().or_else(|| item.caption.clone());
-        let mut card = col().key(format!("card-{n}-{i}")).w_full().px(14.0).py(12.0).radius(18.0).gap(6.0).fill(t.muted);
+        let mut card =
+            col().key(format!("card-{n}-{i}")).w_full().px(14.0).py(12.0).radius(16.0).continuous_corners().gap(6.0).fill(t.surface).border(1.0, t.border);
         if let Some(image) = &item.image {
             card = card.child(image_el(s, image, format!("card-image-{n}-{i}"), 420.0, 300.0, t));
         }
@@ -326,15 +502,15 @@ fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, t: &Token
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(icon_el(if kind == FenceKind::Cards { &FILE } else { &FOLDER }, 16.0, t.muted_foreground))
-                    .child(text(heading).key(format!("card-title-{n}-{i}")).font(font(BODY, 500.0)).color(t.foreground).wrap().selectable(true).shrink()),
+                    .child(icon_el(if kind == FenceKind::Cards { &FILE } else { &FOLDER }, 15.0, t.muted_foreground))
+                    .child(text(heading).key(format!("card-title-{n}-{i}")).font(t.body_font(500.0)).color(t.foreground).wrap().selectable(true).shrink()),
             );
         }
         if let Some(line) = &item.meta {
             card = card.child(meta(line, t.muted_foreground).wrap().key(format!("card-meta-{n}-{i}")));
         }
         if let Some(body) = &item.text {
-            card = card.child(text(body.clone()).key(format!("card-text-{n}-{i}")).font(font(META, 400.0)).color(t.foreground).wrap().selectable(true));
+            card = card.child(text(body.clone()).key(format!("card-text-{n}-{i}")).font(t.meta_font(400.0)).color(t.foreground).wrap().selectable(true));
         }
         if let Some(url) = item.url.as_ref().and_then(|u| crate::ui_host::safe_https_url(u)) {
             let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "link".into());
@@ -342,9 +518,9 @@ fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, t: &Token
                 row().child(
                     row()
                         .key(format!("card-link-{n}-{i}"))
-                        .h(30.0)
+                        .h(28.0)
                         .px(12.0)
-                        .radius(15.0)
+                        .radius(14.0)
                         .center()
                         .role("link")
                         .label(format!("Open {host}"))
@@ -352,7 +528,7 @@ fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, t: &Token
                         .focusable(true)
                         .fill(t.secondary)
                         .hover_fill(t.muted)
-                        .child(text(format!("Open {host}")).font(font(META, 500.0)).color(t.link))
+                        .child(text(format!("Open {host}")).font(t.meta_font(500.0)).color(t.link))
                         .on_press(move |s: &mut Pim| s.pending_open = Some(url.clone())),
                 ),
             );
@@ -362,8 +538,8 @@ fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, t: &Token
     list
 }
 
-/// A tool call waiting for the person: what it is, who asked, and the buttons that answer it.
-fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
+/// A tool call waiting for the person: rendered inline in chat AND on the Approvals page.
+pub fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
     let deciding = s.deciding.contains(&a.id);
     let mut card = col()
         .key(format!("approval-{}", a.id))
@@ -371,17 +547,18 @@ fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
         .px(16.0)
         .py(14.0)
         .gap(8.0)
-        .radius(18.0)
-        .border(1.0, t.agent(Some("amber")).alpha(0.6))
-        .fill(t.muted)
-        .child(row().gap(8.0).center_y().child(icon_el(&WRENCH, 16.0, t.agent(Some("amber")))).child(
-            text(format!("Approve {}?", a.title())).key(format!("approval-title-{}", a.id)).font(font(BODY, 500.0)).color(t.foreground).wrap().shrink(),
+        .radius(16.0)
+        .continuous_corners()
+        .border(1.0, t.warning.alpha(0.45))
+        .fill(t.surface)
+        .child(row().gap(8.0).center_y().child(icon_el(&WRENCH, 15.0, t.warning)).child(
+            text(format!("Approve {}?", a.title())).key(format!("approval-title-{}", a.id)).font(t.body_font(500.0)).color(t.foreground).wrap().shrink(),
         ));
     if let Some(who) = a.requester() {
         card = card.child(meta(&format!("Asked by {who}"), t.muted_foreground));
     }
     match &a.elicitation {
-        Some(ask) => card = card.child(text(ask.message.clone()).font(font(META, 400.0)).color(t.foreground).wrap().selectable(true)),
+        Some(ask) => card = card.child(text(ask.message.clone()).font(t.meta_font(400.0)).color(t.foreground).wrap().selectable(true)),
         None => {
             let detail = a.detail();
             if !detail.is_empty() {
@@ -412,8 +589,8 @@ fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
                     primary(&format!("approve-{}", a.id), if deciding { "Sending…" } else { "Approve" }, t, !deciding, move |s| {
                         s.decide_approval(&yes, true, false, None)
                     })
-                    .h(32.0)
-                    .px(16.0),
+                    .h(30.0)
+                    .px(14.0),
                 )
                 .child(pill(&format!("deny-{}", a.id), "Deny", t, move |s| s.decide_approval(&no, false, false, None)));
             if a.tool.is_some() {
@@ -427,12 +604,13 @@ fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
     card.child(buttons)
 }
 
-/// A ```ui block: live when it is the one in focus, else a card that brings it into focus.
+/// An inline ```ui block: live when in focus, plus a button to open it full-bleed in Canvas (with PiP chat).
 fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+    let owned_canvas = key.to_string();
     if s.ui.is_live(key) && s.ui.has(key) {
         let mut pal = openui_rune::render::Palette::new(t.dark);
         pal.t.bg = t.background;
-        pal.t.card = t.muted;
+        pal.t.card = t.surface;
         pal.t.card_border = t.border;
         pal.t.text = t.foreground;
         pal.t.text_secondary = t.muted_foreground;
@@ -440,7 +618,26 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
         pal.kit = k.clone();
         let (view, modals) = openui_rune::render::render_with::<Pim>(s, 640.0, &pal, &|_, _| None);
         layer.extend(modals);
-        return col().key(format!("ui-{key}")).w_full().padding(16.0).radius(18.0).fill(t.muted).child(view);
+        return col()
+            .key(format!("ui-{key}"))
+            .w_full()
+            .padding(16.0)
+            .gap(10.0)
+            .radius(16.0)
+            .continuous_corners()
+            .fill(t.surface)
+            .border(1.0, t.border)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(row().gap(6.0).center_y().child(icon_el(&SPARK, 13.5, t.primary)).child(meta("Interactive App", t.muted_foreground)))
+                    .child(spacer())
+                    .child(ghost(&format!("open-canvas-ui-{key}"), "Open full-bleed", t, move |s| {
+                        s.open_ui_in_canvas(&owned_canvas, "Interactive App");
+                    })),
+            )
+            .child(view);
     }
     let owned = key.to_string();
     let lines = source.lines().count();
@@ -449,22 +646,24 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
         .w_full()
         .px(14.0)
         .py(12.0)
-        .radius(18.0)
+        .radius(16.0)
+        .continuous_corners()
         .gap(12.0)
         .center_y()
-        .fill(t.muted)
+        .fill(t.surface)
+        .border(1.0, t.border)
         .role("button")
         .label("Open interactive view")
         .focusable(true)
-        .hover_fill(t.secondary)
-        .child(icon_el(&SPARK, 16.0, t.muted_foreground))
+        .hover_fill(t.muted)
+        .child(icon_el(&SPARK, 15.0, t.primary))
         .child(
             col()
                 .grow(1.0)
                 .gap(2.0)
-                .child(text("Interactive view".to_string()).font(font(BODY, 400.0)).color(t.foreground))
+                .child(text("Interactive view".to_string()).font(t.body_font(500.0)).color(t.foreground))
                 .child(meta(&format!("{lines} lines{}", if open { " · still arriving" } else { "" }), t.muted_foreground)),
         )
-        .child(text("Open".to_string()).font(font(META, 500.0)).color(t.link))
+        .child(text("Open".to_string()).font(t.meta_font(500.0)).color(t.link))
         .on_press(move |s: &mut Pim| s.ui.focus(&owned))
 }

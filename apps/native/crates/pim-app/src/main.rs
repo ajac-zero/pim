@@ -1,4 +1,5 @@
-//! Pim's native desktop app. `pim` opens the window; `pim --snap out.png --scene chat` renders a scene headless.
+//! Pim's native desktop app (v2). `pim` opens the window; `pim --chat <id>` or `pim --tab <spec>` opens a detached
+//! window directly to that tab; `pim --snap out.png --scene chat` renders a scene headless.
 
 mod app;
 mod hub;
@@ -7,10 +8,13 @@ mod keys;
 mod notify;
 mod outpost;
 mod palette;
+mod pip;
 mod prefs;
 mod scenes;
 mod state;
+mod tabs;
 mod theme;
+mod tree;
 mod ui_host;
 mod view;
 mod widgets;
@@ -24,16 +28,21 @@ use pim_client::credentials::{CredentialStore, default_store};
 use rune::{App, ColorScheme};
 
 use state::Pim;
+use tabs::TabKind;
 
 fn main() {
     let dir = pim_client::config::config_dir();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let launch_tab = TabKind::from_cli_args(&raw_args).or_else(|| TabKind::from_cli_args(rune::extra_args()));
     // Headless runs never touch the keychain or a real token.
     let headless =
-        rune::extra_args().iter().any(|a| a == "--headless") || std::env::args().any(|a| a == "--snap" || a == "--tree" || a == "--script" || a == "--video");
+        rune::extra_args().iter().any(|a| a == "--headless") || raw_args.iter().any(|a| a == "--snap" || a == "--tree" || a == "--script" || a == "--video");
     let store: Arc<dyn CredentialStore> = if headless { Arc::new(pim_client::credentials::MemoryStore::new()) } else { Arc::from(default_store()) };
+    let initial_prefs = prefs::Prefs::load(&dir);
+    let scheme = if initial_prefs.appearance.dark() { ColorScheme::Dark } else { ColorScheme::Light };
     rune::set_app_id("dev.pim.native");
     let mut app = App::new_with(app::spec(), || unreachable!("replaced below"))
-        .color_scheme(ColorScheme::Dark)
+        .color_scheme(scheme)
         // Where a Mac's Outpost lives: closing the window hides it, and `window_closed` quits unless it keeps this computer connected.
         .on_close(|s, tx| s.window_closed(tx))
         .on_focus(|s, focused, _| s.focused = focused)
@@ -46,6 +55,7 @@ fn main() {
     app.init(move || {
         let mut pim = Pim::new(dir, store);
         pim.handle = Some(handle);
+        pim.launch_tab = launch_tab;
         if !headless {
             pim.notifier = notify::system_notifier();
         }

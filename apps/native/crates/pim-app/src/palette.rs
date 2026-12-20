@@ -1,11 +1,11 @@
-//! The command palette (⌘K, Ctrl+K elsewhere): one search over chats, agents, pages and the things a person does often,
-//! such as pausing the Outpost or switching the theme. What it finds is a list of [`Command`]s; running one is the same
-//! call a button of the window makes.
+//! The command palette (⌘K, Ctrl+K elsewhere): one search over chats, agents, pages, tabs, Outpost actions,
+//! Customize, and theme switching.
 
 use rune::TextEdit;
 
 use crate::outpost::OutpostAction;
-use crate::state::{Nav, Pim, line};
+use crate::state::{Pim, Popover, line};
+use crate::tabs::PageKind;
 use crate::theme::Appearance;
 
 /// How many results the palette shows.
@@ -33,11 +33,15 @@ impl Default for Palette {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     OpenChat(String),
+    NewTab,
+    CloseTab,
+    DetachTab,
     NewChat,
     NewChatWith(String),
-    Go(Nav),
+    Go(PageKind),
     SetTheme(Appearance),
     ToggleTheme,
+    OpenCustomize,
     Outpost(OutpostAction),
 }
 
@@ -92,18 +96,24 @@ fn score_word(word: &str, text: &str) -> Option<i32> {
 impl Pim {
     /// Everything the palette can run now, in the order it lists them for an empty search.
     pub fn palette_entries(&self) -> Vec<Entry> {
-        let mut entries = vec![Entry { command: Command::NewChat, label: "New Chat".into(), group: "Action" }];
-        for nav in Nav::ALL {
-            entries.push(Entry { command: Command::Go(nav), label: nav.label().to_string(), group: "Go to" });
+        let mut entries = vec![
+            Entry { command: Command::NewChat, label: "New Chat".into(), group: "Action" },
+            Entry { command: Command::NewTab, label: "New Tab".into(), group: "Tab" },
+            Entry { command: Command::CloseTab, label: "Close Tab".into(), group: "Tab" },
+            Entry { command: Command::DetachTab, label: "Detach Tab to New Window".into(), group: "Tab" },
+        ];
+        for page in PageKind::ALL {
+            entries.push(Entry { command: Command::Go(page), label: page.label().to_string(), group: "Go to" });
         }
         let dark = self.prefs.appearance.dark();
         entries.push(Entry {
             command: Command::ToggleTheme,
-            label: format!("Toggle Theme ({} to {})", if dark { "Dark" } else { "Light" }, if dark { "Light" } else { "Dark" }),
+            label: format!("Toggle Theme ({} to {})", if dark { "Warm Dark" } else { "Apple Daylight" }, if dark { "Apple Daylight" } else { "Warm Dark" }),
             group: "Theme",
         });
-        entries.push(Entry { command: Command::SetTheme(Appearance::Dark), label: "Theme: Dark".into(), group: "Theme" });
-        entries.push(Entry { command: Command::SetTheme(Appearance::Light), label: "Theme: Light".into(), group: "Theme" });
+        entries.push(Entry { command: Command::SetTheme(Appearance::Light), label: "Theme: Light (Apple Daylight)".into(), group: "Theme" });
+        entries.push(Entry { command: Command::SetTheme(Appearance::Dark), label: "Theme: Dark (Warm Dark)".into(), group: "Theme" });
+        entries.push(Entry { command: Command::OpenCustomize, label: "Customize Appearance".into(), group: "Theme" });
         if let Some(snap) = self.outpost.snap.as_ref().filter(|s| s.paired.is_some()) {
             let action = |action, label: &str| Entry { command: Command::Outpost(action), label: label.to_string(), group: "Outpost" };
             if snap.paused {
@@ -114,7 +124,7 @@ impl Pim {
             entries.push(action(OutpostAction::Stop, "Stop Active Task"));
             entries.push(action(OutpostAction::Reconnect, "Reconnect Outpost"));
         }
-        entries.push(Entry { command: Command::Go(Nav::Outpost), label: "Open Outpost".into(), group: "Outpost" });
+        entries.push(Entry { command: Command::Go(PageKind::Outpost), label: "Open Outpost".into(), group: "Outpost" });
         for agent in &self.agents {
             entries.push(Entry { command: Command::NewChatWith(agent.id.clone()), label: format!("Chat with {}", agent.name), group: "Agent" });
         }
@@ -132,7 +142,6 @@ impl Pim {
             .into_iter()
             .enumerate()
             .filter_map(|(order, entry)| {
-                // The label counts most; the kind of thing ("chat", "agent", "outpost") can be searched too.
                 let by_label = score(&query, &entry.label);
                 let by_group = score(&query, &format!("{} {}", entry.group, entry.label)).map(|s| s - 400);
                 by_label.or(by_group).map(|s| (s, order, entry))
@@ -144,6 +153,7 @@ impl Pim {
 
     pub fn open_palette(&mut self) {
         self.menu = None;
+        self.popover = None;
         self.palette = Some(Palette::new());
     }
 
@@ -171,14 +181,21 @@ impl Pim {
         self.close_palette();
         match command {
             Command::OpenChat(id) => self.open_chat(&id),
+            Command::NewTab => self.open_new_tab(),
+            Command::CloseTab => self.close_active_tab(),
+            Command::DetachTab => {
+                let id = self.tabs.active_tab().id;
+                self.detach_tab(id);
+            }
             Command::NewChat => self.new_chat(None),
             Command::NewChatWith(agent) => self.new_chat(Some(agent)),
-            Command::Go(nav) => self.open_nav(nav),
-            Command::SetTheme(appearance) => self.set_appearance(appearance),
+            Command::Go(page) => self.open_page(page),
+            Command::SetTheme(appearance) => self.set_global_appearance(appearance),
             Command::ToggleTheme => {
                 let next = if self.prefs.appearance.dark() { Appearance::Light } else { Appearance::Dark };
-                self.set_appearance(next);
+                self.set_global_appearance(next);
             }
+            Command::OpenCustomize => self.toggle_popover(Popover::Customize),
             Command::Outpost(action) => self.outpost_do(action),
         }
     }

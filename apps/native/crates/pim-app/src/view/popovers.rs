@@ -1,0 +1,774 @@
+//! Frosted Apple popovers anchored to the unified icon toolbar and New Tab corner circles:
+//! 1. Connected Apps & Outposts (`Popover::Outposts`)
+//! 2. Quick Terminal & Coding drawer (`Popover::Terminal`)
+//! 3. Context Window Stats (`Popover::Context`)
+//! 4. Session Info (`Popover::SessionInfo`)
+//! 5. Interactive Session Minimap tree (`Popover::Minimap`)
+//! 6. Customize Global / Per-Agent (`Popover::Customize`)
+//! 7. User Utility & Navigation Menu (`Popover::UserMenu`)
+
+use pim_client::live::LiveStatus;
+use pim_outpost::Pane;
+use pim_outpost::outpost::LinkState;
+use rune::{Align, Color, El, ScrollSpec, Side, col, el, row, spacer, text, text_input};
+
+use crate::outpost::OutpostAction;
+use crate::state::{CustomizeScope, Pim, Popover};
+use crate::tabs::PageKind;
+use crate::theme::{AccentColor, Appearance, FontChoice, FontSizeChoice, Tokens, Wallpaper};
+use crate::tree::{MinimapRole, format_cost};
+use crate::view::outpost::tone_color;
+use crate::view::tab_bar::page_icon;
+use crate::view::toolbar::context_usage_fraction;
+use crate::widgets::*;
+
+/// Renders the currently open popover (if any) with a click-outside scrim.
+pub fn active_popover(s: &Pim, t: &Tokens) -> Option<El> {
+    let pop = s.popover?;
+    let on_new_tab = s.tabs.active_tab().kind.is_new_tab();
+    let (anchor_key, side, align, card) = match pop {
+        Popover::Outposts => ("tb-outposts", Side::Bottom, Align::Start, outposts_popover(s, t)),
+        Popover::Terminal => ("tb-terminal", Side::Bottom, Align::Start, terminal_popover(s, t)),
+        Popover::Context => ("tb-context", Side::Bottom, Align::Start, context_popover(s, t)),
+        Popover::SessionInfo => ("tb-info", Side::Bottom, Align::Start, session_info_popover(s, t)),
+        Popover::Minimap => ("tb-minimap", Side::Bottom, Align::Start, minimap_popover(s, t)),
+        Popover::Customize => {
+            if on_new_tab {
+                ("new-tab-customize", Side::Top, Align::End, customize_popover(s, t))
+            } else {
+                ("tb-customize", Side::Bottom, Align::Start, customize_popover(s, t))
+            }
+        }
+        Popover::UserMenu => {
+            if on_new_tab {
+                ("new-tab-user-avatar", Side::Top, Align::Start, user_menu_popover(s, t))
+            } else {
+                ("tb-user-avatar", Side::Bottom, Align::End, user_menu_popover(s, t))
+            }
+        }
+    };
+
+    let anchored = card
+        .anchored_fit(anchor_key, side, align, 8.0)
+        .anchored_margin(12.0)
+        // Swallow presses inside the popover so the scrim does not dismiss it.
+        .on_press(|_: &mut Pim| {});
+
+    // On active tabs, keep the scrim below the tab bar + icon toolbar so clicking another toolbar icon switches
+    // popovers in a single click instead of needing a dismiss click first.
+    let scrim_top = if on_new_tab { 0.0 } else { crate::view::tab_bar::TAB_BAR_HEIGHT + crate::view::toolbar::TOOLBAR_HEIGHT };
+    Some(
+        el().key("popover-scrim").absolute(0.0, scrim_top).w_full().h_full().fill(Color::TRANSPARENT).on_press(|s: &mut Pim| s.close_popover()).child(anchored),
+    )
+}
+
+fn popover_header(title: &str, trailing: Option<El>, t: &Tokens) -> El {
+    let mut head =
+        row().w_full().h(38.0).px(14.0).center_y().gap(8.0).child(text(title.to_string()).font(t.meta_font(600.0)).color(t.foreground)).child(spacer());
+    if let Some(tr) = trailing {
+        head = head.child(tr);
+    }
+    head
+}
+
+// ---- 1. Connected Apps & Outposts ----
+
+fn outposts_popover(s: &Pim, t: &Tokens) -> El {
+    let (badge_label, tone) = s.outpost.badge();
+    let tone_c = tone_color(tone, t);
+    let mut body = col().w_full().px(14.0).py(12.0).gap(12.0);
+
+    // Local Outpost section.
+    let mut local = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(dot(8.0, tone_c))
+            .child(text("This computer".to_string()).font(t.meta_font(600.0)).color(t.foreground))
+            .child(spacer())
+            .child(text(badge_label).font(font(12.0, 500.0)).color(tone_c)),
+    );
+
+    if let Some(snap) = &s.outpost.snap {
+        if snap.paired.is_some() {
+            let connected = matches!(snap.link, LinkState::Online | LinkState::Connecting | LinkState::Reconnecting { .. });
+            let mut btns = row().w_full().gap(6.0);
+            btns = btns.child(if snap.paused {
+                pill("pop-outpost-resume", "Resume", t, |s| s.outpost_do(OutpostAction::Resume)).h(28.0).px(10.0)
+            } else {
+                pill("pop-outpost-pause", "Pause", t, |s| s.outpost_do(OutpostAction::Pause)).h(28.0).px(10.0)
+            });
+            btns = btns.child(if connected {
+                pill("pop-outpost-reconnect", "Reconnect", t, |s| s.outpost_do(OutpostAction::Reconnect)).h(28.0).px(10.0)
+            } else {
+                pill("pop-outpost-connect", "Connect", t, |s| s.outpost_do(OutpostAction::Connect)).h(28.0).px(10.0)
+            });
+            if !snap.tasks.is_empty() {
+                btns = btns.child(pill("pop-outpost-stop", "Stop", t, |s| s.outpost_do(OutpostAction::Stop)).h(28.0).px(10.0));
+            }
+            btns = btns.child(spacer()).child(if s.outpost.confirm_unpair {
+                pill("pop-outpost-unpair-confirm", "Confirm", t, |s| s.outpost_unpair()).h(28.0).px(10.0)
+            } else {
+                ghost("pop-outpost-unpair", "Unpair", t, |s| s.outpost.confirm_unpair = true)
+            });
+            local = local.child(btns);
+
+            // TCC permissions checklist shortcut on macOS (gated platforms).
+            if snap.gated {
+                let mut perms = row().w_full().gap(6.0).center_y();
+                for (pane, short) in [(Pane::ScreenRecording, "Screen"), (Pane::Accessibility, "Access"), (Pane::Automation, "Auto")] {
+                    let ok = snap.permissions.granted(pane);
+                    let c = if ok { t.success } else { t.warning };
+                    perms = perms.child(
+                        row()
+                            .key(format!("pop-tcc-{short}"))
+                            .h(24.0)
+                            .px(8.0)
+                            .radius(12.0)
+                            .gap(5.0)
+                            .center_y()
+                            .fill(c.alpha(0.14))
+                            .role("button")
+                            .label(format!("Open {short} permission"))
+                            .focusable(true)
+                            .child(dot(6.0, c))
+                            .child(text(short.to_string()).font(font(11.5, 500.0)).color(c))
+                            .on_press(move |s: &mut Pim| s.outpost_do(OutpostAction::OpenSettings(pane))),
+                    );
+                }
+                local = local.child(perms);
+            }
+        } else {
+            local = local.child(meta("Not paired yet. Enable this computer on the Outpost page.", t.muted_foreground).wrap());
+        }
+    }
+    body = body.child(local).child(hairline_h(t));
+
+    // Remote Outposts.
+    let mine = s.outpost.snap.as_ref().and_then(|snap| snap.paired.as_ref()).map(|p| p.outpost_id.as_str());
+    let remotes: Vec<_> = s.outposts.data.iter().flatten().filter(|o| Some(o.id.as_str()) != mine).collect();
+    let mut remote_col = col().w_full().gap(6.0).child(meta("Remote Outposts", t.muted_foreground));
+    if remotes.is_empty() {
+        remote_col = remote_col.child(meta("No remote Outposts paired", t.muted_foreground));
+    } else {
+        for o in remotes.iter().take(4) {
+            remote_col = remote_col.child(
+                row()
+                    .w_full()
+                    .h(26.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(dot(7.0, if o.online { t.success } else { t.muted_foreground }))
+                    .child(text(o.name.clone()).font(t.meta_font(400.0)).color(t.foreground).truncate().shrink())
+                    .child(spacer())
+                    .child(meta(if o.online { "Online" } else { "Offline" }, t.muted_foreground)),
+            );
+        }
+    }
+    body = body.child(remote_col).child(hairline_h(t));
+
+    // Connected Apps / MCPs.
+    let mut apps_col = col().w_full().gap(6.0).child(meta("Connected Apps & MCPs", t.muted_foreground));
+    match &s.mcp_servers.data {
+        Some(servers) if !servers.is_empty() => {
+            for srv in servers.iter().take(5) {
+                let status = srv.status.as_deref().unwrap_or("Connected");
+                apps_col = apps_col.child(
+                    row()
+                        .w_full()
+                        .h(26.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(dot(7.0, t.primary))
+                        .child(
+                            text(if srv.name.is_empty() { srv.id.clone() } else { srv.name.clone() })
+                                .font(t.meta_font(400.0))
+                                .color(t.foreground)
+                                .truncate()
+                                .shrink(),
+                        )
+                        .child(spacer())
+                        .child(meta(status, t.muted_foreground)),
+                );
+            }
+        }
+        _ => {
+            apps_col = apps_col.child(meta("No external MCP connectors connected", t.muted_foreground));
+        }
+    }
+    body = body.child(apps_col);
+
+    frosted_surface(t, 16.0)
+        .key("popover-outposts")
+        .w(340.0)
+        .child(popover_header("Connected Apps & Outposts", Some(ghost("pop-open-outpost", "Manage", t, |s| s.open_page(PageKind::Outpost))), t))
+        .child(hairline_h(t))
+        .child(body)
+}
+
+// ---- 2. Terminal / Quick Coding & Outpost Shell Drawer ----
+
+fn terminal_popover(s: &Pim, t: &Tokens) -> El {
+    let mut body = col().w_full().px(14.0).py(12.0).gap(10.0);
+
+    // Active local Outpost shell tasks.
+    let tasks = s.outpost.snap.as_ref().map(|sn| sn.tasks.as_slice()).unwrap_or(&[]);
+    let mut shell_sec = col().w_full().gap(6.0).child(meta("Outpost Shell Activity", t.muted_foreground));
+    if tasks.is_empty() {
+        shell_sec = shell_sec.child(meta("No active shell commands running on this computer", t.muted_foreground));
+    } else {
+        for task in tasks.iter().take(4) {
+            shell_sec = shell_sec.child(
+                row()
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .fill(t.muted)
+                    .child(dot(6.0, t.success))
+                    .child(text(task.description.clone()).font(font(12.0, 400.0).mono()).color(t.foreground).truncate().shrink()),
+            );
+        }
+    }
+    body = body.child(shell_sec).child(hairline_h(t));
+
+    // Recent coding threads.
+    let mut coding_sec = col().w_full().gap(6.0).child(meta("Coding Threads", t.muted_foreground));
+    match &s.coding.data {
+        Some(list) if !list.is_empty() => {
+            for thread in list.iter().take(4) {
+                let tid = thread.id.clone();
+                coding_sec = coding_sec.child(
+                    row()
+                        .key(format!("pop-thread-{}", thread.id))
+                        .w_full()
+                        .h(32.0)
+                        .px(8.0)
+                        .radius(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .role("button")
+                        .label(thread.task.clone())
+                        .focusable(true)
+                        .hover_fill(t.secondary)
+                        .child(dot(7.0, if thread.state == "running" { t.success } else { t.muted_foreground }))
+                        .child(text(thread.task.clone()).font(t.meta_font(400.0)).color(t.foreground).truncate().shrink())
+                        .child(spacer())
+                        .child(meta(&thread.state, t.muted_foreground))
+                        .on_press(move |s: &mut Pim| {
+                            s.open_page(PageKind::Coding);
+                            s.open_thread(&tid);
+                        }),
+                );
+            }
+        }
+        _ => {
+            coding_sec = coding_sec.child(meta("No coding threads loaded", t.muted_foreground));
+        }
+    }
+    body = body.child(coding_sec).child(row().w_full().gap(8.0).child(pill("pop-open-coding", "Open Coding", t, |s| s.open_page(PageKind::Coding))).child(
+        pill("pop-new-coding", "New Thread", t, |s| {
+            s.open_page(PageKind::Coding);
+            s.new_thread_form();
+        }),
+    ));
+
+    frosted_surface(t, 16.0).key("popover-terminal").w(340.0).child(popover_header("Terminal & Coding", None, t)).child(hairline_h(t)).child(body)
+}
+
+// ---- 3. Context Window Stats ----
+
+fn context_popover(s: &Pim, t: &Tokens) -> El {
+    let frac = context_usage_fraction(s);
+    let pct = (frac * 100.0).round() as u32;
+    let bar_color = if frac > 0.90 {
+        t.destructive
+    } else if frac > 0.72 {
+        t.warning
+    } else {
+        t.primary
+    };
+
+    let (tokens_line, model_line, compact_line) = if let Some(ctx) = &s.session_context {
+        (
+            format!("{} / {} tokens ({pct}%)", format_tokens(ctx.tokens), format_tokens(ctx.window)),
+            format!("{} ({})", ctx.model, ctx.provider),
+            ctx.compact_at.map(|c| format!("Auto-compacts around {} tokens", format_tokens(c))).unwrap_or_default(),
+        )
+    } else if let Some(chat_id) = s.active_chat_id()
+        && let Some(tokens) = s.session(chat_id).and_then(|c| c.context_tokens)
+    {
+        (format!("{} tokens ({pct}%)", format_tokens(tokens)), s.effective_model().map(|m| m.display_name().to_string()).unwrap_or_default(), String::new())
+    } else {
+        ("No active context yet".into(), s.effective_model().map(|m| m.display_name().to_string()).unwrap_or_default(), String::new())
+    };
+
+    let mut body = col()
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(row().w_full().center_y().gap(8.0).child(text(tokens_line).font(t.meta_font(600.0)).color(t.foreground)))
+        .child(row().w_full().h(6.0).radius(3.0).fill(t.secondary).child(el().w((frac * 262.0).clamp(6.0, 262.0)).h(6.0).radius(3.0).fill(bar_color)));
+    if !model_line.is_empty() {
+        body = body.child(meta(&model_line, t.muted_foreground));
+    }
+    if !compact_line.is_empty() {
+        body = body.child(meta(&compact_line, t.muted_foreground));
+    }
+    if let Some((latest_id, _)) = s.active_tree().and_then(|tr| tr.latest_assistant_id()) {
+        body = body.child(
+            row().w_full().pt(4.0).child(
+                pill("pop-context-compact", "Compact now", t, move |s| {
+                    s.close_popover();
+                    s.compact_at(&latest_id);
+                })
+                .h(28.0)
+                .px(12.0),
+            ),
+        );
+    }
+
+    frosted_surface(t, 16.0).key("popover-context").w(290.0).child(popover_header("Context Window", None, t)).child(hairline_h(t)).child(body)
+}
+
+fn format_tokens(n: i64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+// ---- 4. Session Info ----
+
+fn session_info_popover(s: &Pim, t: &Tokens) -> El {
+    let mut body = col().w_full().px(14.0).py(12.0).gap(10.0);
+    let active_tab_id = s.tabs.active_tab().id;
+
+    if let Some(chat_id) = s.active_chat_id().map(str::to_string) {
+        let session = s.session(&chat_id);
+        let model = s.effective_model().map(|m| m.display_name().to_string()).unwrap_or_else(|| "Default".into());
+        let thinking = s.effective_thinking().map(|l| format!(" · {l}")).unwrap_or_default();
+        let total_cost =
+            s.session_cost.as_ref().map(|c| c.total).filter(|c| *c > 0.0).or_else(|| s.active_tree().map(|tr| tr.active_cost_usd()).filter(|c| *c > 0.0));
+        let done = session.is_some_and(|c| c.done);
+
+        let copy_id = chat_id.clone();
+        body = body
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(meta("Session ID", t.muted_foreground))
+                    .child(spacer())
+                    .child(text(pim_client::transcript::truncate(&chat_id, 18)).font(font(12.0, 400.0).mono()).color(t.foreground))
+                    .child(icon_button("pop-copy-session-id", &COPY, "Copy session ID", t, move |s| {
+                        s.pending_copy = Some(copy_id.clone());
+                    })),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(meta("Model", t.muted_foreground))
+                    .child(spacer())
+                    .child(text(format!("{model}{thinking}")).font(t.meta_font(500.0)).color(t.foreground)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(meta("Session cost", t.muted_foreground))
+                    .child(spacer())
+                    .child(text(total_cost.map(format_cost).unwrap_or_else(|| "—".into())).font(t.meta_font(500.0)).color(t.foreground)),
+            );
+
+        if let Some(tags) = session.map(|c| &c.tags)
+            && !tags.is_empty()
+        {
+            let mut tag_row = row().w_full().gap(6.0).center_y().child(meta("Tags", t.muted_foreground)).child(spacer());
+            for name in tags.iter().take(4) {
+                tag_row = tag_row.child(tag(&format!("#{name}"), t));
+            }
+            body = body.child(tag_row);
+        }
+
+        body = body.child(hairline_h(t)).child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(pill("done-toggle", if done { "Reopen" } else { "Mark done" }, t, |s| {
+                    s.toggle_done();
+                    s.close_popover();
+                }))
+                .child(pill("pop-canvas-toggle", if s.canvas_open() { "Close Canvas" } else { "Open Canvas" }, t, |s| {
+                    s.toggle_canvas();
+                    s.close_popover();
+                })),
+        );
+    } else {
+        body = body.child(meta("No chat session active in this tab.", t.muted_foreground));
+    }
+
+    body = body.child(
+        row()
+            .key("pop-detach-tab")
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .radius(8.0)
+            .gap(6.0)
+            .center_y()
+            .role("button")
+            .label("Detach tab to new window")
+            .focusable(true)
+            .hover_fill(t.secondary)
+            .child(icon_el(&DETACH, 14.0, t.muted_foreground))
+            .child(text("Detach tab to new window").font(t.meta_font(500.0)).color(t.foreground))
+            .on_press(move |s: &mut Pim| {
+                s.close_popover();
+                s.detach_tab(active_tab_id);
+            }),
+    );
+
+    frosted_surface(t, 16.0).key("popover-session-info").w(316.0).child(popover_header("Session Info", None, t)).child(hairline_h(t)).child(body)
+}
+
+// ---- 5. Interactive Session Minimap ----
+
+fn minimap_popover(s: &Pim, t: &Tokens) -> El {
+    let mut list = col().w_full().px(10.0).py(8.0).gap(4.0);
+    if let Some(tree) = s.active_tree() {
+        let rows = tree.minimap_rows();
+        if rows.is_empty() {
+            list = list.child(row().px(6.0).py(8.0).child(meta("No turns in this session yet.", t.muted_foreground)));
+        } else {
+            for r in rows {
+                let nid = r.id.clone();
+                let indent = (r.depth as f32 * 16.0).min(80.0);
+                let marker_color = match r.role {
+                    MinimapRole::User => t.primary,
+                    MinimapRole::Assistant => {
+                        let ag = s.current_agent();
+                        t.agent_for(ag.map(|a| a.name.as_str()).unwrap_or("Pim"), ag.and_then(|a| a.color.as_deref()))
+                    }
+                    MinimapRole::Compaction => t.warning,
+                    MinimapRole::System => t.muted_foreground,
+                };
+                let mut item = row()
+                    .key(format!("minimap-node-{}", r.id))
+                    .w_full()
+                    .h(30.0)
+                    .pl(8.0 + indent)
+                    .pr(8.0)
+                    .radius(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .role("button")
+                    .label(r.label.clone())
+                    .checked(r.active)
+                    .focusable(true)
+                    .fill(if r.focused {
+                        t.primary.alpha(if t.dark { 0.22 } else { 0.14 })
+                    } else if r.active {
+                        t.secondary.alpha(0.65)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(t.secondary)
+                    .child(if r.role == MinimapRole::Compaction {
+                        icon_el(&COMPACT, 12.0, marker_color)
+                    } else {
+                        dot(7.0, if r.active { marker_color } else { marker_color.alpha(0.45) })
+                    })
+                    .child(
+                        text(r.label)
+                            .font(font(12.5, if r.active { 500.0 } else { 400.0 }))
+                            .color(if r.active { t.foreground } else { t.muted_foreground })
+                            .truncate()
+                            .shrink()
+                            .grow(1.0),
+                    );
+                if r.sibling_count > 1 {
+                    item = item.child(tag(&format!("{}/{}", r.sibling_index + 1, r.sibling_count), t));
+                }
+                list = list.child(item.on_press(move |s: &mut Pim| {
+                    s.focus_tree_node(&nid);
+                    s.close_popover();
+                }));
+            }
+        }
+    } else {
+        list = list.child(row().px(6.0).py(8.0).child(meta("Open a chat to view its conversation tree.", t.muted_foreground)));
+    }
+
+    let branch_label = s
+        .active_tree()
+        .map(|tr| {
+            let b = tr.branch_count();
+            if b == 0 { "Linear".into() } else { format!("{b} fork{}", if b == 1 { "" } else { "s" }) }
+        })
+        .unwrap_or_default();
+
+    frosted_surface(t, 16.0)
+        .key("popover-minimap")
+        .w(340.0)
+        .child(popover_header("Session Minimap", (!branch_label.is_empty()).then(|| tag(&branch_label, t)), t))
+        .child(hairline_h(t))
+        .child(col().w_full().max_h(340.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+}
+
+// ---- 6. Customize (Global or Per-Agent) ----
+
+fn customize_popover(s: &Pim, t: &Tokens) -> El {
+    let active_agent = s.active_tab_agent_id().and_then(|id| s.agents.iter().find(|a| a.id == id).cloned());
+    let editing_agent_id = match &s.customize_scope {
+        CustomizeScope::Agent(id) => Some(id.clone()),
+        CustomizeScope::Global => None,
+    };
+    let effective = s.prefs.resolve_theme(editing_agent_id.as_deref());
+
+    let mut body = col().w_full().px(14.0).py(12.0).gap(12.0);
+
+    // Scope switcher: Global vs This Agent (when an agent is active).
+    if let Some(agent) = &active_agent {
+        let ag_id = agent.id.clone();
+        let is_global = s.customize_scope == CustomizeScope::Global;
+        body = body.child(
+            row().w_full().gap(6.0).child(segment_btn("cust-scope-global", "Global", is_global, t, |s| s.customize_scope = CustomizeScope::Global)).child(
+                segment_btn("cust-scope-agent", &agent.name, !is_global, t, move |s| {
+                    s.customize_scope = CustomizeScope::Agent(ag_id.clone());
+                }),
+            ),
+        );
+    }
+
+    // Appearance: Apple Daylight vs Warm Dark.
+    body = body.child(
+        col().w_full().gap(6.0).child(meta("Appearance", t.muted_foreground)).child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(segment_btn("cust-light", Appearance::Light.label(), effective.appearance == Appearance::Light, t, |s| {
+                    s.set_appearance(Appearance::Light);
+                }))
+                .child(segment_btn("cust-dark", Appearance::Dark.label(), effective.appearance == Appearance::Dark, t, |s| {
+                    s.set_appearance(Appearance::Dark);
+                })),
+        ),
+    );
+
+    // Accent color swatches.
+    let mut swatches = row().w_full().gap(8.0).center_y();
+    for accent in AccentColor::ALL {
+        let selected = effective.accent == accent;
+        let swatch_c = accent.color(effective.appearance.dark());
+        swatches = swatches.child(
+            row()
+                .key(format!("cust-accent-{}", accent.id()))
+                .size(26.0, 26.0)
+                .radius(13.0)
+                .center()
+                .role("radio")
+                .label(accent.label().to_string())
+                .checked(selected)
+                .focusable(true)
+                .fill(swatch_c)
+                .border(if selected { 2.5 } else { 1.0 }, if selected { t.foreground } else { Color::BLACK.alpha(0.12) })
+                .on_press(move |s: &mut Pim| s.set_accent(accent)),
+        );
+    }
+    body = body.child(col().w_full().gap(6.0).child(meta("Accent", t.muted_foreground)).child(swatches));
+
+    // Font family.
+    let mut fonts = row().w_full().gap(4.0);
+    for choice in FontChoice::ALL {
+        fonts = fonts.child(segment_btn(&format!("cust-font-{}", choice.id()), choice.label(), effective.font == choice, t, move |s| {
+            s.set_font(choice);
+        }));
+    }
+    body = body.child(col().w_full().gap(6.0).child(meta("Font", t.muted_foreground)).child(fonts));
+
+    // Font size.
+    let mut sizes = row().w_full().gap(4.0);
+    for size in FontSizeChoice::ALL {
+        sizes = sizes.child(segment_btn(&format!("cust-size-{}", size.id()), size.label(), effective.font_size == size, t, move |s| {
+            s.set_font_size(size);
+        }));
+    }
+    body = body.child(col().w_full().gap(6.0).child(meta("Text size", t.muted_foreground)).child(sizes));
+
+    // New Tab custom background (presets + local wallpaper image path).
+    if editing_agent_id.is_none() {
+        let mut presets = row().w_full().gap(6.0).center_y();
+        for (id, label) in Wallpaper::PRESETS {
+            let wp = Wallpaper::preset(id).unwrap_or_default();
+            let selected = s.prefs.wallpaper == wp;
+            let (top_c, _, bot_c) = wp.gradient_stops(t.dark);
+            presets = presets.child(
+                el().key(format!("cust-wp-{id}"))
+                    .size(36.0, 26.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .fill(top_c)
+                    .gradient(top_c, bot_c)
+                    .border(if selected { 2.0 } else { 1.0 }, if selected { t.primary } else { t.border })
+                    .role("radio")
+                    .label(label.to_string())
+                    .help(label.to_string())
+                    .checked(selected)
+                    .focusable(true)
+                    .on_press(move |s: &mut Pim| s.set_wallpaper(wp.clone())),
+            );
+        }
+        let wp_input = text_input(&s.wallpaper_input, font(12.5, 400.0))
+            .key("cust-wallpaper-path")
+            .label("Custom wallpaper path")
+            .placeholder("/path/to/wallpaper.png", t.muted_foreground)
+            .color(t.foreground)
+            .grow(1.0)
+            .on_edit(|s: &mut Pim| &mut s.wallpaper_input)
+            .on_submit(|s: &mut Pim, _| s.apply_custom_wallpaper());
+        body = body.child(
+            col().w_full().gap(6.0).child(meta("New Tab Background", t.muted_foreground)).child(presets).child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(row().grow(1.0).h(30.0).px(8.0).radius(8.0).center_y().fill(t.background).border(1.0, t.input).child(wp_input))
+                    .child(pill("cust-wallpaper-apply", "Apply", t, |s| s.apply_custom_wallpaper()).h(30.0).px(10.0)),
+            ),
+        );
+    } else if let Some(ag_id) = editing_agent_id {
+        body = body.child(ghost("cust-agent-reset", "Reset agent overrides to Global", t, move |s| {
+            s.reset_agent_customize(&ag_id);
+        }));
+    }
+
+    frosted_surface(t, 16.0).key("popover-customize").w(320.0).child(popover_header("Customize", None, t)).child(hairline_h(t)).child(body)
+}
+
+fn segment_btn(key: &str, label: &str, selected: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
+    row()
+        .key(key.to_string())
+        .grow(1.0)
+        .h(28.0)
+        .px(8.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center()
+        .role("radio")
+        .label(label.to_string())
+        .checked(selected)
+        .focusable(true)
+        .fill(if selected { t.primary.alpha(if t.dark { 0.24 } else { 0.14 }) } else { t.muted })
+        .border(1.0, if selected { t.primary } else { t.border })
+        .child(text(label.to_string()).font(font(12.0, if selected { 600.0 } else { 400.0 })).color(if selected { t.primary } else { t.foreground }))
+        .on_press(move |s: &mut Pim| on_press(s))
+}
+
+// ---- 7. User Utility & Navigation Menu ----
+
+fn user_menu_popover(s: &Pim, t: &Tokens) -> El {
+    let name = s.account.as_ref().map(|a| a.display_name()).unwrap_or_else(|| "Signed in".into());
+    let (status_label, status_color) = match s.status {
+        LiveStatus::Live => ("Live", t.success),
+        LiveStatus::Syncing => ("Syncing", t.primary),
+        LiveStatus::Offline => ("Offline", t.destructive),
+    };
+    let approvals_count = s.pending_approvals().count();
+    let unread_notifs = s.unread_notifications();
+
+    let mut list = col().w_full().px(6.0).py(6.0).gap(2.0);
+    for page in PageKind::ALL {
+        let active = s.active_page() == Some(page);
+        let badge = match page {
+            PageKind::Approvals if approvals_count > 0 => Some(count_badge("menu-approvals-badge", approvals_count, t.warning, Color::WHITE)),
+            PageKind::Notifications if unread_notifs > 0 => Some(count_badge("menu-notifications-badge", unread_notifs, t.primary, t.primary_foreground)),
+            _ => None,
+        };
+        let mut item = row()
+            .key(format!("menu-{}", page.slug()))
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .radius(8.0)
+            .continuous_corners()
+            .gap(10.0)
+            .center_y()
+            .role("menuitem")
+            .label(page.label().to_string())
+            .focusable(true)
+            .fill(if active { t.secondary } else { Color::TRANSPARENT })
+            .hover_fill(t.secondary)
+            .child(icon_el(page_icon(page), 15.0, if active { t.primary } else { t.muted_foreground }))
+            .child(text(page.label().to_string()).font(t.meta_font(if active { 500.0 } else { 400.0 })).color(t.foreground))
+            .child(spacer());
+        if let Some(b) = badge {
+            item = item.child(b);
+        }
+        list = list.child(item.on_press(move |s: &mut Pim| {
+            s.close_popover();
+            s.open_page(page);
+        }));
+    }
+
+    let signout_row: El = if s.confirm_sign_out {
+        row()
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(6.0)
+            .center_y()
+            .child(pill("menu-signout-cancel", "Cancel", t, |s| s.confirm_sign_out = false).h(26.0).px(10.0))
+            .child(spacer())
+            .child(
+                pill("menu-signout-confirm", "Sign out", t, |s| {
+                    s.confirm_sign_out = false;
+                    s.sign_out(None);
+                })
+                .h(26.0)
+                .px(10.0),
+            )
+    } else {
+        row()
+            .key("menu-signout")
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .radius(8.0)
+            .continuous_corners()
+            .center_y()
+            .role("menuitem")
+            .label("Sign out")
+            .focusable(true)
+            .hover_fill(t.destructive.alpha(0.12))
+            .child(text("Sign out".to_string()).font(t.meta_font(500.0)).color(t.destructive))
+            .on_press(|s: &mut Pim| s.confirm_sign_out = true)
+    };
+
+    frosted_surface(t, 16.0)
+        .key("popover-user-menu")
+        .w(240.0)
+        .child(
+            row().w_full().px(14.0).py(10.0).gap(10.0).center_y().child(user_avatar(&account_initial(s), 28.0, t)).child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(text(name).font(t.meta_font(600.0)).color(t.foreground).truncate().shrink())
+                    .child(row().gap(5.0).center_y().child(dot(6.0, status_color)).child(meta(status_label, t.muted_foreground))),
+            ),
+        )
+        .child(hairline_h(t))
+        .child(list)
+        .child(hairline_h(t))
+        .child(col().w_full().px(6.0).py(6.0).child(signout_row))
+}

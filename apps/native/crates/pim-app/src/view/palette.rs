@@ -40,21 +40,24 @@ pub fn palette(s: &Pim, t: &Tokens) -> Option<El> {
                 .role("option")
                 .label(entry.label.clone())
                 .checked(selected)
-                .fill(if selected { t.sidebar_accent } else { rune::Color::TRANSPARENT })
-                .hover_fill(t.sidebar_accent)
-                .child(text(entry.label.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink())
+                .fill(if selected { t.primary.alpha(if t.dark { 0.22 } else { 0.14 }) } else { rune::Color::TRANSPARENT })
+                .hover_fill(t.secondary)
+                .child(
+                    text(entry.label.clone())
+                        .font(t.body_font(if selected { 500.0 } else { 400.0 }))
+                        .color(if selected { t.primary } else { t.foreground })
+                        .truncate()
+                        .shrink(),
+                )
                 .child(spacer())
                 .child(meta(entry.group, t.muted_foreground))
                 .on_press(move |s: &mut Pim| s.palette_run(command.clone())),
         );
     }
-    let panel = col()
+    let panel = frosted_surface(t, 16.0)
         .key("palette")
         .w(WIDTH)
         .max_w(WIDTH)
-        .radius(16.0)
-        .fill(t.popover)
-        .border(1.0, t.border)
         .child(row().w_full().h(52.0).px(16.0).gap(10.0).center_y().child(icon_el(&SEARCH, 16.0, t.muted_foreground)).child(input))
         .child(hairline_h(t))
         .child(col().w_full().pt(6.0).child(list))

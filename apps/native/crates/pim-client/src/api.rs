@@ -393,6 +393,51 @@ impl Client {
         self.call_unit(Method::Put, &format!("/api/sessions/{}/tags", encode(chat)), Some(&json!({ "tags": tags })))
     }
 
+    /// Context window fullness for a chat (`GET /api/sessions/:id/context`).
+    pub fn session_context(&self, chat: &str) -> Result<Option<SessionContext>> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            context: Option<SessionContext>,
+        }
+        Ok(self.call::<Body>(Method::Get, &format!("/api/sessions/{}/context", encode(chat)), None)?.context)
+    }
+
+    /// Total session spend and cache hit ratio (`GET /api/sessions/:id/cost`).
+    pub fn session_cost(&self, chat: &str) -> Result<SessionCost> {
+        self.call(Method::Get, &format!("/api/sessions/{}/cost", encode(chat)), None)
+    }
+
+    /// Compacts older context in the chat (`POST /api/sessions/:id/compact`).
+    pub fn compact_chat(&self, chat: &str) -> Result<CompactResult> {
+        let command_id = format!("compact-{}", uuid::Uuid::new_v4());
+        self.call(Method::Post, &format!("/api/sessions/{}/compact", encode(chat)), Some(&json!({ "commandId": command_id })))
+    }
+
+    /// Retries a chat from one of the person's messages (`POST /api/sessions/:id/messages/:message/retry`).
+    pub fn retry_from_message(&self, chat: &str, message_id: &str) -> Result<()> {
+        let command_id = format!("retry-{}", uuid::Uuid::new_v4());
+        self.call_unit(
+            Method::Post,
+            &format!("/api/sessions/{}/messages/{}/retry", encode(chat), encode(message_id)),
+            Some(&json!({ "commandId": command_id })),
+        )
+    }
+
+    /// Forks a chat at an assistant message (`POST /api/sessions/:id/fork`).
+    pub fn fork_chat(&self, chat: &str, at_message_id: &str) -> Result<ForkedSession> {
+        self.call(Method::Post, &format!("/api/sessions/{}/fork", encode(chat)), Some(&json!({ "at": at_message_id })))
+    }
+
+    /// Connected apps and MCP servers (`GET /api/mcp`).
+    pub fn mcp_servers(&self) -> Result<Vec<ConnectedMcp>> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[serde(default)]
+            servers: Vec<ConnectedMcp>,
+        }
+        Ok(self.call::<Body>(Method::Get, "/api/mcp", None)?.servers)
+    }
+
     // ---- approvals and notifications ----
 
     /// The tool calls waiting for a decision (`pending`), or the decided ones; every one with `None`.

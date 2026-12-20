@@ -1,5 +1,5 @@
-//! The first screen, and the one shown again when the token is refused: Pim's mark, a title, one muted sentence, the
-//! fields and one primary button.
+//! The sign-in screen in Apple macOS Sequoia styling: calm ceramic-white / warm-dark canvas, elevated frosted form,
+//! server + API token fields, and one Apple cobalt Connect button.
 
 use rune::{El, col, row, text, text_input};
 
@@ -9,7 +9,7 @@ use crate::widgets::*;
 
 pub fn auth(s: &Pim, t: &Tokens) -> El {
     let busy = s.auth.busy;
-    let server = text_input(&s.auth.server, font(BODY, 400.0))
+    let server = text_input(&s.auth.server, t.body_font(400.0))
         .key("auth-server")
         .label("Server address")
         .placeholder("https://pim.example.com", t.muted_foreground)
@@ -17,7 +17,7 @@ pub fn auth(s: &Pim, t: &Tokens) -> El {
         .w_full()
         .on_edit(|s: &mut Pim| &mut s.auth.server)
         .on_submit(|s: &mut Pim, _| s.submit_auth());
-    let token = text_input(&s.auth.token, font(BODY, 400.0))
+    let token = text_input(&s.auth.token, t.body_font(400.0))
         .key("auth-token")
         .label("API token")
         .placeholder("pim_…", t.muted_foreground)
@@ -26,21 +26,27 @@ pub fn auth(s: &Pim, t: &Tokens) -> El {
         .on_edit(|s: &mut Pim| &mut s.auth.token)
         .on_submit(|s: &mut Pim, _| s.submit_auth());
     let mut form = col()
-        .w(380.0)
-        .gap(18.0)
+        .w(400.0)
+        .padding(28.0)
+        .gap(16.0)
+        .radius(20.0)
+        .continuous_corners()
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .shadow(12.0, 32.0, t.shadow_color)
         .child(row().gap(10.0).center_y().child(
-            row().size(36.0, 36.0).radius(11.0).center().fill(t.primary).child(text("P".to_string()).font(font(20.0, 600.0)).color(t.primary_foreground)),
+            row().size(40.0, 40.0).radius(20.0).center().fill(t.primary).child(text("P".to_string()).font(font(20.0, 600.0)).color(t.primary_foreground)),
         ))
-        .child(text("Connect to Pim".to_string()).font(font(TITLE, 600.0)).color(t.foreground))
-        .child(text("Enter your Pim's address and an API token to use it from this Mac.".to_string()).font(font(BODY, 400.0)).color(t.muted_foreground).wrap())
+        .child(text("Connect to Pim".to_string()).font(t.title_font(600.0)).color(t.foreground))
+        .child(text("Enter your Pim address and API token to use it natively.".to_string()).font(t.meta_font(400.0)).color(t.muted_foreground).wrap())
         .child(field("Server", server, t))
         .child(field("API token", token, t));
     if let Some(error) = &s.auth.error {
-        form = form.child(text(error.clone()).key("auth-error").font(font(META, 400.0)).color(t.destructive).wrap());
+        form = form.child(text(error.clone()).key("auth-error").font(t.meta_font(400.0)).color(t.destructive).wrap());
     }
     form = form.child(primary("auth-connect", if busy { "Connecting…" } else { "Connect" }, t, !busy, |s| s.submit_auth()).w_full()).child(
         meta(
-            "Make a token in Pim under Settings → Account → API tokens, name it, and copy it: it is shown once. The token stays in this Mac's keychain.",
+            "Make a token in Pim under Settings → Account → API tokens, name it, and copy it: it is shown once. The token stays in Keychain.",
             t.muted_foreground,
         )
         .wrap(),

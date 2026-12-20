@@ -1,6 +1,8 @@
-//! Everything the window knows, and every change to it. Views only read this; background work (requests, Live) reports
-//! back through [`Pim::drain`] and the `done` callbacks, so nothing on the UI thread waits on the network.
+//! Everything the Native Pim v2 window knows, and every change to it. Views only read this; background work (requests,
+//! Live, Outpost) reports back through [`Pim::drain`] and the `done` callbacks, so nothing on the UI thread waits on the
+//! network.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
@@ -20,8 +22,11 @@ use crate::images::ImageCache;
 use crate::notify::Notifier;
 use crate::outpost::OutpostPanel;
 use crate::palette::Palette;
-use crate::prefs::Prefs;
-use crate::theme::{Appearance, Tokens};
+use crate::pip::PipState;
+use crate::prefs::{AgentThemeOverride, Prefs};
+use crate::tabs::{PageKind, TabKind, TabStrip};
+use crate::theme::{AccentColor, Appearance, FontChoice, FontSizeChoice, ResolvedTheme, Tokens, Wallpaper};
+use crate::tree::{ConversationTree, NodeKind};
 use crate::ui_host::{UiAction, UiHost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,45 +37,24 @@ pub enum Phase {
     Ready,
 }
 
+/// Which toolbar / corner-circle popover is currently open (at most one at a time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Nav {
-    Chats,
-    Agents,
-    Triggers,
-    Memory,
-    Notifications,
-    Outpost,
-    Coding,
-    Files,
-    Settings,
+pub enum Popover {
+    Outposts,
+    Terminal,
+    Context,
+    SessionInfo,
+    Minimap,
+    Customize,
+    UserMenu,
 }
 
-impl Nav {
-    pub const ALL: [Nav; 9] = [Nav::Chats, Nav::Agents, Nav::Triggers, Nav::Memory, Nav::Notifications, Nav::Outpost, Nav::Coding, Nav::Files, Nav::Settings];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Nav::Chats => "Chats",
-            Nav::Agents => "Agents",
-            Nav::Triggers => "Triggers",
-            Nav::Memory => "Memory",
-            Nav::Notifications => "Notifications",
-            Nav::Outpost => "Outpost",
-            Nav::Coding => "Coding",
-            Nav::Files => "Files",
-            Nav::Settings => "Settings",
-        }
-    }
-}
-
-/// What the center pane shows for chats.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    /// Nothing chosen: a quiet page with New chat.
-    Empty,
-    /// A chat that is not made until its first message is sent.
-    NewChat,
-    Chat(String),
+/// Whether the Customize popover edits Global settings or a specific Agent's overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CustomizeScope {
+    #[default]
+    Global,
+    Agent(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +68,29 @@ pub enum Menu {
     /// The model of the agent being edited.
     AgentModel,
 }
+
+/// Active 50/50 Reply Mode targeting a specific message turn (or a brand-new empty chat).
+#[derive(Debug, Clone)]
+pub struct ReplyMode {
+    /// Target node ID in the active `ConversationTree`, or `None` for a new empty chat.
+    pub target_node_id: Option<String>,
+    /// 1-based turn index shown in `"Replying to <Agent> · Turn N"`.
+    pub target_turn: usize,
+    /// Workspace paths or image references attached to the draft.
+    pub attachments: Vec<String>,
+    /// Whether the inline attachment path picker is expanded.
+    pub attaching: bool,
+    pub attach_input: TextEdit,
+}
+
+impl ReplyMode {
+    pub fn targeting(node_id: Option<String>, turn: usize) -> ReplyMode {
+        ReplyMode { target_node_id: node_id, target_turn: turn, attachments: Vec::new(), attaching: false, attach_input: line("") }
+    }
+}
+
+/// Hook for spawning a detached Pim window (real process spawn in production, recorded in tests).
+pub type DetachSpawner = Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
 
 /// Something loaded from Pim for a page: not yet, on its way, or here (with the last answer kept while it loads again).
 #[derive(Debug, Clone)]
@@ -153,6 +160,9 @@ pub struct Canvas {
     pub dir: String,
     pub entries: Loadable<Vec<FileEntry>>,
     pub file: Option<OpenFile>,
+    /// Optional inline OpenUI block promoted from a chat reply into full-bleed Canvas mode.
+    pub inline_ui_key: Option<String>,
+    pub inline_ui_title: Option<String>,
 }
 
 pub struct Pim {
@@ -174,24 +184,41 @@ pub struct Pim {
     pub agents: Vec<Agent>,
     pub models: Vec<ModelInfo>,
     pub default_model: Option<ModelInfo>,
-    pub nav: Nav,
-    pub target: Target,
+
+    /// Browser-style multi-tab strip (no permanent sidebar).
+    pub tabs: TabStrip,
+    /// Optional tab spec requested via CLI (`--chat <id>` / `--tab <spec>`) when launched as a detached window.
+    pub launch_tab: Option<TabKind>,
+    /// Active toolbar / corner popover (at most one).
+    pub popover: Option<Popover>,
+    /// Customize popover scope (Global or a specific Agent).
+    pub customize_scope: CustomizeScope,
+    /// Local file path field inside Customize for custom New Tab wallpaper.
+    pub wallpaper_input: TextEdit,
+
+    /// Currently loaded server chat view for the active Chat tab.
     pub chat: Option<Arc<ChatView>>,
-    pub new_chat_agent: Option<String>,
-    pub search: TextEdit,
-    pub done_open: bool,
-    /// The sidebar's list of agents to start a chat with is open.
-    pub agents_open: bool,
+    /// Per-chat conversation trees supporting single-focus inline forking and compaction nodes.
+    pub trees: HashMap<String, ConversationTree>,
+    /// Active 50/50 Reply Mode (when replying to a message or drafting a new chat).
+    pub reply_mode: Option<ReplyMode>,
+    /// Draggable Picture-in-Picture chat popup when Canvas is open full-bleed.
+    pub pip: PipState,
+    /// Live context-window stats for the active chat (`GET /api/sessions/:id/context`).
+    pub session_context: Option<SessionContext>,
+    /// Live session cost summary for the active chat (`GET /api/sessions/:id/cost`).
+    pub session_cost: Option<SessionCost>,
+    /// Connected apps / MCP servers (`GET /api/mcp`).
+    pub mcp_servers: Loadable<Vec<ConnectedMcp>>,
+
     pub composer: TextEdit,
     /// Chosen in the composer, applied to the chat with the next message.
     pub pending_model: Option<ModelRef>,
     pub pending_thinking: Option<String>,
     pub menu: Option<Menu>,
-    pub expanded: std::collections::HashSet<String>,
-    pub ui_seen: std::collections::HashSet<String>,
+    pub expanded: HashSet<String>,
+    pub ui_seen: HashSet<String>,
 
-    pub sidebar_open: bool,
-    pub canvas_open: bool,
     pub canvas: Canvas,
     pub outposts: Loadable<Vec<Outpost>>,
     /// This computer as an Outpost: its engine and the last picture of it.
@@ -207,14 +234,14 @@ pub struct Pim {
     pub now_ms: Option<i64>,
     /// A link a card asked to open, taken by the next frame (which has the `Tx` to open it with).
     pub pending_open: Option<String>,
-    /// Settings asked whether to really disconnect.
+    /// Settings / user menu asked whether to really disconnect.
     pub confirm_sign_out: bool,
 
     /// Tool calls waiting for a decision, and the ones whose answer is on its way.
     pub approvals: Loadable<Vec<Approval>>,
-    pub deciding: std::collections::HashSet<String>,
+    pub deciding: HashSet<String>,
     /// Every approval seen so far, so a desktop notification is made once for each.
-    pub seen_approvals: std::collections::HashSet<String>,
+    pub seen_approvals: HashSet<String>,
     pub notifications: Loadable<Vec<Notification>>,
     pub agents_page: AgentsPage,
     pub triggers: TriggersPage,
@@ -225,12 +252,13 @@ pub struct Pim {
     /// The chat or file whose pictures were last asked for, so frames that change nothing ask for nothing.
     pub image_scan: (usize, String),
     pub palette: Option<Palette>,
-    pub tag_filter: Option<String>,
     /// Whether the window is the one the person is looking at.
     pub focused: bool,
     pub notifier: Notifier,
     /// Text a Copy button asked for, taken by the next frame (which has the `Tx` to copy with).
     pub pending_copy: Option<String>,
+    /// Spawner for detaching a tab into a new Pim window.
+    pub detach_spawner: DetachSpawner,
 }
 
 impl HostState for Pim {
@@ -242,13 +270,22 @@ impl HostState for Pim {
     }
 }
 
+fn default_detach_spawner() -> DetachSpawner {
+    Arc::new(|args: &[String]| {
+        let exe = std::env::current_exe().map_err(|e| format!("Could not locate Pim binary: {e}"))?;
+        std::process::Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| format!("Could not open new window: {e}"))
+    })
+}
+
 impl Pim {
     pub fn new(config_dir: PathBuf, store: Arc<dyn CredentialStore>) -> Pim {
         let prefs = Prefs::load(&config_dir);
         let server = prefs.server.clone().unwrap_or_default();
+        let wallpaper_path = match &prefs.wallpaper {
+            Wallpaper::CustomImage(path) => path.clone(),
+            _ => String::new(),
+        };
         Pim {
-            sidebar_open: prefs.sidebar_open,
-            canvas_open: prefs.canvas_open,
             auth: AuthForm::new(&server),
             prefs,
             config_dir,
@@ -265,20 +302,25 @@ impl Pim {
             agents: Vec::new(),
             models: Vec::new(),
             default_model: None,
-            nav: Nav::Chats,
-            target: Target::Empty,
+            tabs: TabStrip::new(),
+            launch_tab: None,
+            popover: None,
+            customize_scope: CustomizeScope::Global,
+            wallpaper_input: line(&wallpaper_path),
             chat: None,
-            new_chat_agent: None,
-            search: line(""),
-            done_open: false,
-            agents_open: false,
+            trees: HashMap::new(),
+            reply_mode: None,
+            pip: PipState::new(),
+            session_context: None,
+            session_cost: None,
+            mcp_servers: Loadable::default(),
             composer: TextEdit::new(""),
             pending_model: None,
             pending_thinking: None,
             menu: None,
             expanded: Default::default(),
             ui_seen: Default::default(),
-            canvas: Canvas { dir: FILES_ROOT.to_string(), entries: Loadable::default(), file: None },
+            canvas: Canvas { dir: FILES_ROOT.to_string(), entries: Loadable::default(), file: None, inline_ui_key: None, inline_ui_title: None },
             outposts: Loadable::default(),
             outpost: OutpostPanel::new(),
             coding: Loadable::default(),
@@ -301,10 +343,10 @@ impl Pim {
             images: ImageCache::default(),
             image_scan: (0, String::new()),
             palette: None,
-            tag_filter: None,
             focused: true,
-            notifier: std::sync::Arc::new(|_, _| {}),
+            notifier: Arc::new(|_, _| {}),
             pending_copy: None,
+            detach_spawner: default_detach_spawner(),
         }
     }
 
@@ -313,12 +355,59 @@ impl Pim {
         self.now_ms.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0))
     }
 
-    pub fn tokens(&self) -> Tokens {
-        Tokens::of(self.prefs.appearance.dark())
+    /// The resolved Global + Per-Agent theme for the currently active tab.
+    pub fn resolved_theme(&self) -> ResolvedTheme {
+        let agent_id = self.active_tab_agent_id();
+        self.prefs.resolve_theme(agent_id.as_deref())
     }
 
-    fn save_prefs(&self) {
+    pub fn tokens(&self) -> Tokens {
+        Tokens::resolve(&self.resolved_theme())
+    }
+
+    pub fn save_prefs(&self) {
         self.prefs.save(&self.config_dir);
+    }
+
+    /// Active tab's chat ID if it is a saved `Chat` tab.
+    pub fn active_chat_id(&self) -> Option<&str> {
+        match &self.tabs.active_tab().kind {
+            TabKind::Chat { chat_id } => Some(chat_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Active tab's page kind if it is a `Page` tab.
+    pub fn active_page(&self) -> Option<PageKind> {
+        match &self.tabs.active_tab().kind {
+            TabKind::Page(p) => Some(*p),
+            _ => None,
+        }
+    }
+
+    /// Active tab's agent ID (for per-agent Customize overrides and badges).
+    pub fn active_tab_agent_id(&self) -> Option<String> {
+        match &self.tabs.active_tab().kind {
+            TabKind::Chat { chat_id } => self.session(chat_id).and_then(|s| s.agent.as_ref()).map(|a| a.id.clone()),
+            TabKind::NewChat { agent_id } => agent_id.clone().or_else(|| self.agents.iter().find(|a| a.default).map(|a| a.id.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether the active tab has full-bleed Canvas open.
+    pub fn canvas_open(&self) -> bool {
+        self.tabs.active_tab().canvas_open
+    }
+
+    /// Returns the `ConversationTree` for the active chat tab if any.
+    pub fn active_tree(&self) -> Option<&ConversationTree> {
+        let id = self.active_chat_id()?;
+        self.trees.get(id)
+    }
+
+    pub fn active_tree_mut(&mut self) -> Option<&mut ConversationTree> {
+        let id = self.active_chat_id()?.to_string();
+        Some(self.trees.entry(id.clone()).or_insert_with(|| ConversationTree::new(id)))
     }
 
     // ---- connecting ----
@@ -350,13 +439,16 @@ impl Pim {
     fn connect(&mut self, creds: Credentials) {
         let client = self.client_for(creds);
         self.attach(client);
-        // Signing in has just asked who this is.
         if self.account.is_none() {
             self.refresh_account();
         }
         self.refresh_agents_and_models();
         self.load_approvals();
         self.load_notifications();
+        self.load_mcp_servers();
+        if let Some(kind) = self.launch_tab.take() {
+            self.open_tab_kind(kind);
+        }
     }
 
     /// Starts following Pim with this client.
@@ -398,7 +490,7 @@ impl Pim {
         });
     }
 
-    /// What went wrong, for a refused token the sign-in screen, for anything else a line over the window.
+    /// What went wrong: for a refused token the sign-in screen, for anything else a toast over the window.
     pub fn fail(&mut self, error: Error) {
         if error.is_unauthorized() {
             self.sign_out(Some("Pim did not accept this token. Make a new one in Settings → Account and connect again.".into()));
@@ -417,21 +509,54 @@ impl Pim {
     }
 
     pub fn refresh_agents_and_models(&self) {
-        self.run(
-            |c| c.agents(),
-            |s, agents, _| {
-                if s.new_chat_agent.is_none() {
-                    s.new_chat_agent = agents.iter().find(|a| a.default).or(agents.first()).map(|a| a.id.clone());
-                }
-                s.agents = agents;
-            },
-        );
+        self.run(|c| c.agents(), |s, agents, _| s.agents = agents);
         self.run(
             |c| c.models(),
             |s, models, _| {
                 s.models = models.choices;
                 s.default_model = Some(models.model);
             },
+        );
+    }
+
+    pub fn load_mcp_servers(&mut self) {
+        self.mcp_servers.loading = true;
+        self.run_with(
+            |c| c.mcp_servers(),
+            |s, servers, _| s.mcp_servers = Loadable { data: Some(servers), loading: false, error: None },
+            |s, e, _| {
+                s.mcp_servers.loading = false;
+                if e.is_unauthorized() {
+                    s.fail(e);
+                } else {
+                    s.mcp_servers.error = Some(e.message());
+                }
+            },
+        );
+    }
+
+    pub fn load_session_meta(&mut self, chat_id: &str) {
+        let cid_ctx = chat_id.to_string();
+        let cid_ctx_done = chat_id.to_string();
+        self.run_with(
+            move |c| c.session_context(&cid_ctx),
+            move |s, ctx, _| {
+                if s.active_chat_id() == Some(cid_ctx_done.as_str()) {
+                    s.session_context = ctx;
+                }
+            },
+            |_, _, _| {},
+        );
+        let cid_cost = chat_id.to_string();
+        let cid_cost_done = chat_id.to_string();
+        self.run_with(
+            move |c| c.session_cost(&cid_cost),
+            move |s, cost, _| {
+                if s.active_chat_id() == Some(cid_cost_done.as_str()) {
+                    s.session_cost = Some(cost);
+                }
+            },
+            |_, _, _| {},
         );
     }
 
@@ -464,7 +589,6 @@ impl Pim {
         match result {
             Ok((creds, account)) => {
                 if let Err(e) = self.store.save(&creds) {
-                    // The window still works, but the token will be asked for again next time.
                     self.say(format!("Could not keep the token: {}", e.message()));
                 }
                 self.prefs.server = Some(creds.server.to_string());
@@ -489,7 +613,13 @@ impl Pim {
         self.account = None;
         self.sidebar = Arc::default();
         self.chat = None;
-        self.target = Target::Empty;
+        self.trees.clear();
+        self.tabs = TabStrip::new();
+        self.popover = None;
+        self.reply_mode = None;
+        self.session_context = None;
+        self.session_cost = None;
+        self.mcp_servers = Loadable::default();
         self.agents.clear();
         self.models.clear();
         self.outposts = Loadable::default();
@@ -505,8 +635,9 @@ impl Pim {
         self.agents_page = AgentsPage::default();
         self.images = ImageCache::default();
         self.palette = None;
-        self.tag_filter = None;
         self.canvas.file = None;
+        self.canvas.inline_ui_key = None;
+        self.canvas.inline_ui_title = None;
         self.canvas.entries = Loadable::default();
         self.ui = UiHost::new();
         self.status = LiveStatus::Offline;
@@ -529,13 +660,15 @@ impl Pim {
                     self.sidebar = s;
                 }
                 Event::Chat(c) => {
-                    if matches!(&self.target, Target::Chat(id) if *id == c.id) {
+                    if self.active_chat_id() == Some(c.id.as_str()) {
+                        let tree = self.trees.entry(c.id.clone()).or_insert_with(|| ConversationTree::new(&c.id));
+                        tree.sync_from_chat(&c);
                         self.chat = Some(c);
                         self.sync_ui_blocks();
                     }
                 }
                 Event::Notice { kind, data } => {
-                    if kind == "coding" && self.nav == Nav::Coding {
+                    if kind == "coding" && self.active_page() == Some(PageKind::Coding) {
                         self.load_coding();
                         if self.coding_ui.selected.is_some() {
                             self.reload_thread();
@@ -561,62 +694,199 @@ impl Pim {
         tx.instant();
     }
 
-    // ---- chats ----
+    // ---- tabs & navigation ----
 
-    pub fn session(&self, id: &str) -> Option<&Session> {
-        self.sidebar.session(id)
+    /// Activates whatever tab is now selected in `self.tabs` (syncs Live follow, page loads, Reply Mode).
+    pub fn sync_active_tab(&mut self) {
+        self.popover = None;
+        self.menu = None;
+        self.pending_model = None;
+        self.pending_thinking = None;
+        match self.tabs.active_tab().kind.clone() {
+            TabKind::NewTab => {
+                self.chat = None;
+                self.reply_mode = None;
+                self.session_context = None;
+                self.session_cost = None;
+                if let Some(conn) = &self.conn {
+                    conn.engine.follow(None, true);
+                }
+            }
+            TabKind::NewChat { .. } => {
+                self.chat = None;
+                self.session_context = None;
+                self.session_cost = None;
+                self.reply_mode = Some(ReplyMode::targeting(None, 1));
+                self.composer.focused = true;
+                if let Some(conn) = &self.conn {
+                    conn.engine.follow(None, true);
+                }
+            }
+            TabKind::Chat { chat_id } => {
+                self.reply_mode = None;
+                if self.chat.as_ref().is_none_or(|c| c.id != chat_id) {
+                    self.chat = None;
+                    self.session_context = None;
+                    self.session_cost = None;
+                }
+                if let Some(conn) = &self.conn {
+                    conn.engine.follow(Some(&chat_id), true);
+                }
+                if self.session(&chat_id).is_some_and(|s| s.unread) {
+                    let id = chat_id.clone();
+                    self.run_with(move |c| c.mark_read(&id), |_, _, _| {}, |_, _, _| {});
+                }
+                self.load_session_meta(&chat_id);
+            }
+            TabKind::Page(page) => {
+                self.reply_mode = None;
+                match page {
+                    PageKind::Agents => self.refresh_agents_and_models(),
+                    PageKind::Triggers => self.load_triggers(),
+                    PageKind::Memory => self.load_memory(),
+                    PageKind::Notifications => self.load_notifications(),
+                    PageKind::Outpost => self.load_outposts(),
+                    PageKind::Approvals => {
+                        if self.approvals.data.is_none() {
+                            self.load_approvals();
+                        }
+                    }
+                    PageKind::Coding => self.load_coding(),
+                    PageKind::Files => self.load_files(),
+                    PageKind::Settings => {}
+                }
+            }
+        }
+    }
+
+    pub fn open_tab_kind(&mut self, kind: TabKind) {
+        match kind {
+            TabKind::NewTab => {
+                self.tabs.open_new_tab();
+                self.sync_active_tab();
+            }
+            TabKind::NewChat { agent_id } => self.new_chat(agent_id),
+            TabKind::Chat { chat_id } => self.open_chat(&chat_id),
+            TabKind::Page(page) => self.open_page(page),
+        }
+    }
+
+    pub fn open_new_tab(&mut self) {
+        self.tabs.open_new_tab();
+        self.sync_active_tab();
+    }
+
+    pub fn select_tab(&mut self, id: u64) {
+        if self.tabs.select_id(id) {
+            self.sync_active_tab();
+        }
+    }
+
+    pub fn select_tab_shortcut(&mut self, digit: u8) {
+        if self.tabs.select_shortcut(digit) {
+            self.sync_active_tab();
+        }
+    }
+
+    pub fn cycle_tabs(&mut self, delta: isize) {
+        self.tabs.cycle(delta);
+        self.sync_active_tab();
+    }
+
+    pub fn close_tab(&mut self, id: u64) {
+        self.tabs.close_tab(id);
+        self.sync_active_tab();
+    }
+
+    pub fn close_active_tab(&mut self) {
+        self.tabs.close_active();
+        self.sync_active_tab();
+    }
+
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        self.tabs.move_tab(from, to);
+    }
+
+    /// Detaches a tab into a new Pim window spawned with `--chat <id>` / `--tab <spec>`.
+    pub fn detach_tab(&mut self, id: u64) {
+        let Some(tab) = self.tabs.tabs.iter().find(|t| t.id == id) else { return };
+        let args = tab.kind.to_cli_args();
+        match (self.detach_spawner)(&args) {
+            Ok(()) => {
+                self.tabs.close_tab(id);
+                self.sync_active_tab();
+                self.say("Opened tab in a new window");
+            }
+            Err(err) => self.say(err),
+        }
     }
 
     pub fn open_chat(&mut self, id: &str) {
-        self.nav = Nav::Chats;
-        self.target = Target::Chat(id.to_string());
-        self.chat = None;
-        self.menu = None;
-        self.pending_model = None;
-        self.pending_thinking = None;
-        if let Some(conn) = &self.conn {
-            conn.engine.follow(Some(id), true);
-        }
-        if self.session(id).is_some_and(|s| s.unread) {
-            let id = id.to_string();
-            self.run_with(move |c| c.mark_read(&id), |_, _, _| {}, |_, _, _| {});
-        }
+        self.tabs.open_chat(id);
+        self.sync_active_tab();
     }
 
     pub fn new_chat(&mut self, agent: Option<String>) {
-        self.nav = Nav::Chats;
-        self.target = Target::NewChat;
-        self.chat = None;
-        self.menu = None;
-        self.pending_model = None;
-        self.pending_thinking = None;
-        if let Some(agent) = agent {
-            self.new_chat_agent = Some(agent);
-        } else if self.new_chat_agent.is_none() {
-            self.new_chat_agent = self.agents.iter().find(|a| a.default).or(self.agents.first()).map(|a| a.id.clone());
-        }
-        if let Some(conn) = &self.conn {
-            conn.engine.follow(None, true);
-        }
-        self.composer.focused = true;
+        let chosen = agent.or_else(|| self.agents.iter().find(|a| a.default).or(self.agents.first()).map(|a| a.id.clone()));
+        self.tabs.open_new_chat(chosen);
+        self.sync_active_tab();
     }
 
-    pub fn open_nav(&mut self, nav: Nav) {
-        self.nav = nav;
-        self.menu = None;
-        match nav {
-            Nav::Agents => self.refresh_agents_and_models(),
-            Nav::Triggers => self.load_triggers(),
-            Nav::Memory => self.load_memory(),
-            Nav::Notifications => self.load_notifications(),
-            Nav::Outpost => self.load_outposts(),
-            Nav::Coding => self.load_coding(),
-            Nav::Files => {
-                self.canvas_open = true;
-                self.load_files();
-            }
-            Nav::Chats | Nav::Settings => {}
+    pub fn open_page(&mut self, page: PageKind) {
+        self.tabs.open_page(page);
+        self.sync_active_tab();
+    }
+
+    pub fn toggle_popover(&mut self, pop: Popover) {
+        if self.popover == Some(pop) {
+            self.popover = None;
+            return;
         }
+        self.popover = Some(pop);
+        self.menu = None;
+        match pop {
+            Popover::Outposts => {
+                if self.outposts.data.is_none() {
+                    self.load_outposts();
+                }
+                if self.mcp_servers.data.is_none() {
+                    self.load_mcp_servers();
+                }
+            }
+            Popover::Terminal => {
+                if self.coding.data.is_none() {
+                    self.load_coding();
+                }
+            }
+            Popover::Context | Popover::SessionInfo => {
+                if let Some(chat_id) = self.active_chat_id().map(str::to_string) {
+                    self.load_session_meta(&chat_id);
+                }
+            }
+            Popover::Customize => {
+                // Default to Global; if an agent is active, user can toggle to This Agent.
+                if let CustomizeScope::Agent(ref id) = self.customize_scope
+                    && self.active_tab_agent_id().as_deref() != Some(id.as_str())
+                {
+                    self.customize_scope = CustomizeScope::Global;
+                }
+                if let Wallpaper::CustomImage(path) = &self.prefs.wallpaper {
+                    self.wallpaper_input.replace_text(path);
+                }
+            }
+            Popover::Minimap | Popover::UserMenu => {}
+        }
+    }
+
+    pub fn close_popover(&mut self) {
+        self.popover = None;
+        self.confirm_sign_out = false;
+    }
+
+    // ---- chats, Reply Mode, Forking, Compaction ----
+
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.sidebar.session(id)
     }
 
     pub fn agent_of(&self, chat: &str) -> Option<&Agent> {
@@ -626,9 +896,18 @@ impl Pim {
 
     /// The agent the open chat, or the new one, talks with.
     pub fn current_agent(&self) -> Option<&Agent> {
-        match &self.target {
-            Target::Chat(id) => self.agent_of(id).or_else(|| self.agents.iter().find(|a| a.default)),
-            _ => self.new_chat_agent.as_ref().and_then(|id| self.agents.iter().find(|a| a.id == *id)).or_else(|| self.agents.iter().find(|a| a.default)),
+        match &self.tabs.active_tab().kind {
+            TabKind::Chat { chat_id } => self.agent_of(chat_id).or_else(|| self.agents.iter().find(|a| a.default)),
+            TabKind::NewChat { agent_id } => {
+                agent_id.as_ref().and_then(|id| self.agents.iter().find(|a| a.id == *id)).or_else(|| self.agents.iter().find(|a| a.default))
+            }
+            _ => self.agents.iter().find(|a| a.default).or(self.agents.first()),
+        }
+    }
+
+    pub fn set_new_chat_agent(&mut self, agent_id: String) {
+        if let TabKind::NewChat { agent_id: slot } = &mut self.tabs.active_tab_mut().kind {
+            *slot = Some(agent_id);
         }
     }
 
@@ -636,9 +915,9 @@ impl Pim {
     pub fn effective_model(&self) -> Option<ModelInfo> {
         let find = |m: &ModelRef| self.models.iter().find(|c| c.provider == m.provider && c.id == m.id).cloned();
         let chosen = self.pending_model.as_ref().and_then(find);
-        let chats = || match &self.target {
-            Target::Chat(id) => {
-                self.session(id).and_then(|s| s.model.as_ref()).map(|m| m.model.clone()).and_then(|m| find(&ModelRef { provider: m.provider, id: m.id }))
+        let chats = || match &self.tabs.active_tab().kind {
+            TabKind::Chat { chat_id } => {
+                self.session(chat_id).and_then(|s| s.model.as_ref()).map(|m| m.model.clone()).and_then(|m| find(&ModelRef { provider: m.provider, id: m.id }))
             }
             _ => None,
         };
@@ -651,26 +930,117 @@ impl Pim {
 
     pub fn effective_thinking(&self) -> Option<String> {
         let model = self.effective_model()?;
-        let chosen = self.pending_thinking.clone().or_else(|| match &self.target {
-            Target::Chat(id) => self.session(id).and_then(|s| s.thinking_level.clone()),
+        let chosen = self.pending_thinking.clone().or_else(|| match &self.tabs.active_tab().kind {
+            TabKind::Chat { chat_id } => self.session(chat_id).and_then(|s| s.thinking_level.clone()),
             _ => None,
         });
         thinking_level_for(&model.thinking_levels, chosen.as_deref())
     }
 
-    /// Sends what is in the composer. In a new chat that first makes the chat with the chosen agent.
-    pub fn send(&mut self, tx: &mut Tx) {
-        let text = self.composer.text.trim().to_string();
-        if text.is_empty() || self.conn.is_none() {
+    /// Opens 50/50 Reply Mode targeting `node_id` (or the latest assistant message when `None`).
+    pub fn enter_reply_mode(&mut self, node_id: Option<String>, turn: Option<usize>) {
+        self.popover = None;
+        let (target_id, target_turn) = match (node_id, turn) {
+            (Some(id), Some(t)) => (Some(id), t),
+            (Some(id), None) => {
+                let t = self.active_tree().and_then(|tr| tr.nodes.get(&id)).map(|n| n.turn_index).unwrap_or(1);
+                (Some(id), t)
+            }
+            (None, _) => {
+                if let Some((id, t)) = self.active_tree().and_then(|tr| tr.active_leaf_target()) {
+                    (Some(id), t)
+                } else {
+                    (None, 1)
+                }
+            }
+        };
+        self.reply_mode = Some(ReplyMode::targeting(target_id, target_turn));
+        self.composer.focused = true;
+    }
+
+    pub fn exit_reply_mode(&mut self) {
+        self.reply_mode = None;
+        self.menu = None;
+    }
+
+    /// Adds an attachment path/reference to the active Reply Mode draft.
+    pub fn attach_to_reply(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
             return;
         }
+        if let Some(rm) = self.reply_mode.as_mut() {
+            if !rm.attachments.iter().any(|a| a == trimmed) {
+                rm.attachments.push(trimmed.to_string());
+            }
+            rm.attach_input.clear();
+            rm.attaching = false;
+        }
+    }
+
+    pub fn remove_reply_attachment(&mut self, index: usize) {
+        if let Some(rm) = self.reply_mode.as_mut()
+            && index < rm.attachments.len()
+        {
+            rm.attachments.remove(index);
+        }
+    }
+
+    /// Sends what is in the composer (from 50/50 Reply Mode or PiP quick composer).
+    /// Replying to an earlier turn in `ConversationTree` creates a single-focus fork branch.
+    pub fn send(&mut self, tx: &mut Tx) {
+        let raw_text = self.composer.text.trim().to_string();
+        let attachments = self.reply_mode.as_ref().map(|r| r.attachments.clone()).unwrap_or_default();
+        if (raw_text.is_empty() && attachments.is_empty()) || self.conn.is_none() {
+            return;
+        }
+        let text = if attachments.is_empty() {
+            raw_text
+        } else {
+            let refs = attachments.iter().map(|a| format!("[Attached: {a}]")).collect::<Vec<_>>().join("\n");
+            if raw_text.is_empty() { refs } else { format!("{raw_text}\n\n{refs}") }
+        };
         self.composer.clear();
+        let target_node = self.reply_mode.as_ref().and_then(|r| r.target_node_id.clone());
+        self.reply_mode = None;
+        self.menu = None;
         tx.instant();
+
         let (model, thinking) = (self.pending_model.take(), self.pending_thinking.take());
         let operation = uuid::Uuid::new_v4().to_string();
-        match self.target.clone() {
-            Target::Chat(id) => self.post_message(id, text, operation, model, thinking),
-            Target::NewChat => {
+        match self.tabs.active_tab().kind.clone() {
+            TabKind::Chat { chat_id } => {
+                // If targeting a non-leaf earlier node, create a sibling fork branch in the ConversationTree.
+                let is_fork = target_node.as_deref().and_then(|tid| self.trees.get(&chat_id).map(|tr| tr.is_fork_target(tid))).unwrap_or(false);
+                if is_fork {
+                    let now = self.now();
+                    let tree = self.trees.entry(chat_id.clone()).or_insert_with(|| ConversationTree::new(&chat_id));
+                    tree.add_reply_fork(target_node.as_deref(), text.clone(), now);
+                    // Also request a server-side fork when targeting an assistant message, falling back cleanly.
+                    if let Some(anchor) = target_node {
+                        let cid = chat_id.clone();
+                        let txt = text.clone();
+                        let op = operation.clone();
+                        self.run_with(
+                            move |c| {
+                                let target_chat = match c.fork_chat(&cid, &anchor) {
+                                    Ok(forked) => forked.id,
+                                    Err(_) => cid,
+                                };
+                                apply_overrides(&c, &target_chat, model.as_ref(), thinking.as_deref())?;
+                                c.send_message(&target_chat, &txt, &op, false)
+                            },
+                            |_, _, _| {},
+                            |s, e, _| s.fail(e),
+                        );
+                    } else {
+                        self.post_message(chat_id, text, operation, model, thinking);
+                    }
+                } else {
+                    self.post_message(chat_id, text, operation, model, thinking);
+                }
+            }
+            TabKind::NewChat { .. } => {
                 let agent = self.current_agent().map(|a| a.id.clone());
                 self.run(
                     move |c| {
@@ -679,10 +1049,93 @@ impl Pim {
                         c.send_message(&id, &text, &operation, false)?;
                         Ok(id)
                     },
-                    |s, id, _| s.open_chat(&id),
+                    |s, id, _| {
+                        s.tabs.promote_active_new_chat(&id);
+                        s.sync_active_tab();
+                    },
                 );
             }
-            Target::Empty => {}
+            _ => {}
+        }
+    }
+
+    /// Sends a quick message directly from the PiP chat popup input.
+    pub fn send_pip(&mut self, tx: &mut Tx) {
+        let text = self.pip.input.text.trim().to_string();
+        if text.is_empty() || self.conn.is_none() {
+            return;
+        }
+        self.pip.input.clear();
+        tx.instant();
+        if let Some(chat_id) = self.active_chat_id().map(str::to_string) {
+            self.post_message(chat_id, text, uuid::Uuid::new_v4().to_string(), None, None);
+        }
+    }
+
+    /// Retries a specific assistant message: creates a sibling fork node and triggers server retry.
+    pub fn retry_message(&mut self, message_id: &str) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else { return };
+        let now = self.now();
+        let parent_user_id = self.trees.get(&chat_id).and_then(|t| t.nodes.get(message_id)).and_then(|n| n.parent_id.clone());
+        if let Some(tree) = self.trees.get_mut(&chat_id) {
+            tree.add_assistant_fork(parent_user_id.as_deref(), "Retrying response…".into(), None, true, now);
+        }
+        if let Some(user_id) = parent_user_id {
+            let cid = chat_id.clone();
+            self.run_with(move |c| c.retry_from_message(&cid, &user_id).or_else(|_| c.retry(&cid)), |_, _, _| {}, |s, e, _| s.say(e.message()));
+        } else {
+            self.run_with(move |c| c.retry(&chat_id), |_, _, _| {}, |s, e, _| s.say(e.message()));
+        }
+    }
+
+    /// Anchors a first-class Compaction node beneath `anchor_id` and invokes `POST /api/sessions/:id/compact`.
+    pub fn compact_at(&mut self, anchor_id: &str) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else { return };
+        let now = self.now();
+        let summary = {
+            let tree = self.trees.entry(chat_id.clone()).or_insert_with(|| ConversationTree::new(&chat_id));
+            let turns = tree.nodes.get(anchor_id).map(|n| n.turn_index).unwrap_or(1);
+            format!("Compacted context through Turn {turns}")
+        };
+        let node_id = self.trees.get_mut(&chat_id).and_then(|t| t.add_compaction(anchor_id, summary, false, now));
+        if let Some(nid) = node_id {
+            let cid = chat_id.clone();
+            let nid_done = nid.clone();
+            let cid_done = chat_id.clone();
+            self.run_with(
+                move |c| c.compact_chat(&cid),
+                move |s, _, _| {
+                    if let Some(tree) = s.trees.get_mut(&cid_done)
+                        && let Some(node) = tree.nodes.get_mut(&nid_done)
+                        && let NodeKind::Compaction { server_synced, .. } = &mut node.kind
+                    {
+                        *server_synced = true;
+                    }
+                    s.say("Compaction node created");
+                },
+                |s, e, _| {
+                    if e.is_unauthorized() {
+                        s.fail(e);
+                    } else {
+                        // Local compaction branch remains usable in the Session Minimap even when server rejects (e.g. short chat).
+                        s.say("Created local compaction branch");
+                    }
+                },
+            );
+        }
+    }
+
+    /// Switches a branch point in the active chat's `ConversationTree` to a specific node ID.
+    pub fn focus_tree_node(&mut self, node_id: &str) {
+        if let Some(tree) = self.active_tree_mut() {
+            tree.select_node(node_id);
+        }
+    }
+
+    /// Switches to the previous (`-1`) or next (`+1`) sibling fork of `node_id`.
+    pub fn switch_fork_sibling(&mut self, node_id: &str, delta: isize) {
+        if let Some(tree) = self.active_tree_mut() {
+            tree.switch_sibling(node_id, delta);
         }
     }
 
@@ -698,19 +1151,19 @@ impl Pim {
 
     /// Sends a turn a form or button in a reply asked for.
     pub fn send_turn(&mut self, text: String) {
-        if let Target::Chat(id) = self.target.clone() {
+        if let Some(id) = self.active_chat_id().map(str::to_string) {
             self.post_message(id, text, uuid::Uuid::new_v4().to_string(), None, None);
         }
     }
 
     pub fn abort(&self) {
-        if let Target::Chat(id) = self.target.clone() {
+        if let Some(id) = self.active_chat_id().map(str::to_string) {
             self.run(move |c| c.abort(&id), |_, _, _| {});
         }
     }
 
     pub fn toggle_done(&mut self) {
-        let Target::Chat(id) = self.target.clone() else { return };
+        let Some(id) = self.active_chat_id().map(str::to_string) else { return };
         let done = self.session(&id).is_some_and(|s| s.done);
         self.run(move |c| if done { c.reopen(&id) } else { c.mark_done(&id) }, |_, _, _| {});
     }
@@ -795,7 +1248,37 @@ impl Pim {
         }
     }
 
-    // ---- files, outposts, coding ----
+    // ---- full-bleed Canvas, files, outposts, coding ----
+
+    /// Opens an inline OpenUI block from a chat message in full-bleed Canvas mode (collapsing chat to PiP).
+    pub fn open_ui_in_canvas(&mut self, key: &str, title: &str) {
+        self.ui.focus(key);
+        self.canvas.file = None;
+        self.canvas.inline_ui_key = Some(key.to_string());
+        self.canvas.inline_ui_title = Some(title.to_string());
+        self.tabs.active_tab_mut().canvas_open = true;
+        self.reply_mode = None;
+    }
+
+    pub fn close_canvas(&mut self) {
+        self.tabs.active_tab_mut().canvas_open = false;
+        self.canvas.inline_ui_key = None;
+        self.canvas.inline_ui_title = None;
+    }
+
+    pub fn toggle_canvas(&mut self) {
+        let open = !self.tabs.active_tab().canvas_open;
+        self.tabs.active_tab_mut().canvas_open = open;
+        if open {
+            self.reply_mode = None;
+            if self.canvas.entries.data.is_none() {
+                self.load_files();
+            }
+        } else {
+            self.canvas.inline_ui_key = None;
+            self.canvas.inline_ui_title = None;
+        }
+    }
 
     pub fn load_files(&mut self) {
         let dir = self.canvas.dir.clone();
@@ -832,7 +1315,10 @@ impl Pim {
         } else {
             FileKind2::Text
         };
-        self.canvas_open = true;
+        self.canvas.inline_ui_key = None;
+        self.canvas.inline_ui_title = None;
+        self.tabs.active_tab_mut().canvas_open = true;
+        self.reply_mode = None;
         self.canvas.file = Some(OpenFile {
             path: path.to_string(),
             kind,
@@ -845,7 +1331,6 @@ impl Pim {
             error: None,
         });
         if kind == FileKind2::Image {
-            // A picture is drawn, not read as text.
             if let Some(file) = self.canvas.file.as_mut() {
                 file.loading = false;
             }
@@ -928,6 +1413,9 @@ impl Pim {
         if let Some(file) = self.canvas.file.take() {
             self.ui.forget(&file.key());
         }
+        if self.active_page() == Some(PageKind::Files) {
+            self.tabs.active_tab_mut().canvas_open = false;
+        }
     }
 
     pub fn load_outposts(&mut self) {
@@ -962,7 +1450,75 @@ impl Pim {
         );
     }
 
-    // ---- desktop notifications ----
+    // ---- Customize (Global + Per-Agent) ----
+
+    fn agent_override_mut(&mut self, agent_id: &str) -> &mut AgentThemeOverride {
+        self.prefs.per_agent.entry(agent_id.to_string()).or_default()
+    }
+
+    pub fn set_appearance(&mut self, appearance: Appearance) {
+        match self.customize_scope.clone() {
+            CustomizeScope::Global => self.prefs.appearance = appearance,
+            CustomizeScope::Agent(id) => self.agent_override_mut(&id).appearance = Some(appearance),
+        }
+        self.save_prefs();
+    }
+
+    pub fn set_global_appearance(&mut self, appearance: Appearance) {
+        self.prefs.appearance = appearance;
+        self.save_prefs();
+    }
+
+    pub fn set_accent(&mut self, accent: AccentColor) {
+        match self.customize_scope.clone() {
+            CustomizeScope::Global => self.prefs.accent = accent,
+            CustomizeScope::Agent(id) => self.agent_override_mut(&id).accent = Some(accent),
+        }
+        self.save_prefs();
+    }
+
+    pub fn set_font(&mut self, font: FontChoice) {
+        match self.customize_scope.clone() {
+            CustomizeScope::Global => self.prefs.font = font,
+            CustomizeScope::Agent(id) => self.agent_override_mut(&id).font = Some(font),
+        }
+        self.save_prefs();
+    }
+
+    pub fn set_font_size(&mut self, font_size: FontSizeChoice) {
+        match self.customize_scope.clone() {
+            CustomizeScope::Global => self.prefs.font_size = font_size,
+            CustomizeScope::Agent(id) => self.agent_override_mut(&id).font_size = Some(font_size),
+        }
+        self.save_prefs();
+    }
+
+    pub fn set_wallpaper(&mut self, wallpaper: Wallpaper) {
+        if let Wallpaper::CustomImage(ref path) = wallpaper {
+            self.wallpaper_input.replace_text(path);
+        }
+        self.prefs.wallpaper = wallpaper;
+        self.save_prefs();
+    }
+
+    pub fn apply_custom_wallpaper(&mut self) {
+        let path = self.wallpaper_input.text.trim().to_string();
+        if path.is_empty() {
+            self.prefs.wallpaper = Wallpaper::DaylightMist;
+        } else {
+            self.prefs.wallpaper = Wallpaper::CustomImage(path.clone());
+            self.request_local_wallpaper(&path);
+        }
+        self.save_prefs();
+    }
+
+    pub fn reset_agent_customize(&mut self, agent_id: &str) {
+        self.prefs.per_agent.remove(agent_id);
+        self.prefs.prune_agent_overrides();
+        self.save_prefs();
+    }
+
+    // ---- desktop notifications & macOS keep-alive ----
 
     /// A notification, when the person wants them and is not looking at the window.
     pub fn alert(&self, title: &str, body: &str) {
@@ -1026,28 +1582,6 @@ impl Pim {
 
     pub fn set_notifications(&mut self, on: bool) {
         self.prefs.notifications = on;
-        self.save_prefs();
-    }
-
-    // ---- window ----
-
-    pub fn toggle_sidebar(&mut self) {
-        self.sidebar_open = !self.sidebar_open;
-        self.prefs.sidebar_open = self.sidebar_open;
-        self.save_prefs();
-    }
-
-    pub fn toggle_canvas(&mut self) {
-        self.canvas_open = !self.canvas_open;
-        self.prefs.canvas_open = self.canvas_open;
-        self.save_prefs();
-        if self.canvas_open && self.canvas.entries.data.is_none() {
-            self.load_files();
-        }
-    }
-
-    pub fn set_appearance(&mut self, appearance: Appearance) {
-        self.prefs.appearance = appearance;
         self.save_prefs();
     }
 }

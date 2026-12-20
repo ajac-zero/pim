@@ -1,29 +1,136 @@
-//! The composer: one rounded field at the bottom with the model and thinking pickers and the round send button.
+//! Balanced 50/50 Reply Mode right-hand Prompt Composer:
+//! - Quiet header (`Replying to <Agent> · Turn N` + `×` close)
+//! - Generous full-height multi-paragraph draft area from below the toolbar to the bottom edge
+//! - Optional attachment chips and inline attach picker
+//! - Compact bottom control bar: attach file/image, model & thinking-effort picker, queue/send cobalt up-arrow button.
 
-use rune::{El, col, el, row, spacer, text_input};
+use rune::{El, col, row, spacer, text, text_input};
 use rune_kit::{ControlSize, Kit, Select, SelectOption};
 
-use crate::state::{Menu, Pim, Target};
+use crate::state::{Menu, Pim};
+use crate::tabs::TabKind;
 use crate::theme::Tokens;
 use crate::widgets::*;
 
-pub fn composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
-    let name = s.current_agent().map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
-    let running = matches!(&s.target, Target::Chat(_)) && s.chat.as_ref().is_some_and(|c| c.running());
-    let has_text = !s.composer.text.trim().is_empty();
-    let input = text_input(&s.composer, font(BODY, 400.0))
+pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+    let agent_name = s.current_agent().map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
+    let running = s.active_chat_id().is_some() && s.chat.as_ref().is_some_and(|c| c.running());
+    let attachments = s.reply_mode.as_ref().map(|r| r.attachments.clone()).unwrap_or_default();
+    let has_text = !s.composer.text.trim().is_empty() || !attachments.is_empty();
+    let is_new_chat = matches!(s.tabs.active_tab().kind, TabKind::NewChat { .. });
+
+    let heading = match s.reply_mode.as_ref() {
+        Some(rm) if rm.target_node_id.is_some() => format!("Replying to {agent_name} · Turn {}", rm.target_turn),
+        _ => format!("New message to {agent_name}"),
+    };
+
+    let is_fork =
+        s.reply_mode.as_ref().and_then(|r| r.target_node_id.as_deref()).and_then(|tid| s.active_tree().map(|tr| tr.is_fork_target(tid))).unwrap_or(false);
+
+    let mut header = row()
+        .key("reply-header")
+        .w_full()
+        .h(46.0)
+        .px(20.0)
+        .gap(8.0)
+        .center_y()
+        .child(text(heading).key("reply-heading").font(t.meta_font(500.0)).color(t.muted_foreground));
+    if is_fork {
+        header = header.child(tag("New branch", t));
+    }
+    header = header.child(spacer()).child(icon_button("reply-close", &CLOSE, "Close Reply Mode", t, |s| s.exit_reply_mode()));
+
+    // Generous full-height multi-paragraph draft area.
+    let input = text_input(&s.composer, t.body_font(400.0))
         .key("composer")
-        .label(format!("Message {name}"))
-        .placeholder(format!("Message {name}"), t.muted_foreground)
+        .label(format!("Message {agent_name}"))
+        .placeholder(format!("Write a reply to {agent_name}…"), t.muted_foreground)
         .color(t.foreground)
         .w_full()
-        .min_h(24.0)
-        .max_h(190.0)
+        .grow(1.0)
+        .min_h(160.0)
         .on_edit(|s: &mut Pim| &mut s.composer)
         .on_submit(|s: &mut Pim, tx| s.send(tx));
 
-    let mut controls = row().w_full().h(34.0).gap(6.0).center_y();
-    if matches!(s.target, Target::NewChat) && s.agents.len() > 1 {
+    let mut draft_area = col().w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).gap(10.0).child(input);
+
+    // Optional attachment chips row.
+    if !attachments.is_empty() {
+        let mut chips = row().w_full().gap(6.0).center_y();
+        for (idx, path) in attachments.iter().enumerate() {
+            let short = path.rsplit('/').next().unwrap_or(path);
+            chips = chips.child(
+                row()
+                    .key(format!("reply-attachment-{idx}"))
+                    .h(26.0)
+                    .px(10.0)
+                    .radius(13.0)
+                    .gap(6.0)
+                    .center_y()
+                    .fill(t.secondary)
+                    .child(icon_el(&ATTACH, 12.0, t.muted_foreground))
+                    .child(text(short.to_string()).font(font(12.0, 500.0)).color(t.foreground))
+                    .child(
+                        row()
+                            .key(format!("reply-attachment-rm-{idx}"))
+                            .size(16.0, 16.0)
+                            .radius(8.0)
+                            .center()
+                            .role("button")
+                            .label("Remove attachment")
+                            .focusable(true)
+                            .child(icon_el(&CLOSE, 10.0, t.muted_foreground))
+                            .on_press(move |s: &mut Pim| s.remove_reply_attachment(idx)),
+                    ),
+            );
+        }
+        draft_area = draft_area.child(chips);
+    }
+
+    // Inline attach file/image path picker when toggled.
+    if let Some(rm) = &s.reply_mode
+        && rm.attaching
+    {
+        let attach_field = text_input(&rm.attach_input, t.meta_font(400.0))
+            .key("reply-attach-input")
+            .label("Attach workspace file or image path")
+            .placeholder("/workspace/notes.md or /workspace/photo.png", t.muted_foreground)
+            .color(t.foreground)
+            .grow(1.0)
+            .on_edit(|s: &mut Pim| &mut s.reply_mode.as_mut().expect("reply mode active").attach_input)
+            .on_submit(|s: &mut Pim, _| {
+                let p = s.reply_mode.as_ref().map(|r| r.attach_input.text.clone()).unwrap_or_default();
+                s.attach_to_reply(&p);
+            });
+        draft_area = draft_area.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(row().grow(1.0).h(32.0).px(10.0).radius(10.0).center_y().fill(t.surface).border(1.0, t.input).child(attach_field))
+                .child(
+                    pill("reply-attach-add", "Attach", t, |s| {
+                        let p = s.reply_mode.as_ref().map(|r| r.attach_input.text.clone()).unwrap_or_default();
+                        s.attach_to_reply(&p);
+                    })
+                    .h(32.0)
+                    .px(12.0),
+                ),
+        );
+    }
+
+    // Compact bottom control bar: attach file/image, agent (on new chat), model & thinking picker, cobalt send button.
+    let mut controls =
+        row().w_full().h(52.0).px(18.0).gap(8.0).center_y().fill(t.surface).child(icon_button("reply-attach", &ATTACH, "Attach file or image", t, |s| {
+            if let Some(rm) = s.reply_mode.as_mut() {
+                rm.attaching = !rm.attaching;
+                if rm.attaching {
+                    rm.attach_input.focused = true;
+                }
+            }
+        }));
+
+    if is_new_chat && s.agents.len() > 1 {
         let options: Vec<SelectOption> = s.agents.iter().map(|a| SelectOption::new(a.id.clone(), a.name.clone())).collect();
         let current = s.current_agent().map(|a| a.id.clone());
         controls = controls.child(
@@ -31,16 +138,17 @@ pub fn composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                 .current(current.as_deref())
                 .open(s.menu == Some(Menu::Agent))
                 .control_size(ControlSize::Large)
-                .on_toggle(|s: &mut Pim| s.menu = if s.menu == Some(Menu::Agent) { None } else { Some(Menu::Agent) })
+                .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Agent))
                 .on_close(|s: &mut Pim| s.menu = None)
                 .on_choose(|s: &mut Pim, id: &str, _| {
-                    s.new_chat_agent = Some(id.to_string());
+                    s.set_new_chat_agent(id.to_string());
                     s.menu = None;
                 })
                 .build(k, layer)
                 .label("Agent"),
         );
     }
+
     controls = controls.child(spacer());
 
     let model = s.effective_model();
@@ -54,7 +162,7 @@ pub fn composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                 .current(level.as_deref())
                 .open(s.menu == Some(Menu::Thinking))
                 .control_size(ControlSize::Large)
-                .on_toggle(|s: &mut Pim| s.menu = if s.menu == Some(Menu::Thinking) { None } else { Some(Menu::Thinking) })
+                .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Thinking))
                 .on_close(|s: &mut Pim| s.menu = None)
                 .on_choose(|s: &mut Pim, level: &str, _| {
                     s.pending_thinking = Some(level.to_string());
@@ -64,6 +172,7 @@ pub fn composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                 .label("Thinking level"),
         );
     }
+
     if !s.models.is_empty() {
         let options: Vec<SelectOption> = s.models.iter().map(|m| SelectOption::new(format!("{}|{}", m.provider, m.id), m.display_name().to_string())).collect();
         let current = model.as_ref().map(|m| format!("{}|{}", m.provider, m.id));
@@ -72,12 +181,11 @@ pub fn composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                 .current(current.as_deref())
                 .open(s.menu == Some(Menu::Model))
                 .control_size(ControlSize::Large)
-                .on_toggle(|s: &mut Pim| s.menu = if s.menu == Some(Menu::Model) { None } else { Some(Menu::Model) })
+                .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Model))
                 .on_close(|s: &mut Pim| s.menu = None)
                 .on_choose(|s: &mut Pim, id: &str, _| {
                     if let Some((provider, id)) = id.split_once('|') {
                         s.pending_model = Some(pim_client::model::ModelRef { provider: provider.into(), id: id.into() });
-                        // A model with no thinking choices has nothing to apply.
                         s.pending_thinking = None;
                     }
                     s.menu = None;
@@ -86,25 +194,26 @@ pub fn composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                 .label("Model"),
         );
     }
-    // Stop while the agent works and there is nothing to say; send otherwise.
+
     let stop = running && !has_text;
-    let (icon, fill, ink, label) = if stop {
+    let (ic, fill, ink, label) = if stop {
         (&STOP, t.primary, t.primary_foreground, "Stop")
     } else if has_text {
-        (&SEND, t.primary, t.primary_foreground, "Send")
+        (&SEND, t.primary, t.primary_foreground, if running { "Queue" } else { "Send" })
     } else {
-        (&SEND, t.muted, t.muted_foreground, "Send")
+        (&SEND, t.secondary, t.muted_foreground, "Send")
     };
+
     let mut send = row()
         .key("send")
-        .size(32.0, 32.0)
-        .radius(16.0)
+        .size(34.0, 34.0)
+        .radius(17.0)
         .center()
         .role("button")
         .label(label.to_string())
         .help(label.to_string())
         .fill(fill)
-        .child(icon_el(icon, 16.0, ink));
+        .child(icon_el(ic, 16.0, ink));
     if stop {
         send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim| s.abort());
     } else if has_text {
@@ -112,17 +221,15 @@ pub fn composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     controls = controls.child(send);
 
-    let frame = col()
+    col()
+        .key("reply-composer")
         .w_full()
-        .max_w(super::chat::MAX_WIDTH - 48.0)
-        .px(16.0)
-        .pt(12.0)
-        .pb(8.0)
-        .gap(6.0)
-        .radius(18.0)
-        .fill(t.background)
-        .border(1.0, t.input)
-        .child(input)
-        .child(controls);
-    col().w_full().px(24.0).pb(20.0).pt(8.0).items_center().child(frame).child(el().h(0.0))
+        .h_full()
+        .min_h(0.0)
+        .fill(t.surface)
+        .child(header)
+        .child(hairline_h(t))
+        .child(draft_area)
+        .child(hairline_h(t))
+        .child(controls)
 }

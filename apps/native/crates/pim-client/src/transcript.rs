@@ -269,8 +269,8 @@ pub enum Item {
         sources: Vec<ImageSource>,
         timestamp: i64,
     },
-    /// What Pim or another agent told the agent, shown as a muted line.
-    System { id: String, text: String },
+    /// What Pim or another agent told the agent, shown as a muted line (or compaction boundary).
+    System { id: String, text: String, compaction: bool },
     /// The agent's work before a message: shown as "Worked for 42s" once done, a growing list while it works.
     Activity { id: String, steps: Vec<Step>, running: bool, seconds: Option<i64> },
     Assistant {
@@ -281,6 +281,8 @@ pub enum Item {
         error: Option<String>,
         streaming: bool,
         timestamp: i64,
+        /// Optional dollar cost reported for this response.
+        cost_usd: Option<f64>,
     },
     /// A message waiting behind the run.
     Queued { id: i64, text: String },
@@ -432,7 +434,7 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                 }
                 match classify_user_text(&text) {
                     UserText::Person(text) => items.push(Item::User { id: message.id.clone(), text, images, sources, timestamp: message.timestamp }),
-                    UserText::Notice(text) => items.push(Item::System { id: message.id.clone(), text }),
+                    UserText::Notice(text) => items.push(Item::System { id: message.id.clone(), text, compaction: false }),
                     UserText::Hidden => {}
                 }
             }
@@ -441,7 +443,7 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                 let text = message.text();
                 let text = if message.compaction { "Earlier messages were summarized.".to_string() } else { text };
                 if !text.trim().is_empty() {
-                    items.push(Item::System { id: message.id.clone(), text });
+                    items.push(Item::System { id: message.id.clone(), text, compaction: message.compaction });
                 }
             }
             Role::Tool => {
@@ -467,6 +469,7 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                         error: message.error.clone(),
                         streaming,
                         timestamp: message.timestamp,
+                        cost_usd: message.cost_usd(),
                     });
                 }
             }
@@ -596,6 +599,8 @@ mod tests {
             steer_queued: false,
             partial: false,
             ui_state: None,
+            usage: None,
+            cost: None,
         }
     }
     fn text(t: &str) -> MessagePart {

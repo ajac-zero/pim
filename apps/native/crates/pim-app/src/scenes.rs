@@ -8,8 +8,10 @@ use pim_client::model::*;
 use pim_client::view::{ChatView, SidebarState};
 use serde_json::json;
 
-use crate::state::{FileKind2, Loadable, Nav, OpenFile, Phase, Pim, Target};
+use crate::state::{FileKind2, Loadable, OpenFile, Phase, Pim, Popover};
+use crate::tabs::{PageKind, TabStrip};
 use crate::theme::Appearance;
+use crate::tree::ConversationTree;
 
 pub const NOW: i64 = 1_797_700_000_000;
 
@@ -27,7 +29,7 @@ pub fn sidebar_json() -> serde_json::Value {
     json!({
         "sessions": [
             { "chatId": "c1", "title": "Plan the Lisbon trip", "busy": true, "unread": false, "updatedAt": minutes(1),
-              "summary": { "agent": agent("ag1", "Ada"), "done": false, "createdAt": minutes(60), "thinkingLevel": "high", "tags": ["work"] } },
+              "summary": { "agent": agent("ag1", "Ada"), "done": false, "createdAt": minutes(60), "thinkingLevel": "high", "tags": ["work"], "contextTokens": 42000 } },
             { "chatId": "c2", "title": "Quarterly numbers", "busy": false, "unread": true, "updatedAt": minutes(14),
               "summary": { "agent": agent("ag2", "Bo"), "done": false, "createdAt": minutes(300), "tags": ["ideas"] } },
             { "chatId": "c3", "title": "Fix the login redirect loop", "busy": false, "unread": false, "updatedAt": minutes(180),
@@ -68,7 +70,7 @@ name = FormControl("Traveller", Input("name", "Your name"))
 plan = FormControl("Style", Select("style", [SelectItem("relaxed", "Relaxed"), SelectItem("packed", "Packed")]))
 go = Buttons([Button("Plan it", Action([@ToAssistant("Plan my trip")]))])"#;
 
-/// A chat with reasoning steps, a Markdown reply, a ```ui block and an answer still being written.
+/// A chat with reasoning steps, a Markdown reply, a ```ui block, per-message cost, and optional streaming answer.
 pub fn chat(streaming: bool) -> ChatView {
     ChatView::from_page("c1", &serde_json::from_value(chat_json(streaming)).unwrap(), streaming)
 }
@@ -78,6 +80,8 @@ pub fn chat_json(streaming: bool) -> serde_json::Value {
     let reply = format!(
         "Here is a **three day** plan for Lisbon:\n\n1. Alfama and the castle\n2. Belém and the pastéis\n3. A day trip to Sintra\n\nTell me how you like to travel:\n\n```ui\n{FORM}\n```\n\nI can also `book` things later."
     );
+    let mut reply_msg = message("4", "assistant", json!([{ "type": "text", "text": reply }]), minutes(4));
+    reply_msg["cost"] = json!(0.03);
     let mut messages = vec![
         message("1", "user", json!([{ "type": "text", "text": "Can you plan three days in Lisbon for me?" }]), minutes(5)),
         message(
@@ -92,13 +96,11 @@ pub fn chat_json(streaming: bool) -> serde_json::Value {
             json!([{ "type": "tool-result", "id": "t1", "name": "web_search", "content": [{ "type": "text", "text": "ok" }], "error": false }]),
             minutes(5) + 9_000,
         ),
-        message("4", "assistant", json!([{ "type": "text", "text": reply }]), minutes(4)),
+        reply_msg,
         message("5", "user", json!([{ "type": "text", "text": "Great, keep it relaxed." }]), minutes(2)),
     ];
     if streaming {
         messages.push(message("6", "assistant", json!([{ "type": "tool-call", "id": "t2", "name": "shell", "arguments": { "command": "date" } }]), minutes(1)));
-    }
-    if streaming {
         let mut writing =
             message("7", "assistant", json!([{ "type": "text", "text": "Relaxed it is. Day one starts slowly with coffee in Alfama" }]), minutes(1));
         writing["partial"] = json!(true);
@@ -107,7 +109,7 @@ pub fn chat_json(streaming: bool) -> serde_json::Value {
     json!({ "messages": messages, "queue": [], "nextBefore": null, "liveCursor": "c:1:9" })
 }
 
-/// A signed-in window with some chats, as the scenes start from.
+/// A signed-in window landing on the Safari-inspired New Tab page.
 pub fn signed_in(s: &mut Pim) {
     s.phase = Phase::Ready;
     s.status = LiveStatus::Live;
@@ -116,17 +118,46 @@ pub fn signed_in(s: &mut Pim) {
     s.agents = agents();
     s.models = models();
     s.default_model = s.models.first().cloned();
-    s.new_chat_agent = Some("ag1".into());
     s.account = Some(Account { username: Some("ada".into()), owner_id: Some("o_1".into()), role: Some("admin".into()) });
     s.prefs.server = Some("https://pim.example.com".into());
+    s.tabs = TabStrip::new();
     s.now_ms = Some(NOW);
 }
 
 pub fn open_chat(s: &mut Pim, streaming: bool) {
     signed_in(s);
-    s.target = Target::Chat("c1".into());
-    s.chat = Some(Arc::new(chat(streaming)));
+    s.tabs.open_chat("c1");
+    let view = chat(streaming);
+    let mut tree = ConversationTree::new("c1");
+    tree.sync_from_chat(&view);
+    s.trees.insert("c1".into(), tree);
+    s.chat = Some(Arc::new(view));
+    s.session_context = Some(SessionContext {
+        tokens: 42_000,
+        window: 200_000,
+        compact_at: Some(180_000),
+        keep_recent: Some(20_000),
+        model: "claude-sonnet-5-5".into(),
+        provider: "own:gateway".into(),
+        input_price_per_m: Some(3.0),
+        last_call_at: None,
+    });
+    s.session_cost = Some(SessionCost { total: 0.03, cache_hit_ratio: Some(0.64), models: vec![], coding: vec![] });
     s.sync_ui_blocks();
+}
+
+pub fn forked_chat(s: &mut Pim) {
+    open_chat(s, false);
+    if let Some(tree) = s.trees.get_mut("c1") {
+        let fork_u = tree.add_reply_fork(Some("4"), "What if we focus on Sintra palaces and coastal trains?".into(), minutes(1));
+        tree.add_assistant_fork(
+            Some(&fork_u),
+            "We can dedicate Day 2 to Pena Palace, Quinta da Regaleira, and the evening train along the Cascais coast.".into(),
+            Some(0.02),
+            false,
+            minutes(1) + 5_000,
+        );
+    }
 }
 
 pub fn files() -> Vec<FileEntry> {
@@ -143,7 +174,7 @@ pub const NOTES: &str = "# Lisbon notes\n\nThings to **book** before the trip:\n
 
 pub fn canvas_notes(s: &mut Pim) {
     open_chat(s, false);
-    s.canvas_open = true;
+    s.tabs.active_tab_mut().canvas_open = true;
     s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
     s.canvas.file = Some(OpenFile {
         path: "/workspace/notes.md".into(),
@@ -160,7 +191,7 @@ pub fn canvas_notes(s: &mut Pim) {
 
 pub fn canvas_openui(s: &mut Pim) {
     open_chat(s, false);
-    s.canvas_open = true;
+    s.tabs.active_tab_mut().canvas_open = true;
     s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
     let file = OpenFile {
         path: "/workspace/trip.openui".into(),
@@ -187,7 +218,6 @@ pub fn outposts() -> Vec<Outpost> {
     .unwrap()
 }
 
-/// What the Outpost page shows of this computer, as the scenes start from it.
 pub fn outpost_snapshot(link: pim_outpost::LinkState, paused: bool, tasks: bool, gated: bool, screen_recording: bool) -> pim_outpost::Snapshot {
     use pim_outpost::control::{Availability, Entry, Status, TaskInfo};
     use pim_outpost::journal::{Receipt, ReceiptState};
@@ -315,11 +345,10 @@ pub fn memories() -> Vec<MemoryEntry> {
     .unwrap()
 }
 
-/// A coding thread open: what it is, what it changed, how its checks went, and what it said.
 pub fn coding_thread(s: &mut Pim) {
     use crate::hub::loaded;
     signed_in(s);
-    s.nav = Nav::Coding;
+    s.tabs.open_page(PageKind::Coding);
     s.coding = loaded(threads());
     s.coding_ui.selected = Some("t1".into());
     s.coding_ui.detail = loaded(
@@ -341,16 +370,56 @@ pub fn coding_thread(s: &mut Pim) {
     );
 }
 
-pub fn light(s: &mut Pim) {
-    s.prefs.appearance = Appearance::Light;
+pub fn dark(s: &mut Pim) {
+    s.prefs.appearance = Appearance::Dark;
 }
 
-/// A named starting state.
 type Scene = (&'static str, fn(&mut Pim));
 
 pub const SCENES: &[Scene] = &[
+    ("new-tab", signed_in),
+    ("new-tab-dark", |s| {
+        signed_in(s);
+        dark(s);
+    }),
+    ("chat", |s| open_chat(s, false)),
+    ("chat-dark", |s| {
+        open_chat(s, false);
+        dark(s);
+    }),
+    ("reply-mode", |s| {
+        open_chat(s, false);
+        s.enter_reply_mode(Some("4".into()), Some(1));
+    }),
+    ("forked-chat", forked_chat),
+    ("minimap", |s| {
+        forked_chat(s);
+        s.popover = Some(Popover::Minimap);
+    }),
+    ("customize", |s| {
+        open_chat(s, false);
+        s.popover = Some(Popover::Customize);
+    }),
+    ("outpost-popover", |s| {
+        open_chat(s, false);
+        s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
+        s.outpost.snap = Some(outpost_snapshot(pim_outpost::LinkState::Online, false, true, true, true));
+        s.popover = Some(Popover::Outposts);
+    }),
+    ("streaming", |s| open_chat(s, true)),
+    ("new-chat", |s| {
+        signed_in(s);
+        s.new_chat(None);
+    }),
+    ("canvas-notes", canvas_notes),
+    ("canvas-openui", canvas_openui),
     ("approvals", |s| {
         open_chat(s, false);
+        s.approvals = crate::hub::loaded(approvals());
+    }),
+    ("approvals-page", |s| {
+        signed_in(s);
+        s.tabs.open_page(PageKind::Approvals);
         s.approvals = crate::hub::loaded(approvals());
     }),
     ("palette", |s| {
@@ -358,20 +427,15 @@ pub const SCENES: &[Scene] = &[
         s.open_palette();
         s.palette.as_mut().unwrap().input.replace_text("p");
     }),
-    ("palette-light", |s| {
-        open_chat(s, false);
-        light(s);
-        s.open_palette();
-    }),
     ("coding-thread", coding_thread),
     ("agents", |s| {
         signed_in(s);
-        s.nav = Nav::Agents;
+        s.tabs.open_page(PageKind::Agents);
         s.edit_agent(Some("ag1"));
     }),
     ("triggers", |s| {
         signed_in(s);
-        s.nav = Nav::Triggers;
+        s.tabs.open_page(PageKind::Triggers);
         s.triggers.list = crate::hub::loaded(triggers());
         s.triggers.selected = Some("t1".into());
         s.triggers.runs.insert(
@@ -381,7 +445,7 @@ pub const SCENES: &[Scene] = &[
     }),
     ("memory", |s| {
         signed_in(s);
-        s.nav = Nav::Memory;
+        s.tabs.open_page(PageKind::Memory);
         s.memory.summary = crate::hub::loaded(MemorySummary {
             count: 2,
             scopes: vec![
@@ -393,86 +457,38 @@ pub const SCENES: &[Scene] = &[
     }),
     ("notifications", |s| {
         signed_in(s);
-        s.nav = Nav::Notifications;
+        s.tabs.open_page(PageKind::Notifications);
         s.notifications = crate::hub::loaded(notifications());
     }),
     ("auth", |s| s.phase = Phase::SignedOut),
-    ("auth-error", |s| {
+    ("auth-dark", |s| {
         s.phase = Phase::SignedOut;
-        s.auth.error = Some("Pim did not accept this token. Make a new one in Settings → Account and connect again.".into());
-        s.auth.server.replace_text("https://pim.example.com");
-    }),
-    ("auth-light", |s| {
-        s.phase = Phase::SignedOut;
-        light(s);
-    }),
-    ("empty", signed_in),
-    ("chat", |s| open_chat(s, false)),
-    ("chat-light", |s| {
-        open_chat(s, false);
-        light(s);
-    }),
-    ("streaming", |s| open_chat(s, true)),
-    ("new-chat", |s| {
-        signed_in(s);
-        s.new_chat(None);
-    }),
-    ("canvas-notes", canvas_notes),
-    ("canvas-openui", canvas_openui),
-    ("canvas-files", |s| {
-        open_chat(s, false);
-        s.canvas_open = true;
-        s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
+        dark(s);
     }),
     ("files", |s| {
         signed_in(s);
-        s.nav = Nav::Files;
+        s.tabs.open_page(PageKind::Files);
         s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
-    }),
-    ("outposts", |s| {
-        signed_in(s);
-        s.nav = Nav::Outpost;
-        s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
-        let mut snap = outpost_snapshot(pim_outpost::LinkState::NotPaired, false, false, false, true);
-        snap.paired = None;
-        s.outpost.snap = Some(snap);
     }),
     ("outpost-online", |s| {
         signed_in(s);
-        s.nav = Nav::Outpost;
+        s.tabs.open_page(PageKind::Outpost);
         s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
         s.outpost.snap = Some(outpost_snapshot(pim_outpost::LinkState::Online, false, true, true, true));
     }),
-    ("outpost-paused", |s| {
-        signed_in(s);
-        s.nav = Nav::Outpost;
-        s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
-        s.outpost.snap = Some(outpost_snapshot(pim_outpost::LinkState::Online, true, false, true, false));
-    }),
-    ("outpost-light", |s| {
-        signed_in(s);
-        s.nav = Nav::Outpost;
-        light(s);
-        s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
-        s.outpost.snap = Some(outpost_snapshot(pim_outpost::LinkState::Online, false, true, true, false));
-    }),
     ("coding", |s| {
         signed_in(s);
-        s.nav = Nav::Coding;
+        s.tabs.open_page(PageKind::Coding);
         s.coding = Loadable { data: Some(threads()), loading: false, error: None };
     }),
     ("settings", |s| {
         signed_in(s);
-        s.nav = Nav::Settings;
+        s.tabs.open_page(PageKind::Settings);
     }),
-    ("settings-light", |s| {
+    ("settings-dark", |s| {
         signed_in(s);
-        s.nav = Nav::Settings;
-        light(s);
-    }),
-    ("sidebar-collapsed", |s| {
-        open_chat(s, false);
-        s.sidebar_open = false;
+        s.tabs.open_page(PageKind::Settings);
+        dark(s);
     }),
     ("offline", |s| {
         open_chat(s, false);
@@ -480,3 +496,10 @@ pub const SCENES: &[Scene] = &[
         s.socket_up = false;
     }),
 ];
+
+/// Helper used by tests that want to jump straight to a page tab.
+#[cfg(test)]
+pub fn open_page(s: &mut Pim, page: PageKind) {
+    signed_in(s);
+    s.tabs = TabStrip::with_initial(crate::tabs::TabKind::Page(page));
+}

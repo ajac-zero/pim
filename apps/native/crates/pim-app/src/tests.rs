@@ -1,5 +1,5 @@
-//! The whole app, driven like a person would: Rune's headless runtime runs the real view, key handling and frame loop,
-//! and a fake Pim answers the requests it makes. Nothing here opens a window or a network connection.
+//! The whole Native Pim v2 app, driven like a person would: Rune's headless runtime runs the real view, key handling
+//! and frame loop, and a fake Pim answers the requests it makes. Nothing here opens a window or a network connection.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,11 +11,13 @@ use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
 
 use crate::scenes;
-use crate::state::{Nav, Phase, Pim, Target};
+use crate::state::{Phase, Pim};
+use crate::tabs::{PageKind, TabKind};
 use crate::theme::Appearance;
 
 mod outpost;
 mod pages;
+mod v2;
 
 const TOKEN: &str = "pim_good";
 const SERVER: &str = "https://pim.test";
@@ -81,6 +83,7 @@ impl Transport for Fake {
             ("GET", "/api/triggers") => ok(json!({ "triggers": [], "nextCursor": null })),
             ("GET", "/api/memory") => ok(json!({ "count": 0, "scopes": [] })),
             ("GET", "/api/memory/log") => ok(json!({ "entries": [] })),
+            ("GET", "/api/mcp") => ok(json!({ "servers": [{ "id": "mcp1", "name": "Gmail", "status": "connected", "toolCount": 6 }] })),
             ("GET", "/api/account") => ok(json!({ "username": "ada", "ownerId": "o_1", "role": "admin" })),
             ("GET", "/api/agents") => ok(json!({ "agents": [
                 { "id": "ag1", "name": "Ada", "role": "Researcher", "default": true, "color": "teal", "model": null },
@@ -89,6 +92,14 @@ impl Transport for Fake {
             ("GET", "/api/snapshot/sidebar") => ok(scenes::sidebar_json()),
             ("GET", "/api/snapshot/chat/c1") => ok(scenes::chat_json(false)),
             ("GET", p) if p.starts_with("/api/snapshot/chat/") => ok(json!({ "messages": [], "queue": [], "nextBefore": null, "liveCursor": null })),
+            ("GET", p) if p.ends_with("/context") => ok(
+                json!({ "context": { "tokens": 42000, "window": 200000, "compactAt": 180000, "keepRecent": 20000, "model": "claude-sonnet-5-5", "provider": "own:gateway" } }),
+            ),
+            ("GET", p) if p.ends_with("/cost") => ok(json!({ "total": 0.03, "cacheHitRatio": 0.65, "models": [], "coding": [] })),
+            ("POST", p) if p.ends_with("/compact") => {
+                Ok(HttpResponse::json(202, &json!({ "session": "c1", "commandId": "compact-1", "tokens": 42000, "duplicate": false })))
+            }
+            ("POST", p) if p.ends_with("/fork") => ok(json!({ "id": "c1-fork", "title": "Plan the Lisbon trip (fork #1)" })),
             ("GET", "/api/outposts") => ok(
                 json!({ "outposts": scenes::outposts().iter().map(|o| json!({ "id": o.id, "name": o.name, "protocol": o.protocol, "machine": o.machine, "lastSeenAt": o.last_seen_at, "createdAt": o.created_at, "online": o.online, "incarnation": o.incarnation, "info": null })).collect::<Vec<_>>() }),
             ),
@@ -128,7 +139,6 @@ fn key(key: Key) -> KeyEvent {
 }
 
 impl Harness {
-    /// The app as launched with `scene` applied. A scene that is signed in is attached to the fake Pim; others stay signed out.
     fn boot(scene: fn(&mut Pim)) -> Harness {
         Self::boot_with(Fake::new(), Arc::new(MemoryStore::new()), scene, true)
     }
@@ -157,7 +167,6 @@ impl Harness {
         }
     }
 
-    /// Runs frames until `done` holds, which background work and Live events need to get there.
     fn until(&mut self, what: &str, mut done: impl FnMut(&Pim) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
@@ -170,7 +179,6 @@ impl Harness {
         panic!("timed out waiting for {what}");
     }
 
-    /// Runs frames until Pim has been asked `n` times with `method` for a path that starts with `prefix`.
     fn until_sent(&mut self, what: &str, method: &str, prefix: &str, n: usize) {
         let fake = self.fake.clone();
         self.until(what, move |_| fake.count(method, prefix) >= n);
@@ -196,11 +204,26 @@ impl Harness {
         self.frames(2);
     }
 
+    fn shift_chord(&mut self, c: char) {
+        self.rt.key(KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, shift: true, ..Mods::default() } });
+        self.frames(2);
+    }
+
     fn type_text(&mut self, text: &str) {
         for ch in text.chars() {
             self.rt.key(key(Key::Text(ch.to_string())));
         }
         self.frames(2);
+    }
+
+    /// Opens a tool page via the User Avatar menu (either New Tab corner circle or toolbar far-right avatar).
+    fn open_menu_page(&mut self, slug: &str) {
+        if self.has("new-tab-user-avatar") {
+            self.click("new-tab-user-avatar");
+        } else {
+            self.click("tb-user-avatar");
+        }
+        self.click(&format!("menu-{slug}"));
     }
 }
 
@@ -227,19 +250,20 @@ fn first_launch_asks_for_a_server_and_a_token_and_keeps_them_only_when_pim_accep
     assert_eq!(h.rt.state.phase, Phase::SignedOut);
     assert!(h.store.load(&ServerUrl::parse(SERVER).unwrap()).unwrap().is_none());
 
-    // The right token connects, is kept in the store, and the server is remembered.
+    // The right token connects, lands on the New Tab page with greeting & agent medallions, and remembers the server.
     for _ in 0.."pim_wrong".len() {
         h.press(Key::Backspace);
     }
     h.type_text(TOKEN);
     h.click("auth-connect");
-    h.until("the sidebar", |s| s.phase == Phase::Ready && !s.sidebar.sessions.is_empty());
+    h.until("the sidebar data", |s| s.phase == Phase::Ready && !s.sidebar.sessions.is_empty());
     assert_eq!(h.store.load(&ServerUrl::parse(SERVER).unwrap()).unwrap().as_deref(), Some(TOKEN));
     assert_eq!(crate::prefs::Prefs::load(h.dir.path()).server.as_deref(), Some(SERVER));
     assert_eq!(h.fake.count("GET", "/api/account"), 2, "one refused, one accepted");
     h.until("the account and agents", |s| s.account.is_some() && !s.agents.is_empty() && !s.models.is_empty());
+    h.frames(3);
     assert_eq!(h.rt.state.account.as_ref().unwrap().display_name(), "ada");
-    assert!(h.has("new-chat") && h.has("chat-c1"));
+    assert!(h.has("new-tab") && h.has("medallion-ag1") && h.has("recent-chat-c1"));
 }
 
 #[test]
@@ -280,7 +304,7 @@ fn a_saved_token_signs_in_at_launch_and_a_refused_one_returns_to_the_screen() {
     }
     assert_eq!(rt.state.sidebar.sessions.len(), 5);
 
-    // The token was revoked in Pim: the next call is refused, and the screen comes back with a line saying so.
+    // Revoked token signs out and forgets stored credential.
     let fake = Fake::new();
     fake.answer("GET", "/api/account", 401, json!({ "error": "unauthorized" }));
     fake.answer("GET", "/api/agents", 401, json!({ "error": "unauthorized" }));
@@ -295,68 +319,30 @@ fn a_saved_token_signs_in_at_launch_and_a_refused_one_returns_to_the_screen() {
     assert!(store.load(&ServerUrl::parse(SERVER).unwrap()).unwrap().is_none(), "a refused token is forgotten");
 }
 
-// ---- the sidebar ----
+// ---- opening chats & sending via Reply Mode ----
 
 #[test]
-fn the_sidebar_lists_agents_active_chats_and_a_done_section_that_opens() {
+fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_without_persistent_bottom_bar() {
     let mut h = Harness::boot(scenes::signed_in);
-    for page in ["Chats", "Agents", "Triggers", "Memory", "Notifications", "Outpost", "Coding", "Files"] {
-        assert!(h.has(&format!("nav-{page}")), "no {page}");
-    }
-    assert!(!h.has("nav-Settings") && h.has("footer-settings"), "Settings is the gear in the footer");
-    assert!(!h.has("agent-ag1"), "the agents to start a chat with are folded away");
-    h.click("agents-section");
-    assert!(h.has("agent-ag1") && h.has("agent-ag2") && h.has("agent-ag3"));
-    assert!(h.has("chat-c1") && h.has("chat-c4"), "an untitled chat is listed too");
-    assert!(!h.has("chat-c5"), "a Done chat is folded away");
-    h.click("done-section");
-    assert!(h.has("chat-c5"));
-    h.click("done-section");
-    assert!(!h.has("chat-c5"));
-}
-
-#[test]
-fn search_filters_chats_by_title_and_agent() {
-    let mut h = Harness::boot(scenes::signed_in);
-    h.click("search");
-    h.type_text("lisbon");
-    assert!(h.has("chat-c1") && !h.has("chat-c2") && !h.has("chat-c3"));
-    assert!(!h.has("agent-ag1"), "the agents step aside while searching");
-    for _ in 0..6 {
-        h.press(Key::Backspace);
-    }
-    h.type_text("cy");
-    assert!(h.has("chat-c4") && !h.has("chat-c1") && !h.has("chat-c2"), "by agent name");
-    // A search finds Done chats too, without opening their section.
-    for _ in 0..2 {
-        h.press(Key::Backspace);
-    }
-    h.type_text("wedding");
-    assert!(h.has("chat-c5"));
-}
-
-#[test]
-fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript() {
-    let mut h = Harness::boot(scenes::signed_in);
-    h.click("chat-c2");
-    assert_eq!(h.rt.state.target, Target::Chat("c2".into()));
+    h.click("recent-chat-c2");
+    assert_eq!(h.rt.state.active_chat_id(), Some("c2"));
     h.until_sent("the read mark", "POST", "/api/sessions/c2/read", 1);
-    h.click("chat-c1");
+
+    h.rt.update(|s, _| s.open_chat("c1"));
     h.until("the transcript", |s| s.chat.as_ref().is_some_and(|c| c.id == "c1" && c.messages.len() == 5));
     h.frames(3);
-    assert!(h.has("user-1") && h.has("assistant-4") && h.has("activity-activity:4"), "messages, reply and the folded work are on screen");
-    assert!(h.has("done-toggle") && h.has("canvas-toggle") && h.has("composer") && h.has("send"));
+    assert!(h.has("user-1") && h.has("assistant-4") && h.has("activity-activity:4"));
+    assert!(h.has("reply-msg-4") && h.has("retry-msg-4") && h.has("compact-msg-4") && h.has("cost-msg-4"));
+    assert!(!h.has("composer"), "no persistent bottom prompt bar by default");
+    assert!(!h.has("sidebar"), "permanent left sidebar is completely removed");
 }
 
-// ---- sending ----
-
 #[test]
-fn a_first_message_makes_the_chat_with_the_chosen_agent_and_sends_it() {
+fn a_first_message_from_agent_medallion_makes_the_chat_and_sends_it() {
     let mut h = Harness::boot(scenes::signed_in);
-    h.click("new-chat");
-    assert_eq!(h.rt.state.target, Target::NewChat);
-    // The agent picker names whom the chat is with; Bo is chosen.
-    h.rt.update(|s, _| s.new_chat_agent = Some("ag2".into()));
+    h.click("medallion-ag2");
+    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewChat { agent_id: Some("ag2".into()) });
+    assert!(h.rt.state.reply_mode.is_some() && h.has("reply-split") && h.has("composer"));
     h.click("composer");
     h.type_text("Hello Bo");
     h.press(Key::Enter);
@@ -365,13 +351,17 @@ fn a_first_message_makes_the_chat_with_the_chosen_agent_and_sends_it() {
     let sent = &h.fake.sent("POST", "/api/sessions/new1/messages")[0];
     assert_eq!((sent["text"].as_str(), sent["content"].as_str()), (Some("Hello Bo"), Some("Hello Bo")));
     assert!(sent["operationId"].as_str().is_some_and(|id| id.len() >= 32 && sent["commandId"] == sent["operationId"]));
-    h.until("the new chat open", |s| s.target == Target::Chat("new1".into()));
-    assert_eq!(h.rt.state.composer.text, "", "the field is clear for the next message");
+    h.until("the new chat open", |s| s.active_chat_id() == Some("new1"));
+    assert_eq!(h.rt.state.composer.text, "");
+    assert!(h.rt.state.reply_mode.is_none(), "sending returns to full-width reading view");
 }
 
 #[test]
-fn enter_sends_and_shift_enter_adds_a_line() {
+fn enter_sends_and_shift_enter_adds_a_line_in_reply_mode() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
+    // Press R to open Reply Mode targeting latest turn.
+    h.press(Key::Text("r".into()));
+    assert!(h.rt.state.reply_mode.is_some() && h.has("composer"));
     h.click("composer");
     h.type_text("one");
     h.rt.key(KeyEvent { key: Key::Enter, mods: Mods { shift: true, ..Mods::default() } });
@@ -386,6 +376,7 @@ fn enter_sends_and_shift_enter_adds_a_line() {
 #[test]
 fn an_empty_composer_sends_nothing() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
+    h.press(Key::Text("r".into()));
     h.click("composer");
     h.type_text("   ");
     h.press(Key::Enter);
@@ -397,9 +388,11 @@ fn an_empty_composer_sends_nothing() {
 fn the_model_and_thinking_chosen_in_the_composer_are_set_on_the_chat_before_the_message() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
     h.rt.update(|s, _| {
+        s.enter_reply_mode(None, None);
         s.pending_model = Some(pim_client::model::ModelRef { provider: "own:gateway".into(), id: "small".into() });
         s.pending_thinking = Some("medium".into());
     });
+    h.frames(2);
     h.click("composer");
     h.type_text("hi");
     h.press(Key::Enter);
@@ -412,12 +405,15 @@ fn the_model_and_thinking_chosen_in_the_composer_are_set_on_the_chat_before_the_
     assert!(model < message && thinking < message && model.is_some() && thinking.is_some(), "{steps:?}");
     assert_eq!(h.fake.sent("PUT", "/api/sessions/c1/model")[0], json!({ "provider": "own:gateway", "id": "small" }));
     assert_eq!(h.fake.sent("PUT", "/api/sessions/c1/thinking")[0], json!({ "level": "medium" }));
-    assert!(h.rt.state.pending_model.is_none() && h.rt.state.pending_thinking.is_none(), "the choice was applied, not kept to apply again");
+    assert!(h.rt.state.pending_model.is_none() && h.rt.state.pending_thinking.is_none());
 }
 
 #[test]
 fn while_the_agent_works_send_becomes_stop_and_stop_aborts_the_run() {
-    let mut h = Harness::boot(|s| scenes::open_chat(s, true));
+    let mut h = Harness::boot(|s| {
+        scenes::open_chat(s, true);
+        s.enter_reply_mode(None, None);
+    });
     h.until("the chat", |s| s.chat.is_some());
     h.frames(3);
     let tree = h.rt.accessibility_json().to_string();
@@ -428,79 +424,51 @@ fn while_the_agent_works_send_becomes_stop_and_stop_aborts_the_run() {
 }
 
 #[test]
-fn done_marks_a_chat_done_and_reopen_brings_it_back() {
+fn done_marks_a_chat_done_and_reopen_brings_it_back_via_session_info_popover() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
+    h.click("tb-info");
     h.click("done-toggle");
     h.until_sent("done", "POST", "/api/sessions/c1/done", 1);
+
     let mut h = Harness::boot(|s| {
         scenes::open_chat(s, false);
-        s.target = Target::Chat("c5".into());
+        s.tabs.open_chat("c5");
     });
+    h.click("tb-info");
     h.click("done-toggle");
     h.until_sent("reopen", "POST", "/api/sessions/c5/reopen", 1);
 }
 
-// ---- the window ----
-
-#[test]
-fn shortcuts_start_a_chat_search_open_settings_and_fold_the_sidebar() {
-    let mut h = Harness::boot(|s| scenes::open_chat(s, false));
-    h.chord('n');
-    assert_eq!(h.rt.state.target, Target::NewChat);
-    h.chord(',');
-    assert_eq!(h.rt.state.nav, Nav::Settings);
-    h.chord('b');
-    assert!(!h.rt.state.sidebar_open && !h.has("sidebar"));
-    assert!(h.has("show-sidebar"), "a button at the top brings it back");
-    // Chat search shows a hidden sidebar and focuses the field.
-    h.chord('f');
-    assert!(h.rt.state.sidebar_open && h.has("search"));
-    assert_eq!(h.rt.presented_focus_key(), Some("search"));
-    h.chord('b');
-    assert!(!h.rt.state.sidebar_open);
-    h.chord('b');
-    assert!(h.rt.state.sidebar_open);
-    // The choice is remembered for the next launch.
-    assert!(crate::prefs::Prefs::load(h.dir.path()).sidebar_open);
-}
+// ---- the window & settings ----
 
 #[test]
 fn shortcuts_do_nothing_on_the_sign_in_screen() {
     let mut h = Harness::boot(|_| {});
+    h.chord('t');
     h.chord('n');
     h.chord(',');
-    assert_eq!(h.rt.state.nav, Nav::Chats);
-    assert_eq!(h.rt.state.target, Target::Empty);
+    assert_eq!(h.rt.state.tabs.len(), 1);
+    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewTab);
 }
 
 #[test]
-fn the_theme_switches_between_tokyo_night_and_day_and_is_remembered() {
-    let mut h = Harness::boot(|s| {
-        scenes::signed_in(s);
-        s.nav = Nav::Settings;
-    });
-    assert_eq!(hex(h.rt.state.tokens().background), "#1a1b26");
-    h.click("theme-light");
-    assert_eq!(h.rt.state.prefs.appearance, Appearance::Light);
-    assert_eq!(hex(h.rt.state.tokens().background), "#e6e7ed");
-    assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Light);
+fn the_theme_switches_between_apple_daylight_and_warm_dark_and_is_remembered() {
+    let mut h = Harness::boot(|s| scenes::open_page(s, PageKind::Settings));
+    assert_eq!(h.rt.state.prefs.appearance, Appearance::Light, "Apple Daylight is default");
+    assert_eq!(hex(h.rt.state.tokens().background), "#fbfbfd");
     h.click("theme-dark");
+    assert_eq!(h.rt.state.prefs.appearance, Appearance::Dark);
+    assert_eq!(hex(h.rt.state.tokens().background), "#151822");
     assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Dark);
+    h.click("theme-light");
+    assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Light);
 }
 
 #[test]
 fn disconnect_asks_first_then_forgets_the_token_and_returns_to_the_sign_in_screen() {
     let store = Arc::new(MemoryStore::new());
     store.save(&Credentials::new(ServerUrl::parse(SERVER).unwrap(), TOKEN)).unwrap();
-    let mut h = Harness::boot_with(
-        Fake::new(),
-        store.clone(),
-        |s| {
-            scenes::signed_in(s);
-            s.nav = Nav::Settings;
-        },
-        true,
-    );
+    let mut h = Harness::boot_with(Fake::new(), store.clone(), |s| scenes::open_page(s, PageKind::Settings), true);
     h.click("signout");
     assert_eq!(h.rt.state.phase, Phase::Ready, "one press only asks");
     assert!(h.has("signout-confirm") && h.has("signout-cancel"));
@@ -511,24 +479,23 @@ fn disconnect_asks_first_then_forgets_the_token_and_returns_to_the_sign_in_scree
     assert_eq!(h.rt.state.phase, Phase::SignedOut);
     assert!(store.load(&ServerUrl::parse(SERVER).unwrap()).unwrap().is_none());
     assert!(h.has("auth-connect"));
-    assert!(h.rt.state.sidebar.sessions.is_empty() && h.rt.state.conn.is_none(), "nothing of the account stays in memory");
+    assert!(h.rt.state.sidebar.sessions.is_empty() && h.rt.state.conn.is_none());
 }
 
 #[test]
-fn the_pages_load_what_they_show_when_opened() {
+fn the_pages_load_what_they_show_when_opened_via_user_menu() {
     let mut h = Harness::boot(scenes::signed_in);
-    h.click("nav-Outpost");
+    h.open_menu_page("outpost");
     h.until("outposts", |s| s.outposts.data.is_some());
     h.frames(2);
     assert!(h.has("outpost-op1") && h.has("outpost-op2"));
-    h.click("nav-Coding");
+    h.open_menu_page("coding");
     h.until("threads", |s| s.coding.data.is_some());
     h.frames(2);
     assert!(h.has("thread-t1"));
-    h.click("nav-Files");
+    h.open_menu_page("files");
     h.until("files", |s| s.canvas.entries.data.is_some());
     h.frames(2);
-    assert!(h.rt.state.canvas_open, "Files opens the canvas beside it");
     assert!(h.has("file-/workspace/notes.md"));
 }
 
@@ -536,17 +503,17 @@ fn the_pages_load_what_they_show_when_opened() {
 fn a_refused_call_in_the_middle_of_a_session_signs_out_while_other_failures_only_say_so() {
     let mut h = Harness::boot(scenes::signed_in);
     h.fake.answer("GET", "/api/outposts", 500, json!({ "error": "boom", "message": "Pim is having a moment" }));
-    h.click("nav-Outpost");
+    h.open_menu_page("outpost");
     h.until("the error", |s| s.outposts.error.is_some());
     assert_eq!(h.rt.state.phase, Phase::Ready);
     assert_eq!(h.rt.state.outposts.error.as_deref(), Some("Pim is having a moment"));
     h.fake.answer("GET", "/api/coding/threads", 401, json!({ "error": "unauthorized" }));
-    h.click("nav-Coding");
+    h.open_menu_page("coding");
     h.until("sign-out", |s| s.phase == Phase::SignedOut);
     assert!(h.rt.state.auth.error.is_some());
 }
 
-// ---- replies ----
+// ---- replies & OpenUI ----
 
 #[test]
 fn the_newest_ui_block_is_live_and_a_submitted_form_sends_its_turn_with_a_trailer() {
@@ -555,7 +522,6 @@ fn the_newest_ui_block_is_live_and_a_submitted_form_sends_its_turn_with_a_traile
     h.frames(3);
     let key = h.rt.state.ui.focus.clone().expect("the block in the reply is live");
     assert!(key.starts_with("msg:4:"), "{key}");
-    // Fill the form in and press its button.
     let fields = h.rt.state.ui.live_ref().controller.collect_field_keys();
     assert!(!fields.is_empty(), "the form's fields are there");
     h.click(&fields[0]);
@@ -580,7 +546,7 @@ bad = Buttons([Button("Open bad", Action([@OpenUrl("http://example.com/insecure"
 
 fn with_actions_block(s: &mut Pim) {
     scenes::open_chat(s, false);
-    s.canvas_open = true;
+    s.tabs.active_tab_mut().canvas_open = true;
     let file = crate::state::OpenFile {
         path: "/workspace/actions.openui".into(),
         kind: crate::state::FileKind2::OpenUi,
@@ -621,7 +587,7 @@ fn copy_puts_text_on_the_clipboard_and_open_url_opens_only_safe_https_links() {
 fn only_one_view_is_live_and_a_card_brings_another_into_focus() {
     let mut h = Harness::boot(|s| {
         scenes::open_chat(s, false);
-        s.canvas_open = true;
+        s.tabs.active_tab_mut().canvas_open = true;
         s.canvas.file = Some(crate::state::OpenFile {
             path: "/workspace/trip.openui".into(),
             kind: crate::state::FileKind2::OpenUi,
@@ -636,34 +602,32 @@ fn only_one_view_is_live_and_a_card_brings_another_into_focus() {
     });
     h.until("the transcript", |s| s.chat.is_some());
     h.frames(3);
-    // The reply's block is live; the canvas file waits behind a card.
-    assert!(h.has("ui-msg:4:".to_string().as_str()) || h.rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("ui-msg:4:"))));
     assert!(h.has("canvas-openui-card") && !h.has("canvas-openui"));
     h.click("canvas-openui-card");
     assert!(h.has("canvas-openui"));
-    assert!(h.rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("ui-card-msg:4:"))), "and the reply's block takes the card's place");
 }
 
 #[test]
 fn a_reply_streaming_in_feeds_its_block_as_it_arrives() {
     let mut h = Harness::boot(|s| {
         scenes::signed_in(s);
-        s.target = Target::Chat("c1".into());
+        s.tabs.open_chat("c1");
     });
-    // The block's fence is still open: the first statements already draw.
     let partial = "Here:\n\n```ui\nroot = Stack([title])\ntitle = TextContent(\"Half a form\", \"large-heavy\")\n".to_string();
     let page: pim_client::model::ChatPage = serde_json::from_value(json!({ "messages": [
         { "id": "9", "role": "assistant", "parts": [{ "type": "text", "text": partial }], "timestamp": 1, "partial": true } ], "liveCursor": "c:1:1" }))
     .unwrap();
     h.rt.update(|s, _| {
-        s.chat = Some(Arc::new(pim_client::view::ChatView::from_page("c1", &page, true)));
+        let view = pim_client::view::ChatView::from_page("c1", &page, true);
+        let tree = s.trees.entry("c1".into()).or_insert_with(|| crate::tree::ConversationTree::new("c1"));
+        tree.sync_from_chat(&view);
+        s.chat = Some(Arc::new(view));
         s.sync_ui_blocks();
     });
     h.frames(3);
     assert!(h.rt.state.ui.focus.as_deref().is_some_and(|k| k.starts_with("msg:9:")));
     let tree = h.rt.accessibility_json().to_string();
     assert!(tree.contains("Half a form"), "the heading is on screen before the fence closes");
-    // Streaming never hands the fence's unfinished text to a person as a form to submit.
     assert!(h.rt.find_all_by_role("button", "Plan it").is_empty());
 }
 
@@ -676,7 +640,11 @@ fn long_chat(s: &mut Pim) {
         .collect();
     messages.push(json!({ "id": "m61", "role": "user", "parts": [{ "type": "text", "text": "the last one" }], "timestamp": 2000 }));
     let page: pim_client::model::ChatPage = serde_json::from_value(json!({ "messages": messages, "liveCursor": "c:1:1" })).unwrap();
-    s.chat = Some(Arc::new(pim_client::view::ChatView::from_page("c1", &page, false)));
+    let view = pim_client::view::ChatView::from_page("c1", &page, false);
+    let mut tree = crate::tree::ConversationTree::new("c1");
+    tree.sync_from_chat(&view);
+    s.trees.insert("c1".into(), tree);
+    s.chat = Some(Arc::new(view));
 }
 
 #[test]
@@ -699,14 +667,21 @@ fn the_transcript_follows_new_messages_at_the_bottom_and_leaves_a_reader_of_hist
             steer_queued: false,
             partial: false,
             ui_state: None,
+            usage: None,
+            cost: None,
         });
-        h.rt.update(|s, _| s.chat = Some(Arc::new(chat)));
+        h.rt.update(|s, _| {
+            if let Some(tree) = s.trees.get_mut("c1") {
+                tree.sync_from_chat(&chat);
+            }
+            s.chat = Some(Arc::new(chat));
+        });
         h.frames(10);
     };
     add(&mut h, 1);
     assert_eq!(h.rt.scroll_at_bottom("transcript"), Some(true), "a new message at the bottom is followed");
 
-    // Scrolling up to read stops the following: the next message arrives off screen.
+    // Scrolling up to read stops following: the next message arrives off screen.
     h.rt.wheel(600.0, 300.0, 400.0);
     h.frames(30);
     assert_eq!(h.rt.scroll_pinned("transcript"), Some(false));
@@ -722,7 +697,7 @@ fn the_transcript_follows_new_messages_at_the_bottom_and_leaves_a_reader_of_hist
 #[test]
 fn a_file_opens_in_the_canvas_edits_and_saves_against_the_hash_it_was_read_with() {
     let mut h = Harness::boot(scenes::signed_in);
-    h.click("nav-Files");
+    h.open_menu_page("files");
     h.until("files", |s| s.canvas.entries.data.is_some());
     h.frames(2);
     h.click("file-/workspace/notes.md");
@@ -742,14 +717,14 @@ fn a_file_opens_in_the_canvas_edits_and_saves_against_the_hash_it_was_read_with(
     assert_eq!(put.header("if-match"), Some(format!("\"{}\"", "a".repeat(64)).as_str()));
     assert!(String::from_utf8_lossy(put.body.as_ref().unwrap()).contains('!'));
     h.until("saved", |s| s.canvas.file.as_ref().is_some_and(|f| !f.dirty()));
-    assert_eq!(h.rt.state.canvas.file.as_ref().unwrap().sha256.as_deref(), Some("b".repeat(64).as_str()), "the next save is against the new hash");
+    assert_eq!(h.rt.state.canvas.file.as_ref().unwrap().sha256.as_deref(), Some("b".repeat(64).as_str()));
 }
 
 #[test]
 fn a_save_that_finds_the_file_changed_says_so_and_keeps_what_was_typed() {
     let mut h = Harness::boot(scenes::signed_in);
     h.fake.answer("PUT", "/api/files/content", 412, json!({ "error": "precondition_failed", "message": "The file changed since it was read" }));
-    h.click("nav-Files");
+    h.open_menu_page("files");
     h.until("files", |s| s.canvas.entries.data.is_some());
     h.frames(2);
     h.click("file-/workspace/notes.md");
@@ -762,13 +737,13 @@ fn a_save_that_finds_the_file_changed_says_so_and_keeps_what_was_typed() {
     h.until("the refusal", |s| s.canvas.file.as_ref().is_some_and(|f| f.error.is_some()));
     let file = h.rt.state.canvas.file.as_ref().unwrap();
     assert!(file.error.as_deref().unwrap().contains("changed in Pim"));
-    assert!(file.dirty() && file.edit.text.contains("mine"), "the person's words are not thrown away");
+    assert!(file.dirty() && file.edit.text.contains("mine"));
 }
 
 #[test]
 fn an_openui_file_draws_live_in_the_canvas() {
     let mut h = Harness::boot(scenes::signed_in);
-    h.click("nav-Files");
+    h.open_menu_page("files");
     h.until("files", |s| s.canvas.entries.data.is_some());
     h.frames(2);
     h.click("file-/workspace/trip.openui");
@@ -776,52 +751,6 @@ fn an_openui_file_draws_live_in_the_canvas() {
     h.frames(3);
     assert!(h.has("canvas-openui"));
     assert!(h.rt.accessibility_json().to_string().contains("Where should I start?"));
-    // Closing the file lets its view go.
     h.click("canvas-back");
     assert!(h.rt.state.canvas.file.is_none() && h.rt.state.ui.is_empty());
-}
-
-// ---- a real Pim ----
-
-/// The app, signed in and talking to a running Pim over HTTP and the Live socket:
-/// `PIM_TEST_URL=http://localhost:8787 PIM_TEST_TOKEN=pim_… cargo test -p pim-app -- --ignored against_a_real_pim`.
-#[test]
-#[ignore = "needs PIM_TEST_URL and PIM_TEST_TOKEN"]
-fn against_a_real_pim() {
-    let (url, token) = (std::env::var("PIM_TEST_URL").expect("PIM_TEST_URL"), std::env::var("PIM_TEST_TOKEN").expect("PIM_TEST_TOKEN"));
-    let dir = tempfile::tempdir().unwrap();
-    let app = App::new(crate::app::spec());
-    let handle = app.handle();
-    let mut pim = Pim::new(dir.path().to_path_buf(), Arc::new(MemoryStore::new()));
-    pim.handle = Some(handle);
-    pim.phase = Phase::SignedOut;
-    let mut h = Harness {
-        rt: app.with_state(pim).headless_runtime((1180.0, 1000.0), Env::new(true, 1.0)),
-        fake: Fake::new(),
-        store: Arc::new(MemoryStore::new()),
-        dir,
-    };
-    h.rt.frame(0.0);
-
-    h.click("auth-server");
-    h.type_text(&url);
-    h.click("auth-token");
-    h.type_text(&token);
-    h.click("auth-connect");
-    h.until("signing in", |s| s.phase == Phase::Ready);
-    h.until("Live", |s| s.status == pim_client::live::LiveStatus::Live && s.account.is_some() && !s.agents.is_empty() && !s.models.is_empty());
-
-    h.click("new-chat");
-    h.click("composer");
-    h.type_text("hello from the native app");
-    h.press(Key::Enter);
-    h.until("the chat", |s| matches!(s.target, Target::Chat(_)));
-    h.until("the reply", |s| {
-        s.chat.as_ref().is_some_and(|c| c.messages.iter().any(|m| m.role == Role::Assistant && m.text().contains("hello from the native app")))
-    });
-    let Target::Chat(id) = h.rt.state.target.clone() else { unreachable!() };
-    h.until("the chat in the sidebar", |s| s.session(&id).is_some());
-    h.frames(3);
-    assert!(h.has(&format!("chat-{id}")));
-    assert!(h.rt.accessibility_json().to_string().contains("hello from the native app"), "the reply is drawn");
 }

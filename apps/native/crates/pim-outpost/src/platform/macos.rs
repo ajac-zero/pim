@@ -9,7 +9,7 @@
 //!   `tools::desktop`, and are made before any call here posts a thing.
 //! * **Held input.** Every key and mouse button this code presses is recorded until it is released, so that Stop or a
 //!   pause can let go of a modifier key that would otherwise stay down.
-//! * **Credentials.** The device credential is a Keychain item (`credentials::KeychainDeviceStore`).
+//! * **Credentials.** The device credential is a private 0600 file (`credentials::default_device_store`).
 //!
 //! Everything that crosses into C is in this one file, behind the `Desktop` and `Platform` traits.
 
@@ -41,7 +41,7 @@ use core_graphics::window::{
 use foreign_types::ForeignType;
 
 use super::{Pane, PermissionState, Platform};
-use crate::credentials::{DeviceStore, KeychainDeviceStore};
+use crate::credentials::{DeviceStore, default_device_store};
 use crate::tools::desktop::{AppInfo, AxElement, AxTree, Button, Capture, Desktop, WindowInfo};
 
 type AXUIElementRef = *const c_void;
@@ -178,7 +178,7 @@ impl Platform for MacOs {
     }
 
     fn device_store(&self) -> Box<dyn DeviceStore> {
-        Box::new(KeychainDeviceStore)
+        default_device_store()
     }
 }
 

@@ -19,7 +19,6 @@ regex = "1"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 core-graphics = "0.25"

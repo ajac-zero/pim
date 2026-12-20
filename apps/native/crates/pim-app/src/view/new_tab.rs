@@ -32,12 +32,7 @@ pub fn new_tab(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
             .child(el().absolute(0.0, 0.0).w_full().h_full().fill(if dark_backdrop { Color::BLACK.alpha(0.32) } else { Color::WHITE.alpha(0.36) }));
     }
 
-    let hero = row()
-        .key("new-tab-hero")
-        .gap(14.0)
-        .center_y()
-        .child(crate::icons::pim_logo_el(34.0))
-        .child(text("Pim".to_string()).key("new-tab-wordmark").font(t.text_style(46.0, 700.0).tracking(-1.2)).color(ink));
+    let hero = row().key("new-tab-hero").center().child(crate::icons::pim_logo_el(44.0));
 
     let top_pad = (viewport.1 * 0.14).clamp(28.0, 132.0);
     let column = col()

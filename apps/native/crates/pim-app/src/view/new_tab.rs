@@ -52,7 +52,15 @@ pub fn new_tab(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         .child(prompt_bar(s, t))
         .child(previous_chats(s, t, ink, muted));
 
-    root.child(col().key("new-tab-scroll").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(row().w_full().justify_center().child(column)))
+    root.child(
+        col()
+            .key("new-tab-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false })
+            .child(row().w_full().justify_center().child(column)),
+    )
 }
 
 /// The floating Liquid Glass prompt bar.
@@ -194,7 +202,8 @@ fn previous_chats(s: &Pim, t: &Tokens, ink: Color, muted: Color) -> El {
     if chats.is_empty() {
         return section.child(row().w_full().h(52.0).px(6.0).center_y().child(meta("No chats yet — say hello above.", muted)));
     }
-    let mut list = col().w_full().gap(2.0).px(6.0).py(6.0).radius(20.0).continuous_corners().fill(t.surface.alpha(if t.dark { 0.55 } else { 0.7 })).border(1.0, t.border);
+    let mut list =
+        col().w_full().gap(2.0).px(6.0).py(6.0).radius(20.0).continuous_corners().fill(t.surface.alpha(if t.dark { 0.55 } else { 0.7 })).border(1.0, t.border);
     for chat in chats.into_iter().take(PREVIOUS_CHATS) {
         list = list.child(chat_row(s, chat, t, ink, muted));
     }

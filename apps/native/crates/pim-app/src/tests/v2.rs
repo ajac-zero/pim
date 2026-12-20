@@ -1,69 +1,68 @@
 use super::*;
 
 #[test]
-fn sidebar_shows_age_groups_search_filters_and_toggles_with_cmd_b() {
+fn horizontal_tab_bar_replaces_sidebar_and_supports_new_tab_and_close() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
-    assert!(h.has("sidebar") && h.has("sidebar-header") && h.has("chats-panel") && h.has("sidebar-footer"));
-    assert!(h.has("new-chat") && h.has("sidebar-search-toggle") && h.has("sidebar-tags") && h.has("sidebar-notifications"));
+    assert!(h.has("tab-bar") && h.has("tab-bar-tabs") && h.has("tab-new") && h.has("header-actions"));
+    assert!(!h.has("sidebar"), "permanent left sidebar is removed");
+
+    // Cmd+T opens a Chrome-style New Tab with the official Pim hero, prompt bar, and Previous Chats list.
+    h.chord('t');
+    assert!(h.has("new-tab") && h.has("new-tab-hero") && h.has("new-tab-prompt") && h.has("previous-chats"));
     let tree = h.rt.accessibility_json().to_string();
-    assert!(tree.contains("Today"), "sidebar groups recent chats under Today");
-    assert!(tree.contains("Plan the Lisbon trip"));
+    assert!(tree.contains("Plan the Lisbon trip"), "New Tab lists previous chats");
 
-    // Search filter narrows the chat list live.
-    h.click("sidebar-search-toggle");
-    assert!(h.has("sidebar-search-input"));
-    h.click("sidebar-search-input");
-    h.type_text("Lisbon");
-    let filtered = h.rt.accessibility_json().to_string();
-    assert!(filtered.contains("Plan the Lisbon trip"));
-    assert!(!filtered.contains("Quarterly numbers"));
-
-    // Cmd+B collapses the sidebar and shows the expand button in the chat header.
-    h.chord('b');
-    assert!(h.rt.state.sidebar_collapsed && !h.has("sidebar") && h.has("expand-sidebar"));
-    h.click("expand-sidebar");
-    assert!(!h.rt.state.sidebar_collapsed && h.has("sidebar"));
+    // Clicking a previous chat opens it in the active tab.
+    h.click("recent-chat-c1");
+    assert!(h.has("chat-pane"));
 }
 
 #[test]
-fn sidebar_footer_opens_every_tool_page() {
-    let mut h = Harness::boot(|s| scenes::open_chat(s, false));
-    for (key, page) in [
-        ("footer-agents", PageKind::Agents),
-        ("footer-files", PageKind::Files),
-        ("footer-coding", PageKind::Coding),
-        ("footer-triggers", PageKind::Triggers),
-        ("footer-computer", PageKind::Outpost),
-        ("footer-settings", PageKind::Settings),
-    ] {
-        h.click(key);
-        assert_eq!(h.rt.state.active_page(), Some(page), "footer {key} opens {page:?}");
-    }
+fn unread_bell_popover_lists_unread_chats_and_reopens_closed_threads() {
+    let mut h = Harness::boot(|s| {
+        scenes::open_chat(s, false);
+        if let Some(c) = std::sync::Arc::make_mut(&mut s.sidebar).sessions.iter_mut().find(|c| c.id == "c2") {
+            c.unread = true;
+        }
+    });
+    assert!(h.has("hd-bell-badge"), "unread badge shows on bell when a chat is unread");
+
+    // Open the unread bell popover and verify unread row is listed.
+    h.rt.update(|s, _tx| {
+        s.popover = Some(crate::state::Popover::Unread);
+    });
+    h.frames(2);
+    assert!(h.has("popover-unread") && h.has("unread-row-c2"));
+
+    // Clicking the unread chat opens it in a tab and clears the popover.
+    h.click("unread-row-c2");
+    assert!(!h.has("popover-unread"));
+    assert_eq!(h.rt.state.active_chat_id(), Some("c2"));
 }
 
 #[test]
-fn canvas_opens_side_by_side_with_multi_tab_strip_and_live_openui() {
+fn full_screen_canvas_shows_floating_pip_popup_chat_and_live_openui() {
     let mut h = Harness::boot(|s| {
         scenes::canvas_openui(s);
         s.canvas_tabs = vec!["/workspace/trip.openui".into(), "/workspace/notes.md".into()];
         s.canvas_active = Some("/workspace/trip.openui".into());
     });
-    assert!(h.has("sidebar") && h.has("chat-pane") && h.has("canvas"));
+    assert!(h.has("tab-bar") && h.has("canvas") && h.has("pip-chat"));
     assert!(h.has("canvas-tab-bar") && h.has("canvas-tab-/workspace/trip.openui") && h.has("canvas-tab-/workspace/notes.md"));
     assert!(h.has("canvas-openui") && h.rt.accessibility_json().to_string().contains("Where should I start?"));
 
-    // Closing one tab leaves the other tab open.
+    // Closing one canvas file tab leaves the other open.
     h.click("close-/workspace/notes.md");
     assert_eq!(h.rt.state.canvas_tabs, vec!["/workspace/trip.openui".to_string()]);
     assert!(h.rt.state.tabs.active_tab().canvas_open);
 
-    // Closing the canvas collapses the right pane cleanly.
+    // Closing the canvas returns to full-width linear chat without PiP.
     h.click("canvas-close");
-    assert!(!h.rt.state.tabs.active_tab().canvas_open && !h.has("canvas"));
+    assert!(!h.rt.state.tabs.active_tab().canvas_open && !h.has("canvas") && !h.has("pip-chat"));
 }
 
 #[test]
-fn a_live_canvas_open_notice_opens_an_openui_file_beside_the_chat() {
+fn a_live_canvas_open_notice_opens_full_screen_openui_with_pip_chat() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
     h.fake.answer(
         "GET",
@@ -80,6 +79,6 @@ fn a_live_canvas_open_notice_opens_an_openui_file_beside_the_chat() {
     });
     h.until("the live openui file", |s| s.canvas.file.as_ref().is_some_and(|f| !f.loading && f.path == "/workspace/trip.openui"));
     h.frames(3);
-    assert!(h.rt.state.tabs.active_tab().canvas_open && h.has("canvas") && h.has("canvas-openui"));
+    assert!(h.rt.state.tabs.active_tab().canvas_open && h.has("canvas") && h.has("canvas-openui") && h.has("pip-chat"));
     assert!(h.rt.accessibility_json().to_string().contains("Where should I start?"));
 }

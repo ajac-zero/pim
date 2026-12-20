@@ -108,7 +108,11 @@ impl Pim {
         let dark = self.prefs.appearance.dark();
         entries.push(Entry {
             command: Command::ToggleTheme,
-            label: format!("Toggle Theme ({} to {})", if dark { "Dark Obsidian" } else { "Liquid Glass Daylight" }, if dark { "Liquid Glass Daylight" } else { "Dark Obsidian" }),
+            label: format!(
+                "Toggle Theme ({} to {})",
+                if dark { "Dark Obsidian" } else { "Liquid Glass Daylight" },
+                if dark { "Liquid Glass Daylight" } else { "Dark Obsidian" }
+            ),
             group: "Theme",
         });
         entries.push(Entry { command: Command::SetTheme(Appearance::Light), label: "Theme: Light (Liquid Glass Daylight)".into(), group: "Theme" });

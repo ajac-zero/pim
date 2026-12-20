@@ -1039,7 +1039,12 @@ impl Pim {
 
     /// The agent the New Tab prompt bar sends to: the one picked, else the default, else the first.
     pub fn new_tab_agent(&self) -> Option<&Agent> {
-        self.new_tab.agent.as_ref().and_then(|id| self.agents.iter().find(|a| a.id == *id)).or_else(|| self.agents.iter().find(|a| a.default)).or(self.agents.first())
+        self.new_tab
+            .agent
+            .as_ref()
+            .and_then(|id| self.agents.iter().find(|a| a.id == *id))
+            .or_else(|| self.agents.iter().find(|a| a.default))
+            .or(self.agents.first())
     }
 
     pub fn set_new_tab_agent(&mut self, agent_id: String) {

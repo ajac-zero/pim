@@ -60,7 +60,12 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(icon_el(LucideIcon::Reply, 13.0, t.primary))
-                .child(text(format!("Replying to {agent_name} · Turn {}", target.target_turn)).key("reply-heading").font(t.meta_font(500.0)).color(t.muted_foreground))
+                .child(
+                    text(format!("Replying to {agent_name} · Turn {}", target.target_turn))
+                        .key("reply-heading")
+                        .font(t.meta_font(500.0))
+                        .color(t.muted_foreground),
+                )
                 .child(spacer())
                 .child(icon_button("reply-close", LucideIcon::X, "Close reply", t, |s| s.exit_reply_mode())),
         );
@@ -146,7 +151,16 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         (LucideIcon::ArrowUp, t.secondary, t.muted_foreground, "Send")
     };
-    let mut send = row().key("composer-send").size(34.0, 34.0).radius(17.0).center().role("button").label(label.to_string()).help(label.to_string()).fill(fill).child(icon_el(icon, 16.0, ink));
+    let mut send = row()
+        .key("composer-send")
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .center()
+        .role("button")
+        .label(label.to_string())
+        .help(label.to_string())
+        .fill(fill)
+        .child(icon_el(icon, 16.0, ink));
     if stop {
         send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim| s.abort());
     } else if has_text {

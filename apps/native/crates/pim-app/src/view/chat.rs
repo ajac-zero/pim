@@ -66,17 +66,23 @@ fn chat_header(s: &Pim, t: &Tokens) -> El {
     if is_chat {
         if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
             for tag in sess.tags.iter().take(3) {
-                right = right.child(row().px(7.0).py(2.0).radius(7.0).fill(t.muted).child(text(format!("#{tag}")).font(t.meta_font(500.0)).color(t.muted_foreground)));
+                right = right
+                    .child(row().px(7.0).py(2.0).radius(7.0).fill(t.muted).child(text(format!("#{tag}")).font(t.meta_font(500.0)).color(t.muted_foreground)));
             }
         }
         let gauge = context_usage_fraction(s);
         right = right
-            .child(
-                toolbar_icon_button("tb-context", LucideIcon::Gauge, &format!("Context window · {}%", (gauge * 100.0).round() as u32), s.popover == Some(Popover::Context), t, |s| {
-                    s.toggle_popover(Popover::Context)
-                }),
-            )
-            .child(toolbar_icon_button("tb-info", LucideIcon::Info, "Session info", s.popover == Some(Popover::SessionInfo), t, |s| s.toggle_popover(Popover::SessionInfo)))
+            .child(toolbar_icon_button(
+                "tb-context",
+                LucideIcon::Gauge,
+                &format!("Context window · {}%", (gauge * 100.0).round() as u32),
+                s.popover == Some(Popover::Context),
+                t,
+                |s| s.toggle_popover(Popover::Context),
+            ))
+            .child(toolbar_icon_button("tb-info", LucideIcon::Info, "Session info", s.popover == Some(Popover::SessionInfo), t, |s| {
+                s.toggle_popover(Popover::SessionInfo)
+            }))
             .child(toolbar_icon_button("tb-minimap", LucideIcon::GitBranch, "Session minimap", s.popover == Some(Popover::Minimap), t, |s| {
                 s.toggle_popover(Popover::Minimap)
             }));

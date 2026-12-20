@@ -65,7 +65,8 @@ pub fn glass(el: El, t: &Tokens, radius: f32, kind: Glass) -> El {
         Glass::Float => (t.glass, 28.0, (2.0, 6.0, 0.7), Some((14.0, 36.0, 0.9))),
         Glass::Pill => (t.glass_strong, 30.0, (2.0, 6.0, 0.7), Some((16.0, 40.0, 1.0))),
     };
-    let top_glow = Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: if t.dark { Color::WHITE.alpha(0.10) } else { Color::WHITE.alpha(0.9) }, inset: true };
+    let top_glow =
+        Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: if t.dark { Color::WHITE.alpha(0.10) } else { Color::WHITE.alpha(0.9) }, inset: true };
     let mut out = el.radius(radius).continuous_corners().backdrop_blur(BackdropBlur::new(blur).saturate(1.6)).fill(fill);
     out = if kind == Glass::Tab { out.border(1.0, t.rim_bottom) } else { out.border_gradient(1.0, t.rim_top, t.rim_bottom).box_shadow(top_glow) };
     if contact.2 > 0.0 {

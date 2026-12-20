@@ -94,7 +94,7 @@ fn pending_approvals_show_a_badge_and_an_inline_card_that_approves_or_denies() {
     assert!(h.rt.state.deciding.is_empty());
 
     // The User Menu shows the remaining approval count and opens the dedicated Approvals page.
-    assert!(h.has("sidebar-notifications"));
+    assert!(h.has("hd-bell") && h.has("hd-menu"));
     h.rt.update(|s, _| s.open_page(PageKind::Approvals));
     h.frames(2);
     h.frames(3);
@@ -193,7 +193,7 @@ fn notifications_show_an_unread_count_and_are_marked_read_one_by_one_or_all_at_o
     h.until("the list", |s| s.notifications.data.is_some());
     h.frames(3);
     assert_eq!(h.rt.state.unread_notifications(), 2);
-    assert!(h.has("sidebar-notifications"), "sidebar notifications filter icon is present");
+    assert!(h.has("hd-bell") && h.has("hd-menu"), "header bell and menu icons are present");
     h.open_menu_page("notifications");
     h.until_sent("a fresh read", "GET", "/api/notifications", 2);
     h.until("loaded", |s| !s.notifications.loading);

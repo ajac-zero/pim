@@ -317,7 +317,7 @@ fn an_unpaired_computer_pairs_with_one_press_connects_pauses_runs_a_task_and_sto
     c.h.open_menu_page("outpost");
     c.h.until("the list of computers", |s| s.outposts.data.is_some());
     c.h.frames(2);
-    assert!(c.h.has("outpost-enable") && c.h.has("outpost-name") && c.h.has("footer-computer"));
+    assert!(c.h.has("outpost-enable") && c.h.has("outpost-name") && c.h.has("hd-computers"));
     assert!(!c.h.has("outpost-pause") && !c.h.has("outpost-stop") && !c.h.has("outpost-connect"));
     assert_eq!(c.h.rt.state.outpost.name.text, pim_outpost::pairing::default_name(), "pre-filled with this computer's name");
     assert!(c.ws.quiet_for(Duration::from_millis(300)), "nothing connects before the person says so");
@@ -467,9 +467,11 @@ fn the_toolbar_outpost_popover_is_on_every_active_tab_and_opens_the_outpost_page
     for page in [PageKind::Coding, PageKind::Files, PageKind::Settings] {
         c.h.rt.update(move |s, _| s.open_page(page));
         c.h.frames(2);
-        assert!(c.h.has("footer-computer"), "no sidebar footer computer icon on {page:?}");
+        assert!(c.h.has("hd-computers"), "no header computers icon on {page:?}");
     }
-    c.h.click("footer-computer");
+    c.h.click("hd-computers");
+    c.h.click("hd-menu");
+    c.h.click("menu-outpost");
     assert_eq!(c.h.rt.state.active_page(), Some(PageKind::Outpost));
     assert_eq!(c.h.rt.state.active_page(), Some(PageKind::Outpost));
     c.h.until("the list", |s| s.outposts.data.is_some());

@@ -90,15 +90,15 @@ fn actions(s: &Pim, t: &Tokens) -> El {
     let on_chat = s.active_chat_id().is_some();
     let canvas_open = s.canvas_open();
     let canvas = if on_chat {
-        toolbar_icon_button("hd-canvas", LucideIcon::PanelRight, if canvas_open { "Close Canvas" } else { "Open Canvas" }, canvas_open, t, |s| s.toggle_canvas())
+        toolbar_icon_button("hd-canvas", LucideIcon::PanelRight, if canvas_open { "Close Canvas" } else { "Open Canvas" }, canvas_open, t, |s| {
+            s.toggle_canvas()
+        })
     } else {
-        row()
-            .key("hd-canvas")
-            .size(30.0, 30.0)
-            .center()
-            .role("button")
-            .label("Canvas (open a chat first)")
-            .child(icon_el(LucideIcon::PanelRight, 16.0, t.muted_foreground.alpha(0.4)))
+        row().key("hd-canvas").size(30.0, 30.0).center().role("button").label("Canvas (open a chat first)").child(icon_el(
+            LucideIcon::PanelRight,
+            16.0,
+            t.muted_foreground.alpha(0.4),
+        ))
     };
 
     let (_, tone) = s.outpost.badge();
@@ -122,9 +122,10 @@ fn actions(s: &Pim, t: &Tokens) -> El {
     if pending > 0 {
         menu = menu.child(el().absolute(20.0, 3.0).size(8.0, 8.0).radius(4.0).fill(t.warning).border(1.0, t.background));
     }
-    let settings = toolbar_icon_button("hd-settings", LucideIcon::Settings, &format!("Settings ({})", shortcut(",")), page == Some(PageKind::Settings), t, |s| {
-        s.open_page(PageKind::Settings)
-    });
+    let settings =
+        toolbar_icon_button("hd-settings", LucideIcon::Settings, &format!("Settings ({})", shortcut(",")), page == Some(PageKind::Settings), t, |s| {
+            s.open_page(PageKind::Settings)
+        });
 
     row()
         .key("header-actions")

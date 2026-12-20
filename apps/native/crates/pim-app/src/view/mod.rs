@@ -8,9 +8,9 @@ mod new_tab;
 pub mod outpost;
 mod pages;
 mod palette;
+pub mod pip;
 mod popovers;
 pub mod tab_bar;
-pub mod pip;
 
 use rune::{Cx, El, col, row, text};
 

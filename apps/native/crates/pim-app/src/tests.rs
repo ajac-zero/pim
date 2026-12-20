@@ -218,27 +218,19 @@ impl Harness {
         self.frames(2);
     }
 
-    /// Opens a tool page via the Sidebar Footer icon bar.
+    /// Opens a tool page via the top Liquid Glass header bar or its Account/Pages popover.
     fn open_menu_page(&mut self, slug: &str) {
-        let key = match slug {
-            "outpost" => "footer-computer",
-            "notifications" => {
-                self.rt.update(|s, _| s.open_page(PageKind::Notifications));
-                self.frames(2);
-                return;
-            }
-            "memory" => {
-                self.rt.update(|s, _| s.open_page(PageKind::Memory));
-                self.frames(2);
-                return;
-            }
+        match slug {
+            "files" => self.click("hd-files"),
+            "coding" => self.click("hd-coding"),
+            "triggers" => self.click("hd-schedule"),
+            "settings" => self.click("hd-settings"),
             other => {
-                let k = format!("footer-{other}");
+                self.click("hd-menu");
+                let k = format!("menu-{other}");
                 self.click(&k);
-                return;
             }
-        };
-        self.click(key);
+        }
     }
 }
 
@@ -278,7 +270,7 @@ fn first_launch_asks_for_a_server_and_a_token_and_keeps_them_only_when_pim_accep
     h.until("the account and agents", |s| s.account.is_some() && !s.agents.is_empty() && !s.models.is_empty());
     h.frames(3);
     assert_eq!(h.rt.state.account.as_ref().unwrap().display_name(), "ada");
-    assert!(h.has("new-tab") && h.has("medallion-ag1") && h.has("recent-chat-c1"));
+    assert!(h.has("new-tab") && h.has("new-tab-prompt") && h.has("recent-chat-c1"));
 }
 
 #[test]
@@ -349,16 +341,16 @@ fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_with_sidebar
     assert!(h.has("user-1") && h.has("assistant-4") && h.has("activity-activity:4"));
     assert!(h.has("reply-msg-4") && h.has("retry-msg-4") && h.has("compact-msg-4") && h.has("cost-msg-4"));
     assert!(h.has("composer"), "persistent bottom composer is always visible in chat");
-    assert!(h.has("sidebar"), "left sidebar chat list is present");
+    assert!(h.has("tab-bar"), "horizontal Liquid Glass tab bar is present");
 }
 
 #[test]
 fn a_first_message_from_agent_medallion_makes_the_chat_and_sends_it() {
     let mut h = Harness::boot(scenes::signed_in);
-    h.click("medallion-ag2");
-    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewChat { agent_id: Some("ag2".into()) });
-    assert!(h.has("composer") && h.has("composer-input"));
-    h.click("composer-input");
+    h.click("nt-agent-pill");
+    h.click("ntagent-ag2");
+    assert!(h.has("new-tab-prompt") && h.has("new-tab-input"));
+    h.click("new-tab-input");
     h.type_text("Hello Bo");
     h.press(Key::Enter);
     h.until_sent("the message", "POST", "/api/sessions/new1/messages", 1);
@@ -465,10 +457,10 @@ fn shortcuts_do_nothing_on_the_sign_in_screen() {
 fn the_theme_switches_between_apple_daylight_and_warm_dark_and_is_remembered() {
     let mut h = Harness::boot(|s| scenes::open_page(s, PageKind::Settings));
     assert_eq!(h.rt.state.prefs.appearance, Appearance::Light, "Apple Daylight is default");
-    assert_eq!(hex(h.rt.state.tokens().background), "#fbfbfd");
+    assert_eq!(hex(h.rt.state.tokens().background), "#fafbfd");
     h.click("theme-dark");
     assert_eq!(h.rt.state.prefs.appearance, Appearance::Dark);
-    assert_eq!(hex(h.rt.state.tokens().background), "#151822");
+    assert_eq!(hex(h.rt.state.tokens().background), "#0e1015");
     assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Dark);
     h.click("theme-light");
     assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Light);

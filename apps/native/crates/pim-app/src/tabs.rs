@@ -539,6 +539,7 @@ mod tests {
         let mut strip = TabStrip::new();
         let chat = strip.open_chat("c1");
         let blank = strip.open_new_tab();
+        strip.select_id(chat);
         let other = strip.open_page(PageKind::Files);
         assert_eq!(strip.len(), 3);
         // The chat started from the New Tab keeps that tab's place, even after the person moved on.

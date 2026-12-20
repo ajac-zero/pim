@@ -69,26 +69,17 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
             match &node.kind {
                 NodeKind::User { text: body, .. } if !body.trim().is_empty() => {
                     shown += 1;
-                    messages = messages.child(
-                        row().w_full().justify_end().child(
-                            col()
-                                .max_w(250.0)
-                                .px(11.0)
-                                .py(7.0)
-                                .radius(15.0)
-                                .continuous_corners()
-                                .fill(t.bubble)
-                                .child(text(pim_client::transcript::truncate(body, 600)).font(font(12.5, 400.0)).color(t.bubble_foreground).wrap().selectable(true)),
+                    messages = messages.child(row().w_full().justify_end().child(
+                        col().max_w(250.0).px(11.0).py(7.0).radius(15.0).continuous_corners().fill(t.bubble).child(
+                            text(pim_client::transcript::truncate(body, 600)).font(font(12.5, 400.0)).color(t.bubble_foreground).wrap().selectable(true),
                         ),
-                    );
+                    ));
                 }
                 NodeKind::Assistant { text: body, .. } if !body.trim().is_empty() => {
                     shown += 1;
-                    messages = messages.child(
-                        row().w_full().items_start().gap(7.0).child(agent_avatar(s, agent, &agent_name, 18.0, t)).child(
-                            text(pim_client::transcript::truncate(body, 1200)).font(font(12.5, 400.0)).color(t.foreground).wrap().selectable(true).shrink(),
-                        ),
-                    );
+                    messages = messages.child(row().w_full().items_start().gap(7.0).child(agent_avatar(s, agent, &agent_name, 18.0, t)).child(
+                        text(pim_client::transcript::truncate(body, 1200)).font(font(12.5, 400.0)).color(t.foreground).wrap().selectable(true).shrink(),
+                    ));
                 }
                 NodeKind::Compaction { summary, .. } => {
                     shown += 1;
@@ -125,26 +116,21 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         send_btn = send_btn.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send_pip(tx));
     }
 
-    let reply_bar = row()
-        .key("pip-reply-bar")
-        .w_full()
-        .px(10.0)
-        .py(10.0)
-        .child(
-            row()
-                .grow(1.0)
-                .h(36.0)
-                .pl(14.0)
-                .pr(4.0)
-                .gap(6.0)
-                .radius(18.0)
-                .continuous_corners()
-                .center_y()
-                .fill(t.surface.alpha(if t.dark { 0.5 } else { 0.8 }))
-                .border(1.0, t.border)
-                .child(input)
-                .child(send_btn),
-        );
+    let reply_bar = row().key("pip-reply-bar").w_full().px(10.0).py(10.0).child(
+        row()
+            .grow(1.0)
+            .h(36.0)
+            .pl(14.0)
+            .pr(4.0)
+            .gap(6.0)
+            .radius(18.0)
+            .continuous_corners()
+            .center_y()
+            .fill(t.surface.alpha(if t.dark { 0.5 } else { 0.8 }))
+            .border(1.0, t.border)
+            .child(input)
+            .child(send_btn),
+    );
 
     card = card
         .child(el().w_full().h(1.0).fill(t.border))

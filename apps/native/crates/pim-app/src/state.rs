@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use openui_rune::{HostState, OpenUiState};
 use pim_client::api::Transport;
 use pim_client::credentials::{CredentialStore, Credentials, ServerUrl};
-use pim_client::live::LiveStatus;
+use pim_client::live::{CanvasNotice, LiveStatus, parse_canvas_notice};
 use pim_client::model::*;
 use pim_client::transcript::ui_turn;
 use pim_client::view::{ChatView, SidebarState};
@@ -220,6 +220,12 @@ pub struct Pim {
     pub ui_seen: HashSet<String>,
 
     pub canvas: Canvas,
+    /// Pending `canvas_open` / `pimos_open` file paths received for chats that were not active at the time.
+    pub pending_canvas: HashMap<String, String>,
+    /// `(chat_id:msg_id)` keys already auto-opened from a loaded chat's latest `canvas_open_file` tool call.
+    pub auto_opened_canvas: HashSet<String>,
+    /// Workspace paths watched over LiveSocket (`watch_file`), re-registered after reconnect/`file_resync`.
+    pub watched_files: HashSet<String>,
     pub outposts: Loadable<Vec<Outpost>>,
     /// This computer as an Outpost: its engine and the last picture of it.
     pub outpost: OutpostPanel,
@@ -321,6 +327,9 @@ impl Pim {
             expanded: Default::default(),
             ui_seen: Default::default(),
             canvas: Canvas { dir: FILES_ROOT.to_string(), entries: Loadable::default(), file: None, inline_ui_key: None, inline_ui_title: None },
+            pending_canvas: HashMap::new(),
+            auto_opened_canvas: HashSet::new(),
+            watched_files: HashSet::new(),
             outposts: Loadable::default(),
             outpost: OutpostPanel::new(),
             coding: Loadable::default(),
@@ -645,6 +654,9 @@ impl Pim {
         self.canvas.inline_ui_key = None;
         self.canvas.inline_ui_title = None;
         self.canvas.entries = Loadable::default();
+        self.pending_canvas.clear();
+        self.auto_opened_canvas.clear();
+        self.watched_files.clear();
         self.ui = UiHost::new();
         self.status = LiveStatus::Offline;
         self.socket_up = false;
@@ -660,7 +672,12 @@ impl Pim {
         for event in events {
             match event {
                 Event::Status(s) => self.status = s,
-                Event::Connection(up) => self.socket_up = up,
+                Event::Connection(up) => {
+                    self.socket_up = up;
+                    if up {
+                        self.rewatch_files();
+                    }
+                }
                 Event::Sidebar(s) => {
                     self.alert_new_replies(&s);
                     self.sidebar = s;
@@ -669,26 +686,19 @@ impl Pim {
                     if self.active_chat_id() == Some(c.id.as_str()) {
                         let tree = self.trees.entry(c.id.clone()).or_insert_with(|| ConversationTree::new(&c.id));
                         tree.sync_from_chat(&c);
+                        let auto_open = if !self.canvas_open() { pim_client::transcript::latest_canvas_open_in_messages(&c.messages) } else { None };
+                        let chat_id = c.id.clone();
                         self.chat = Some(c);
                         self.sync_ui_blocks();
+                        if let Some((msg_id, path)) = auto_open
+                            && self.auto_opened_canvas.insert(format!("{chat_id}:{msg_id}"))
+                        {
+                            self.open_file(&path);
+                        }
                     }
                 }
                 Event::Notice { kind, data } => {
-                    if kind == "coding" && self.active_page() == Some(PageKind::Coding) {
-                        self.load_coding();
-                        if self.coding_ui.selected.is_some() {
-                            self.reload_thread();
-                        }
-                    }
-                    if kind == "approval" {
-                        self.approval_arrived(&data);
-                    }
-                    if kind == "notification" {
-                        self.load_notifications();
-                    }
-                    if kind == "file_changed" || kind == "file_resync" {
-                        self.load_files();
-                    }
+                    self.handle_notice(&kind, &data, tx);
                 }
                 Event::Unauthorized => {
                     self.sign_out(Some("Your session ended. Connect again with a token.".into()));
@@ -698,6 +708,134 @@ impl Pim {
             }
         }
         tx.instant();
+    }
+
+    /// Handles one LiveSocket notice (used both by [`Pim::drain`] and directly in tests).
+    pub fn handle_notice(&mut self, kind: &str, data: &serde_json::Value, tx: &mut Tx) {
+        if kind == "coding" && self.active_page() == Some(PageKind::Coding) {
+            self.load_coding();
+            if self.coding_ui.selected.is_some() {
+                self.reload_thread();
+            }
+        }
+        if kind == "approval" {
+            self.approval_arrived(data);
+        }
+        if kind == "notification" {
+            self.load_notifications();
+        }
+        if kind == "file_changed" {
+            self.load_files();
+            if let Some(changed_path) = data.get("path").and_then(|v| v.as_str())
+                && let Some(file) = self.canvas.file.as_ref()
+            {
+                let open_path = file.path.clone();
+                let open_key = file.key();
+                let open_kind = file.kind;
+                let can_reload_file = !file.dirty() && !file.editing && open_kind != FileKind2::Image;
+                if open_path == changed_path && can_reload_file {
+                    self.open_file(&open_path);
+                } else if open_kind == FileKind2::OpenUi && self.ui.doc_uses_path(&open_key, changed_path) {
+                    self.ui.reload_doc(&open_key);
+                    self.act_on_ui(tx);
+                }
+            }
+        }
+        if kind == "file_resync" {
+            self.rewatch_files();
+            self.load_files();
+        }
+        if let Some(canvas_notice) = parse_canvas_notice(kind, data) {
+            self.handle_canvas_notice(canvas_notice, tx);
+        }
+    }
+
+    fn handle_canvas_notice(&mut self, notice: CanvasNotice, tx: &mut Tx) {
+        match notice {
+            CanvasNotice::OpenFile { session, path, .. } => {
+                let for_active = session.is_none() || session.as_deref() == self.active_chat_id();
+                if for_active {
+                    self.open_file(&path);
+                } else if let Some(chat_id) = session {
+                    self.pending_canvas.insert(chat_id, path);
+                }
+            }
+            CanvasNotice::OpenApp { session, app_id, document } => {
+                let for_active = session.is_none() || session.as_deref() == self.active_chat_id();
+                if !for_active {
+                    if let (Some(chat_id), Some(doc)) = (session, document) {
+                        self.pending_canvas.insert(chat_id, doc);
+                    }
+                    return;
+                }
+                if let Some(doc) = document {
+                    self.open_file(&doc);
+                    return;
+                }
+                let id = app_id.clone();
+                self.run_with(
+                    move |c| c.computer_app(&id),
+                    |s, app, tx| {
+                        if let Some(doc) = app.get("document").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
+                            s.open_file(&doc);
+                        } else if let Some(root) = app.get("root").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
+                            let entry = format!("{root}/index.html");
+                            s.open_file(&entry);
+                        } else if let Some(title) = app.get("title").and_then(|v| v.as_str()) {
+                            s.say(format!("Opened {title}"));
+                        }
+                        tx.instant();
+                    },
+                    |s, e, _| {
+                        if e.is_unauthorized() {
+                            s.fail(e);
+                        }
+                    },
+                );
+            }
+            CanvasNotice::OpenBrowser { url } => {
+                self.open_link(&url, tx);
+            }
+            CanvasNotice::Query { session, request, .. } => {
+                if self.active_chat_id() != Some(session.as_str()) {
+                    return;
+                }
+                let (tabs, active) = match &self.canvas.file {
+                    Some(file) if self.canvas_open() => (
+                        vec![serde_json::json!({ "path": file.path, "dirty": file.dirty() })],
+                        Some(file.path.clone()),
+                    ),
+                    _ => (Vec::new(), None),
+                };
+                if let Some(conn) = &self.conn {
+                    conn.engine.say(
+                        "canvas_answer",
+                        Some(serde_json::json!({
+                            "request": request,
+                            "tabs": tabs,
+                            "active": active,
+                            "selection": serde_json::Value::Null,
+                        })),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn watch_file(&mut self, path: &str) {
+        if self.watched_files.insert(path.to_string())
+            && let Some(conn) = &self.conn
+        {
+            conn.engine.say("watch_file", Some(serde_json::json!({ "path": path })));
+        }
+    }
+
+    fn rewatch_files(&self) {
+        if let Some(conn) = &self.conn {
+            for path in &self.watched_files {
+                conn.engine.say("watch_file", Some(serde_json::json!({ "path": path })));
+            }
+        }
     }
 
     // ---- tabs & navigation ----
@@ -743,6 +881,9 @@ impl Pim {
                     self.run_with(move |c| c.mark_read(&id), |_, _, _| {}, |_, _, _| {});
                 }
                 self.load_session_meta(&chat_id);
+                if let Some(path) = self.pending_canvas.remove(&chat_id) {
+                    self.open_file(&path);
+                }
             }
             TabKind::Page(page) => {
                 self.reply_mode = None;
@@ -1206,28 +1347,49 @@ impl Pim {
                 newest = Some(key);
             }
         }
+        let canvas_holds_openui = self.canvas_open()
+            && (self.canvas.inline_ui_key.is_some() || self.canvas.file.as_ref().is_some_and(|f| f.kind == FileKind2::OpenUi));
         if let Some(key) = newest {
             let known = self.ui_seen.contains(&key);
             if !known {
                 self.ui_seen.insert(key.clone());
-                self.ui.focus(&key);
+                if !canvas_holds_openui {
+                    self.ui.focus(&key);
+                }
             }
         }
     }
 
-    /// Does what the live document asked for.
-    pub fn act_on_ui(&mut self, tx: &mut Tx) {
+    /// Does what the live document asked for: `@ToAssistant`, `@Copy`, `@OpenUrl`, and async
+    /// `Query("workspace_read", ...)` / `Mutation("workspace_write", ...)` / `Query("workspace_list", ...)` fetches.
+    pub fn act_on_ui(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = self.ui.pump_live_assets();
         let actions = self.ui.take_actions();
+        if !actions.is_empty() {
+            changed = true;
+        }
         for action in actions {
             match action {
                 UiAction::Send { message, context, form } => {
                     let key = self.ui.focus.clone().unwrap_or_default();
-                    let block = key.rsplit(':').next().unwrap_or("").to_string();
-                    let message_id = key.strip_prefix("msg:").and_then(|k| k.split(':').next()).map(str::to_string);
                     let readable = UiHost::form_markdown(&message, &form);
-                    let values = crate::ui_host::values_of(&form);
-                    let turn = ui_turn(&readable, &block, message_id.as_deref(), &values, &Default::default(), context.as_ref());
-                    self.send_turn(turn);
+                    let turn = if key.starts_with("canvas:") {
+                        match context.filter(|c| !c.is_null()) {
+                            Some(serde_json::Value::String(ctx)) if !ctx.is_empty() => format!("{readable}\n\n{ctx}"),
+                            Some(ctx) => format!("{readable}\n\n{ctx}"),
+                            None => readable,
+                        }
+                    } else {
+                        let block = key.rsplit(':').next().unwrap_or("").to_string();
+                        let message_id = key.strip_prefix("msg:").and_then(|k| k.split(':').next()).map(str::to_string);
+                        let values = crate::ui_host::values_of(&form);
+                        ui_turn(&readable, &block, message_id.as_deref(), &values, &Default::default(), context.as_ref())
+                    };
+                    if self.active_chat_id().is_some() {
+                        self.send_turn(turn);
+                    } else {
+                        self.say("Open a chat to send messages to an agent");
+                    }
                 }
                 UiAction::Copy(text) => {
                     tx.copy(text);
@@ -1241,9 +1403,51 @@ impl Pim {
                 UiAction::Refused(url) => self.say(format!("Only https links open from a reply: {url}")),
             }
         }
+        // Dispatch any newly issued `Query`/`Mutation` fetches off the UI thread against Pim's workspace API.
+        if self.conn.is_some() {
+            let fetches = self.ui.take_pending_fetches();
+            if !fetches.is_empty() {
+                changed = true;
+            }
+            for fetch in fetches {
+                let doc_key = fetch.doc_key.clone();
+                let doc_key_err = fetch.doc_key.clone();
+                let generation = fetch.generation;
+                let id = fetch.id;
+                let tool = fetch.tool;
+                let args = fetch.args;
+                self.run_with(
+                    move |c| crate::ui_host::execute_workspace_tool(&c, &tool, &args),
+                    move |s, (outcome, watched_path), tx| {
+                        let now_ms = s.now().max(0) as u64;
+                        if let Some(path) = watched_path
+                            && s.ui.record_queried_path(&doc_key, &path)
+                        {
+                            s.watch_file(&path);
+                        }
+                        s.ui.complete_fetch(&doc_key, generation, id, outcome, now_ms);
+                        s.act_on_ui(tx);
+                        tx.instant();
+                    },
+                    move |s, e, tx| {
+                        let now_ms = s.now().max(0) as u64;
+                        s.ui.complete_fetch(&doc_key_err, generation, id, openui_rune::FetchOutcome::Failed(e.message()), now_ms);
+                        if e.is_unauthorized() {
+                            s.fail(e);
+                        }
+                        tx.instant();
+                    },
+                );
+            }
+        }
+        changed
     }
 
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        if let Some(path) = crate::images::canonical_workspace_path(url) {
+            self.open_file(&path);
+            return;
+        }
         match crate::ui_host::safe_https_url(url) {
             Some(url) => {
                 if tx.open_url(&url).is_err() {
@@ -1343,6 +1547,9 @@ impl Pim {
             self.request_image(path);
             return;
         }
+        if kind == FileKind2::OpenUi {
+            self.watch_file(path);
+        }
         let target = path.to_string();
         self.run_with(
             {
@@ -1351,7 +1558,7 @@ impl Pim {
             },
             {
                 let target = target.clone();
-                move |s, read, _| {
+                move |s, read, tx| {
                     let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target) else { return };
                     let text = read.text();
                     file.edit = TextEdit::new(text.clone());
@@ -1363,10 +1570,12 @@ impl Pim {
                         let (key, source) = (file.key(), file.saved.clone());
                         s.ui.feed(&key, &source, true);
                         s.ui.focus(&key);
+                        s.act_on_ui(tx);
                     }
+                    tx.instant();
                 }
             },
-            move |s, e, _| {
+            move |s, e, tx| {
                 if e.is_unauthorized() {
                     return s.fail(e);
                 }
@@ -1374,6 +1583,7 @@ impl Pim {
                     file.loading = false;
                     file.error = Some(e.message());
                 }
+                tx.instant();
             },
         );
     }
@@ -1388,7 +1598,7 @@ impl Pim {
             move |c| c.write_file(&path, &text, hash.as_deref(), false).map(|w| (w, text)),
             {
                 let target = target.clone();
-                move |s, (written, text): (FileWrite, String), _| {
+                move |s, (written, text): (FileWrite, String), tx| {
                     let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target) else { return };
                     file.saving = false;
                     file.saved = text.clone();
@@ -1396,8 +1606,10 @@ impl Pim {
                     if file.kind == FileKind2::OpenUi {
                         let key = file.key();
                         s.ui.feed(&key, &text, true);
+                        s.act_on_ui(tx);
                     }
                     s.say("Saved");
+                    tx.instant();
                 }
             },
             move |s, e, _| {

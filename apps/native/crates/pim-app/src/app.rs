@@ -32,7 +32,7 @@ pub fn poll(s: &mut Pim, now: f64, tx: &mut Tx) -> bool {
     changed |= s.tick_pages(now, tx);
     s.request_images();
     let before = s.notice.clone();
-    s.act_on_ui(tx);
+    changed |= s.act_on_ui(tx);
     changed |= before != s.notice;
     if s.notice.is_some() {
         s.notice_age += dt;

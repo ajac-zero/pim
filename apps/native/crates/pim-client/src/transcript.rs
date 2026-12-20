@@ -126,6 +126,151 @@ pub fn split_blocks(text: &str) -> Vec<Block> {
     blocks
 }
 
+/// Extracts all Markdown image destinations (`![alt](url)`, `![alt](url "title")`, `![alt](<url>)`)
+/// from `markdown` in order of appearance, deduplicated, while skipping fenced code blocks and inline code spans.
+pub fn markdown_image_urls(markdown: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            urls.push(trimmed.to_string());
+        }
+    };
+
+    // Reuse `split_blocks` so fenced code blocks are never scanned for Markdown images.
+    for block in split_blocks(markdown) {
+        let Block::Markdown(text) = block else { continue };
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Skip inline code spans (one or more backticks).
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - start;
+                let mut found_end = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let c_start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        if i - c_start == ticks {
+                            found_end = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !found_end {
+                    i = start + ticks;
+                }
+                continue;
+            }
+            // Skip backslash escapes.
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            // Look for `![` opening a Markdown image.
+            if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                let mut j = i + 2;
+                let mut bracket_depth = 1usize;
+                while j < bytes.len() && bracket_depth > 0 {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'[' => bracket_depth += 1,
+                        b']' => bracket_depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if bracket_depth == 0 && j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'<' {
+                        // Angle-bracketed destination: `![alt](</workspace/my photo.png>)`
+                        let dst_start = j + 1;
+                        j = dst_start;
+                        while j < bytes.len() && bytes[j] != b'>' && bytes[j] != b'\n' {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if j < bytes.len() && bytes[j] == b'>' {
+                            let dst = &text[dst_start..j];
+                            j += 1;
+                            // Skip optional title until closing `)`.
+                            let mut close = j;
+                            while close < bytes.len() && bytes[close] != b')' && bytes[close] != b'\n' {
+                                close += 1;
+                            }
+                            if close < bytes.len() && bytes[close] == b')' {
+                                push(dst);
+                                i = close + 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        // Unbracketed destination with balanced parentheses: `![alt](/workspace/img(1).png "title")`
+                        let dst_start = j;
+                        let mut paren_depth = 0usize;
+                        let mut dst_end = None;
+                        while j < bytes.len() {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                                continue;
+                            }
+                            match bytes[j] {
+                                b'(' => paren_depth += 1,
+                                b')' => {
+                                    if paren_depth == 0 {
+                                        if dst_end.is_none() {
+                                            dst_end = Some(j);
+                                        }
+                                        break;
+                                    }
+                                    paren_depth -= 1;
+                                }
+                                b' ' | b'\t' | b'\r' | b'\n' => {
+                                    if dst_end.is_none() {
+                                        dst_end = Some(j);
+                                    }
+                                    if bytes[j] == b'\n' {
+                                        // Still allow single-line title; stop scanning on newline.
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b')' {
+                            let end = dst_end.unwrap_or(j);
+                            push(&text[dst_start..end]);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    urls
+}
+
 /// One entry of a ```cards, ```gallery or ```videos block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplyItem {
@@ -278,6 +423,9 @@ pub enum Item {
         /// The message's text as written, for Copy.
         text: String,
         blocks: Vec<Block>,
+        /// Pictures attached directly to the assistant turn or returned by preceding tool calls
+        /// (excluding URLs already embedded in the message's Markdown or gallery/cards blocks).
+        sources: Vec<ImageSource>,
         error: Option<String>,
         streaming: bool,
         timestamp: i64,
@@ -388,10 +536,92 @@ fn settle(steps: &mut [Step], result_id: &str, failed: bool) {
     }
 }
 
+/// Extracts any image content blocks from a tool result's `content` JSON array.
+fn tool_result_images(content: &[Value]) -> Vec<ImageSource> {
+    content
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            if obj.get("type").and_then(Value::as_str) != Some("image") {
+                return None;
+            }
+            if let Some(url) = obj.get("url").and_then(Value::as_str).filter(|u| !u.trim().is_empty()) {
+                return Some(ImageSource::Url(url.trim().to_string()));
+            }
+            let data = obj.get("data").and_then(Value::as_str).filter(|d| !d.is_empty())?;
+            let mime = obj.get("mimeType").or_else(|| obj.get("mime_type")).and_then(Value::as_str).unwrap_or_default().to_string();
+            Some(ImageSource::Inline { mime, data: data.to_string() })
+        })
+        .collect()
+}
+
+/// Collects image URLs already referenced in an assistant message's blocks (Markdown images, cards, gallery).
+fn embedded_image_urls(blocks: &[Block]) -> std::collections::HashSet<String> {
+    let mut urls = std::collections::HashSet::new();
+    for block in blocks {
+        match block {
+            Block::Markdown(src) => {
+                for url in markdown_image_urls(src) {
+                    urls.insert(url);
+                }
+            }
+            Block::Fence { kind: FenceKind::Gallery | FenceKind::Cards, source, .. } => {
+                if let Some(items) = reply_items(source) {
+                    for item in items {
+                        if let Some(img) = item.image {
+                            urls.insert(img.trim().to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    urls
+}
+
+/// Returns `(message_id, path)` for the latest `canvas_open_file` tool call in the most recent assistant
+/// turn (after the last user message), when that tool call did not fail and named a canonical `/workspace/...` file.
+pub fn latest_canvas_open_in_messages(messages: &[Message]) -> Option<(String, String)> {
+    let start = messages.iter().rposition(|m| m.role == Role::User).map(|i| i + 1).unwrap_or(0);
+    let tail = &messages[start..];
+    let mut failed_calls = std::collections::HashSet::new();
+    for msg in tail {
+        if msg.role == Role::Tool {
+            for part in &msg.parts {
+                if let MessagePart::ToolResult { id, error: true, .. } = part {
+                    failed_calls.insert(id.as_str());
+                }
+            }
+        }
+    }
+    let mut found: Option<(String, String)> = None;
+    for msg in tail {
+        if msg.role != Role::Assistant {
+            continue;
+        }
+        for part in &msg.parts {
+            if let MessagePart::ToolCall { id, name, arguments } = part
+                && name == "canvas_open_file"
+                && !failed_calls.contains(id.as_str())
+                && let Some(path) = arguments.get("path").and_then(Value::as_str).map(str::trim)
+                && path.starts_with("/workspace/")
+                && path.split('/').count() >= 3
+                && !path.split('/').skip(1).any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                && !path.contains(['?', '#', '\\'])
+            {
+                found = Some((msg.id.clone(), path.to_string()));
+            }
+        }
+    }
+    found
+}
+
 /// The transcript's lines from a chat's messages, the answer being written and what waits behind the run.
 pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: &[Queued], running: bool) -> Vec<Item> {
     let mut items = Vec::new();
     let mut steps: Vec<Step> = Vec::new();
+    let mut pending_tool_images: Vec<ImageSource> = Vec::new();
     let mut first_at: Option<i64> = None;
     let mut last_at: i64 = 0;
 
@@ -408,6 +638,7 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
         match message.role {
             Role::User => {
                 flush(&mut items, &mut steps, &mut first_at, last_at, false, &message.id);
+                pending_tool_images.clear();
                 let text: String = message
                     .parts
                     .iter()
@@ -440,6 +671,7 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
             }
             Role::Notice => {
                 flush(&mut items, &mut steps, &mut first_at, last_at, false, &message.id);
+                pending_tool_images.clear();
                 let text = message.text();
                 let text = if message.compaction { "Earlier messages were summarized.".to_string() } else { text };
                 if !text.trim().is_empty() {
@@ -448,8 +680,11 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
             }
             Role::Tool => {
                 for part in &message.parts {
-                    if let MessagePart::ToolResult { id, error, .. } = part {
+                    if let MessagePart::ToolResult { id, content, error, .. } = part {
                         settle(&mut steps, id, *error);
+                        if !*error {
+                            pending_tool_images.extend(tool_result_images(content));
+                        }
                     }
                 }
                 last_at = last_at.max(message.timestamp);
@@ -459,13 +694,39 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                 last_at = last_at.max(message.timestamp);
                 steps_of(message, &mut steps);
                 let text = message.text();
-                if !text.trim().is_empty() || message.error.is_some() {
+                let direct_images: Vec<ImageSource> = message
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        MessagePart::Image { url: Some(url), .. } => Some(ImageSource::Url(url.clone())),
+                        MessagePart::Image { data: Some(data), mime_type, .. } => {
+                            Some(ImageSource::Inline { mime: mime_type.clone().unwrap_or_default(), data: data.clone() })
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !text.trim().is_empty() || !direct_images.is_empty() || message.error.is_some() {
                     // The agent's work folds into a line above the message it led to.
                     flush(&mut items, &mut steps, &mut first_at, last_at, false, &message.id);
+                    let blocks = split_blocks(&text);
+                    let embedded = embedded_image_urls(&blocks);
+                    let mut seen_urls = embedded;
+                    let mut sources = Vec::new();
+                    for source in direct_images.into_iter().chain(std::mem::take(&mut pending_tool_images)) {
+                        match &source {
+                            ImageSource::Url(url) => {
+                                if seen_urls.insert(url.trim().to_string()) {
+                                    sources.push(source);
+                                }
+                            }
+                            ImageSource::Inline { .. } => sources.push(source),
+                        }
+                    }
                     items.push(Item::Assistant {
                         id: message.id.clone(),
                         text: text.clone(),
-                        blocks: split_blocks(&text),
+                        blocks,
+                        sources,
                         error: message.error.clone(),
                         streaming,
                         timestamp: message.timestamp,
@@ -695,5 +956,71 @@ mod tests {
         let mut steering = msg("9", Role::User, vec![text("hurry")], 0);
         steering.steer_queued = true;
         assert!(build_transcript(&[steering], None, &[], true).is_empty());
+    }
+
+    #[test]
+    fn markdown_image_urls_extracts_workspace_and_api_images_and_skips_code() {
+        let md = concat!(
+            "Here is the screenshot:\n\n",
+            "![Pim final daylight chat](/workspace/images/pim-final-daylight-chat.png)\n",
+            "Inline ![Upload](/workspace/uploads/photo(1).jpg \"Photo\") and ![Cap](</workspace/.pim/captures/shot 1.webp>)\n",
+            "Duplicate ![Again](/workspace/images/pim-final-daylight-chat.png)\n",
+            "Not in inline code: `![skip](/workspace/images/skip.png)`\n",
+            "```md\n![skip fence](/workspace/images/skip2.png)\n```\n",
+        );
+        assert_eq!(
+            markdown_image_urls(md),
+            vec![
+                "/workspace/images/pim-final-daylight-chat.png",
+                "/workspace/uploads/photo(1).jpg",
+                "/workspace/.pim/captures/shot 1.webp",
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_result_images_attach_to_assistant_turn_without_duplicating_markdown_images() {
+        let messages = vec![
+            msg("1", Role::User, vec![text("capture")], 10),
+            msg("2", Role::Assistant, vec![call("c1", "screenshot", serde_json::json!({}))], 20),
+            msg(
+                "3",
+                Role::Tool,
+                vec![MessagePart::ToolResult {
+                    id: "c1".into(),
+                    name: "screenshot".into(),
+                    content: vec![
+                        serde_json::json!({ "type": "image", "url": "/workspace/.pim/captures/one.png" }),
+                        serde_json::json!({ "type": "image", "url": "/workspace/.pim/captures/two.png" }),
+                    ],
+                    error: false,
+                    details: None,
+                }],
+                30,
+            ),
+            msg("4", Role::Assistant, vec![text("Done!\n\n![One](/workspace/.pim/captures/one.png)")], 40),
+        ];
+        let items = build_transcript(&messages, None, &[], false);
+        let Item::Assistant { sources, .. } = &items[2] else { panic!("{items:?}") };
+        assert_eq!(sources, &vec![ImageSource::Url("/workspace/.pim/captures/two.png".into())]);
+    }
+
+    #[test]
+    fn latest_canvas_open_finds_non_failed_call_in_last_assistant_turn() {
+        let messages = vec![
+            msg("1", Role::User, vec![text("open demo")], 10),
+            msg("2", Role::Assistant, vec![call("c1", "canvas_open_file", serde_json::json!({ "path": "/workspace/demos/openui-demo.openui" }))], 20),
+            msg("3", Role::Tool, vec![result("c1", false)], 25),
+            msg("4", Role::Assistant, vec![text("Opened it.")], 30),
+        ];
+        assert_eq!(latest_canvas_open_in_messages(&messages), Some(("2".into(), "/workspace/demos/openui-demo.openui".into())));
+
+        // A failed canvas_open_file call is ignored.
+        let failed = vec![
+            msg("1", Role::User, vec![text("open bad")], 10),
+            msg("2", Role::Assistant, vec![call("c1", "canvas_open_file", serde_json::json!({ "path": "/workspace/missing.openui" }))], 20),
+            msg("3", Role::Tool, vec![result("c1", true)], 25),
+        ];
+        assert_eq!(latest_canvas_open_in_messages(&failed), None);
     }
 }

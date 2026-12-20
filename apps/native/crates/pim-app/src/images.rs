@@ -3,16 +3,18 @@
 //! fetched; a reply cannot make the app load a picture from anywhere else.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use pim_client::model::{Agent, AgentIconSource};
-use pim_client::transcript::{Block, FenceKind, ImageSource, Item, build_transcript, reply_items};
+use pim_client::transcript::{Block, FenceKind, ImageSource, Item, build_transcript, markdown_image_urls, reply_items};
 use resvg::{tiny_skia, usvg};
-use rune::Pixels;
+use rune::{Image as RuneImage, ImageCache as RuneImageCache, Pixels};
 
 use crate::state::{FileKind2, Pim};
 use crate::tabs::TabKind;
 use crate::theme::Wallpaper;
+use crate::tree::NodeKind;
 
 /// The longest side a decoded picture keeps: larger ones are scaled down, so a photo does not fill the GPU.
 const MAX_EDGE: u32 = 2048;
@@ -21,13 +23,19 @@ const MAX_BYTES: usize = 20 * 1024 * 1024;
 
 pub enum Slot {
     Loading,
-    Ready { pixels: Pixels, size: (u32, u32) },
+    Ready { pixels: Pixels, image: RuneImage, size: (u32, u32) },
     Failed,
 }
 
-#[derive(Default)]
 pub struct ImageCache {
     slots: HashMap<String, Slot>,
+    rune_cache: Arc<RuneImageCache>,
+}
+
+impl Default for ImageCache {
+    fn default() -> Self {
+        ImageCache { slots: HashMap::new(), rune_cache: Arc::new(RuneImageCache::new(Arc::new(|| {}))) }
+    }
 }
 
 impl ImageCache {
@@ -35,10 +43,74 @@ impl ImageCache {
         self.slots.get(key)
     }
 
+    /// Returns a ready [`rune::Image`] handle for `Markdown::images`, if decoded.
+    pub fn rune_image(&self, key: &str) -> Option<RuneImage> {
+        match self.slots.get(key) {
+            Some(Slot::Ready { image, .. }) => Some(image.clone()),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub fn insert_slot_for_test(&mut self, key: String, slot: Slot) {
         self.slots.insert(key, slot);
     }
+
+    #[cfg(test)]
+    pub fn insert_rgba_for_test(&mut self, key: String, w: u32, h: u32, rgba: Vec<u8>) {
+        if let Some(slot) = build_ready_slot(&self.rune_cache, w, h, rgba) {
+            self.slots.insert(key, slot);
+        }
+    }
+}
+
+fn build_ready_slot(rune_cache: &RuneImageCache, w: u32, h: u32, rgba: Vec<u8>) -> Option<Slot> {
+    let image = rune_cache.rgba(w, h, rgba);
+    image.wait().ok()?;
+    let pixels = image.pixels().clone();
+    Some(Slot::Ready { pixels, image, size: (w, h) })
+}
+
+/// Decodes percent-encoded UTF-8 sequences in a workspace path without touching plain spaces.
+fn decode_percent(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Validates and canonicalizes a `/workspace/...` file path (matching `web/src/lib/files.ts::ownedImageUrl`).
+pub fn canonical_workspace_path(reference: &str) -> Option<String> {
+    let reference = reference.trim();
+    if !reference.starts_with("/workspace/") {
+        return None;
+    }
+    let decoded = decode_percent(reference)?;
+    if !decoded.starts_with("/workspace/") {
+        return None;
+    }
+    if decoded.chars().any(|c| matches!(c, '?' | '#' | '\\' | '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}')) {
+        return None;
+    }
+    let parts: Vec<&str> = decoded.split('/').collect();
+    if parts.len() < 3 || parts[2..].iter().any(|part| part.is_empty() || *part == "." || *part == "..") {
+        return None;
+    }
+    Some(decoded)
 }
 
 /// Whether a path names a picture the app draws (PNG, JPEG, WebP or GIF).
@@ -48,14 +120,24 @@ pub fn is_image_path(path: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".webp", ".gif"].iter().any(|ext| name.ends_with(ext))
 }
 
-/// Where on this Pim a picture's reference is fetched from, when it is on this Pim: a workspace file, or one of Pim's own
-/// `/api/…` addresses. A reference to anywhere else is not fetched.
+/// Where on this Pim a picture's reference is fetched from, when it is on this Pim: a workspace file
+/// (`/workspace/images/...`, `/workspace/uploads/...`, `/workspace/.pim/captures/...`), or one of Pim's own
+/// `/api/…` addresses (`/api/images/<id>`, `/api/coding/<id>/attachments/<id>`, `/api/files/content?path=...`).
+/// A reference to anywhere else is not fetched.
 pub fn api_path(reference: &str) -> Option<String> {
     let reference = reference.trim();
-    if let Some(path) = reference.strip_prefix("/workspace/").map(|_| reference).filter(|p| !p.split('/').any(|part| part == "..")) {
-        return Some(format!("/api/files/content?path={}", pim_client::api::encode(path)));
+    if reference.starts_with("/workspace/") {
+        let path = canonical_workspace_path(reference)?;
+        return Some(format!("/api/files/content?path={}", pim_client::api::encode(&path)));
     }
-    (reference.starts_with("/api/") && !reference.contains("..") && !reference.starts_with("//")).then(|| reference.to_string())
+    if reference.starts_with("/api/")
+        && !reference.starts_with("//")
+        && !reference.contains("..")
+        && !reference.chars().any(|c| matches!(c, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}'))
+    {
+        return Some(reference.to_string());
+    }
+    None
 }
 
 /// RGBA pixels of a PNG, JPEG, WebP, GIF, or SVG, scaled down to fit [`MAX_EDGE`]; `None` when it cannot be read.
@@ -139,25 +221,37 @@ pub fn fit(size: (u32, u32), max_w: f32, max_h: f32) -> (f32, f32) {
 impl Pim {
     /// Starts fetching and decoding the picture at `reference` unless it is already here or on its way.
     pub fn request_image(&mut self, reference: &str) {
-        let key = reference.to_string();
-        if self.images.slots.contains_key(&key) {
+        let key = reference.trim().to_string();
+        if key.is_empty() || self.images.slots.contains_key(&key) {
             return;
         }
-        let Some(path) = api_path(reference) else {
+        let Some(path) = api_path(&key) else {
             // Not on this Pim: never fetched, and drawn as a picture that is not there.
             self.images.slots.insert(key, Slot::Failed);
             return;
         };
+        if self.conn.is_none() {
+            return;
+        }
         self.images.slots.insert(key.clone(), Slot::Loading);
         let done = key.clone();
+        let rune_cache = Arc::clone(&self.images.rune_cache);
         self.run_with(
-            move |c| Ok(c.get_bytes(&path).ok().and_then(|bytes| decode(&bytes))),
-            move |s, decoded, _| s.image_decoded(done, decoded),
-            move |s, e, _| {
+            move |c| match c.get_bytes(&path) {
+                Ok(bytes) => Ok(decode(&bytes).and_then(|(w, h, rgba)| build_ready_slot(&rune_cache, w, h, rgba))),
+                Err(e) if e.is_unauthorized() => Err(e),
+                Err(_) => Ok(None),
+            },
+            move |s, slot, tx| {
+                s.image_slot_ready(done, slot);
+                tx.instant();
+            },
+            move |s, e, tx| {
                 s.images.slots.insert(key, Slot::Failed);
                 if e.is_unauthorized() {
                     s.fail(e);
                 }
+                tx.instant();
             },
         );
     }
@@ -167,24 +261,40 @@ impl Pim {
         if self.images.slots.contains_key(key) {
             return;
         }
+        let rune_cache = Arc::clone(&self.images.rune_cache);
+        if self.conn.is_none() || self.handle.is_none() {
+            let slot = base64::engine::general_purpose::STANDARD
+                .decode(data.as_bytes())
+                .ok()
+                .and_then(|bytes| decode(&bytes))
+                .and_then(|(w, h, rgba)| build_ready_slot(&rune_cache, w, h, rgba));
+            self.image_slot_ready(key.to_string(), slot);
+            return;
+        }
         self.images.slots.insert(key.to_string(), Slot::Loading);
         let (key, data) = (key.to_string(), data.to_string());
         let done = key.clone();
         self.run_with(
-            move |_| Ok(base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).ok().and_then(|bytes| decode(&bytes))),
-            move |s, decoded, _| s.image_decoded(done, decoded),
-            move |s, _, _| {
+            move |_| {
+                Ok(base64::engine::general_purpose::STANDARD
+                    .decode(data.as_bytes())
+                    .ok()
+                    .and_then(|bytes| decode(&bytes))
+                    .and_then(|(w, h, rgba)| build_ready_slot(&rune_cache, w, h, rgba)))
+            },
+            move |s, slot, tx| {
+                s.image_slot_ready(done, slot);
+                tx.instant();
+            },
+            move |s, _, tx| {
                 s.images.slots.insert(key, Slot::Failed);
+                tx.instant();
             },
         );
     }
 
-    fn image_decoded(&mut self, key: String, decoded: Option<(u32, u32, Vec<u8>)>) {
-        let slot = match decoded {
-            Some((w, h, rgba)) => Slot::Ready { pixels: Pixels::from_rgba(w, h, rgba), size: (w, h) },
-            None => Slot::Failed,
-        };
-        self.images.slots.insert(key, slot);
+    fn image_slot_ready(&mut self, key: String, slot: Option<Slot>) {
+        self.images.slots.insert(key, slot.unwrap_or(Slot::Failed));
     }
 
     /// Starts decoding a user-picked local wallpaper image off the UI thread.
@@ -196,14 +306,18 @@ impl Pim {
         self.images.slots.insert(key.clone(), Slot::Loading);
         let done = key.clone();
         let path_owned = path.to_string();
+        let rune_cache = Arc::clone(&self.images.rune_cache);
         let Some(handle) = self.handle.clone() else {
-            let decoded = std::fs::read(&path_owned).ok().and_then(|bytes| decode(&bytes));
-            self.image_decoded(done, decoded);
+            let slot = std::fs::read(&path_owned).ok().and_then(|bytes| decode(&bytes)).and_then(|(w, h, rgba)| build_ready_slot(&rune_cache, w, h, rgba));
+            self.image_slot_ready(done, slot);
             return;
         };
         std::thread::spawn(move || {
-            let decoded = std::fs::read(&path_owned).ok().and_then(|bytes| decode(&bytes));
-            handle.update(move |s, _| s.image_decoded(done, decoded));
+            let slot = std::fs::read(&path_owned).ok().and_then(|bytes| decode(&bytes)).and_then(|(w, h, rgba)| build_ready_slot(&rune_cache, w, h, rgba));
+            handle.update(move |s, tx| {
+                s.image_slot_ready(done, slot);
+                tx.instant();
+            });
         });
     }
 
@@ -212,25 +326,34 @@ impl Pim {
     /// HTTP(S) URLs without attaching the Pim token.
     pub fn request_agent_icon_source(&mut self, source: AgentIconSource) {
         let key = agent_icon_key(&source);
-        if self.images.slots.contains_key(&key) {
+        if self.images.slots.contains_key(&key) || self.conn.is_none() {
             return;
         }
         self.images.slots.insert(key.clone(), Slot::Loading);
         let done = key.clone();
+        let rune_cache = Arc::clone(&self.images.rune_cache);
         self.run_with(
             move |c| {
                 let bytes = match &source {
-                    AgentIconSource::PimApi(path) => c.get_bytes(path).ok(),
+                    AgentIconSource::PimApi(path) => match c.get_bytes(path) {
+                        Ok(b) => Some(b),
+                        Err(e) if e.is_unauthorized() => return Err(e),
+                        Err(_) => None,
+                    },
                     AgentIconSource::ExternalUrl(url) => c.get_external_bytes(url).ok(),
                 };
-                Ok(bytes.and_then(|b| decode(&b)))
+                Ok(bytes.and_then(|b| decode(&b)).and_then(|(w, h, rgba)| build_ready_slot(&rune_cache, w, h, rgba)))
             },
-            move |s, decoded, _| s.image_decoded(done, decoded),
-            move |s, e, _| {
+            move |s, slot, tx| {
+                s.image_slot_ready(done, slot);
+                tx.instant();
+            },
+            move |s, e, tx| {
                 s.images.slots.insert(key, Slot::Failed);
                 if e.is_unauthorized() {
                     s.fail(e);
                 }
+                tx.instant();
             },
         );
     }
@@ -241,6 +364,26 @@ impl Pim {
             self.agents.iter().filter_map(Agent::icon_source).filter(|src| !self.images.slots.contains_key(&agent_icon_key(src))).collect();
         for source in pending {
             self.request_agent_icon_source(source);
+        }
+    }
+
+    fn request_blocks_images(&mut self, blocks: &[Block]) {
+        for block in blocks {
+            match block {
+                Block::Markdown(src) => {
+                    for url in markdown_image_urls(src) {
+                        self.request_image(&url);
+                    }
+                }
+                Block::Fence { kind: FenceKind::Gallery | FenceKind::Cards, source, .. } => {
+                    if let Some(items) = reply_items(source) {
+                        for image in items.iter().filter_map(|i| i.image.as_deref()) {
+                            self.request_image(image);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -255,41 +398,82 @@ impl Pim {
             TabKind::Chat { chat_id } => chat_id.clone(),
             _ => String::new(),
         };
+        let tree_count = self.active_tree().map(|tr| tr.nodes.len()).unwrap_or(0);
+        let file_sig = self
+            .canvas
+            .file
+            .as_ref()
+            .map(|f| format!("{}:{}:{}", f.path, f.loading, f.edit.text.len()))
+            .unwrap_or_default();
+        let connected = self.conn.is_some();
         let marker = (
             self.chat.as_ref().map(|c| std::sync::Arc::as_ptr(c) as usize).unwrap_or(0),
-            format!("{chat_id}|{}", self.canvas.file.as_ref().map(|f| f.path.as_str()).unwrap_or("")),
+            format!("{connected}|{chat_id}|{tree_count}|{file_sig}"),
         );
         if marker == self.image_scan {
             return;
         }
         self.image_scan = marker;
-        if let Some(file) = self.canvas.file.as_ref().filter(|f| f.kind == FileKind2::Image) {
-            let path = file.path.clone();
-            self.request_image(&path);
-        }
-        let Some(chat) = self.chat.clone() else { return };
-        for item in build_transcript(&chat.messages, chat.writing.as_ref(), &chat.queue, chat.running()) {
-            match item {
-                Item::User { id, sources, .. } => {
-                    for (n, source) in sources.iter().enumerate() {
-                        match source {
-                            ImageSource::Url(url) => self.request_image(url),
-                            ImageSource::Inline { data, .. } => self.request_inline_image(&inline_key(&id, n), data),
-                        }
-                    }
+        if let Some(file) = self.canvas.file.as_ref() {
+            match file.kind {
+                FileKind2::Image => {
+                    let path = file.path.clone();
+                    self.request_image(&path);
                 }
-                Item::Assistant { blocks, .. } => {
-                    for block in blocks {
-                        if let Block::Fence { kind: FenceKind::Gallery | FenceKind::Cards, source, open: false, .. } = block
-                            && let Some(items) = reply_items(&source)
-                        {
-                            for image in items.iter().filter_map(|i| i.image.as_deref()) {
-                                self.request_image(image);
-                            }
-                        }
+                FileKind2::Markdown if !file.loading => {
+                    let urls = markdown_image_urls(&file.edit.text);
+                    for url in urls {
+                        self.request_image(&url);
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some(chat) = self.chat.clone() {
+            for item in build_transcript(&chat.messages, chat.writing.as_ref(), &chat.queue, chat.running()) {
+                match item {
+                    Item::User { id, sources, .. } => {
+                        for (n, source) in sources.iter().enumerate() {
+                            match source {
+                                ImageSource::Url(url) => self.request_image(url),
+                                ImageSource::Inline { data, .. } => self.request_inline_image(&inline_key(&id, n), data),
+                            }
+                        }
+                    }
+                    Item::Assistant { id, blocks, sources, .. } => {
+                        self.request_blocks_images(&blocks);
+                        for (n, source) in sources.iter().enumerate() {
+                            match source {
+                                ImageSource::Url(url) => self.request_image(url),
+                                ImageSource::Inline { data, .. } => self.request_inline_image(&inline_key(&id, n), data),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Also scan any local fork nodes in the active ConversationTree (which may not be in `self.chat`).
+        let tree_nodes: Vec<(String, Vec<Block>, Vec<ImageSource>)> = self
+            .active_tree()
+            .map(|tr| {
+                tr.active_path()
+                    .into_iter()
+                    .filter_map(|n| match &n.kind {
+                        NodeKind::Assistant { blocks, sources, .. } => Some((n.id.clone(), blocks.clone(), sources.clone())),
+                        NodeKind::User { sources, .. } => Some((n.id.clone(), Vec::new(), sources.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (id, blocks, sources) in tree_nodes {
+            self.request_blocks_images(&blocks);
+            for (n, source) in sources.iter().enumerate() {
+                match source {
+                    ImageSource::Url(url) => self.request_image(url),
+                    ImageSource::Inline { data, .. } => self.request_inline_image(&inline_key(&id, n), data),
+                }
             }
         }
     }
@@ -319,11 +503,48 @@ mod tests {
     #[test]
     fn only_pictures_on_this_pim_have_an_address_to_fetch() {
         assert_eq!(api_path("/workspace/a b.png").as_deref(), Some("/api/files/content?path=%2Fworkspace%2Fa%20b.png"));
+        assert_eq!(api_path("/workspace/a%20b.png").as_deref(), Some("/api/files/content?path=%2Fworkspace%2Fa%20b.png"));
+        assert_eq!(
+            api_path("/workspace/images/pim-final-daylight-chat.png").as_deref(),
+            Some("/api/files/content?path=%2Fworkspace%2Fimages%2Fpim-final-daylight-chat.png")
+        );
+        assert_eq!(
+            api_path("/workspace/uploads/photo.jpg").as_deref(),
+            Some("/api/files/content?path=%2Fworkspace%2Fuploads%2Fphoto.jpg")
+        );
+        assert_eq!(
+            api_path("/workspace/.pim/captures/shot.webp").as_deref(),
+            Some("/api/files/content?path=%2Fworkspace%2F.pim%2Fcaptures%2Fshot.webp")
+        );
         assert_eq!(api_path("/api/images/abc").as_deref(), Some("/api/images/abc"));
-        for refused in
-            ["https://evil.test/x.png", "//evil.test/x.png", "/workspace/../etc/passwd.png", "/api/../x", "file:///etc/passwd", "data:image/png;base64,AA", ""]
-        {
+        assert_eq!(api_path("/api/coding/t1/attachments/a1").as_deref(), Some("/api/coding/t1/attachments/a1"));
+        for refused in [
+            "https://evil.test/x.png",
+            "//evil.test/x.png",
+            "/workspace/../etc/passwd.png",
+            "/workspace/%2e%2e/etc/passwd.png",
+            "/workspace/x.png?foo=bar",
+            "/api/../x",
+            "file:///etc/passwd",
+            "data:image/png;base64,AA",
+            "",
+        ] {
             assert_eq!(api_path(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn decodes_png_jpeg_webp_and_gif_formats() {
+        let img = image::RgbaImage::from_pixel(4, 3, image::Rgba([20, 140, 220, 255]));
+        for fmt in [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::WebP, image::ImageFormat::Gif] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            if fmt == image::ImageFormat::Jpeg {
+                image::DynamicImage::ImageRgba8(img.clone()).to_rgb8().write_to(&mut buf, fmt).unwrap();
+            } else {
+                img.write_to(&mut buf, fmt).unwrap();
+            }
+            let (w, h, rgba) = decode(&buf.into_inner()).unwrap_or_else(|| panic!("decode failed for {fmt:?}"));
+            assert_eq!((w, h, rgba.len()), (4, 3, 4 * 3 * 4), "{fmt:?}");
         }
     }
 

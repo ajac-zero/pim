@@ -490,3 +490,76 @@ impl LiveCore {
         }
     }
 }
+
+/// A canvas instruction delivered over LiveSocket (`canvas_open`, `pimos_open`, or `canvas_query`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanvasNotice {
+    /// Open a workspace file (such as `/workspace/demos/openui-demo.openui`) in a chat's canvas.
+    OpenFile { session: Option<String>, path: String, line: Option<u32> },
+    /// Open a static computer app in a chat's canvas (`canvas_open_app` / `pim app open`).
+    OpenApp { session: Option<String>, app_id: String, document: Option<String> },
+    /// Open an http(s) URL in the person's browser (`pimos_open` with `kind: "app"`).
+    OpenBrowser { url: String },
+    /// The agent asked what tabs or selection are currently open in the active chat's canvas.
+    Query { session: String, request: String, what: String },
+}
+
+fn valid_workspace_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if !trimmed.starts_with("/workspace/") {
+        return false;
+    }
+    if trimmed.chars().any(|c| matches!(c, '?' | '#' | '\\' | '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}')) {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    parts.len() >= 3 && !parts[2..].iter().any(|p| p.is_empty() || *p == "." || *p == "..")
+}
+
+/// Parses a LiveSocket notice (`kind`, `data`) into a typed [`CanvasNotice`], matching
+/// `packages/server/src/canvas-tools.ts`, `packages/app/src/pimos-hooks.ts`, and `web/src/lib/pimos-links.ts`.
+pub fn parse_canvas_notice(kind: &str, data: &Value) -> Option<CanvasNotice> {
+    let obj = data.as_object()?;
+    let non_empty = |key: &str| obj.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    match kind {
+        "canvas_open" => {
+            let path = non_empty("path").filter(|p| valid_workspace_path(p))?;
+            let session = non_empty("session").or_else(|| non_empty("chatId"));
+            let line = obj.get("line").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+            Some(CanvasNotice::OpenFile { session, path, line })
+        }
+        "pimos_open" => {
+            let session = non_empty("chatId").or_else(|| non_empty("session"));
+            let target = obj.get("target")?.as_object()?;
+            let t_str = |key: &str| target.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            match target.get("kind").and_then(Value::as_str)? {
+                "file" => {
+                    let path = t_str("path").filter(|p| valid_workspace_path(p))?;
+                    Some(CanvasNotice::OpenFile { session, path, line: None })
+                }
+                "computer-app" => {
+                    let app_id = t_str("appId")?;
+                    let document = match t_str("document") {
+                        Some(doc) if valid_workspace_path(&doc) => Some(doc),
+                        Some(_) => return None,
+                        None => None,
+                    };
+                    Some(CanvasNotice::OpenApp { session, app_id, document })
+                }
+                "app" => {
+                    let url = t_str("url")?;
+                    let lower = url.to_ascii_lowercase();
+                    (lower.starts_with("https://") || lower.starts_with("http://")).then_some(CanvasNotice::OpenBrowser { url })
+                }
+                _ => None,
+            }
+        }
+        "canvas_query" => {
+            let session = non_empty("session")?;
+            let request = non_empty("request")?;
+            let what = non_empty("what")?;
+            Some(CanvasNotice::Query { session, request, what })
+        }
+        _ => None,
+    }
+}

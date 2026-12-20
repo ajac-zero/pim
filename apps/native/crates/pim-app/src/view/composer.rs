@@ -51,7 +51,7 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_edit(|s: &mut Pim| &mut s.composer)
         .on_submit(|s: &mut Pim, tx| s.send(tx));
 
-    let mut pill_el = col().key("composer").w_full().max_w(PILL_MAX_WIDTH).px(16.0).py(12.0).gap(8.0).radius(16.0).continuous_corners().fill(t.surface).border(1.0, t.card_border).shadow(4.0, 16.0, t.shadow_color);
+    let mut pill_el = col().key("composer").w_full().max_w(PILL_MAX_WIDTH).px(16.0).py(13.0).gap(9.0).radius(18.0).continuous_corners().fill(t.surface).border(1.0, t.card_border).shadow(4.0, 20.0, t.shadow_color);
 
     if let Some(target) = s.reply_mode.as_ref().filter(|r| r.target_node_id.is_some()) {
         pill_el = pill_el.child(
@@ -147,7 +147,7 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(row().key("composer-attach").size(28.0, 28.0).radius(14.0).center().role("button").label("Attach a workspace file").help("Attach a workspace file").focusable(true).border(1.0, t.border).hover_fill(t.secondary).child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground)).on_press(|s: &mut Pim| s.toggle_chat_attach()));
+        .child(row().key("composer-attach").size(28.0, 28.0).radius(14.0).center().role("button").label("Attach a workspace file").help("Attach a workspace file").focusable(true).fill(t.frame_tile).border(1.0, t.border).hover_fill(t.frame_tile_hover).child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground)).on_press(|s: &mut Pim| s.toggle_chat_attach()));
     if is_new_chat && s.agents.len() > 1 {
         controls = controls.child(agent_picker(s, k, layer));
     }
@@ -201,11 +201,12 @@ fn agent_picker(s: &Pim, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// Square thumbnail preview of a pasted clipboard image with a top-right remove button.
 pub(crate) fn pasted_image_thumb(idx: usize, pixels: &rune::Pixels, prefix: &str, t: &Tokens, on_remove: impl Fn(&mut Pim) + 'static) -> El {
-    let thumb = el().size(56.0, 56.0).pixels_fit(pixels, SurfaceFit::Fill).border(1.0, t.border);
+    let thumb = el().size(56.0, 56.0).radius(10.0).continuous_corners().pixels_fit(pixels, SurfaceFit::Fill).border(1.0, t.border);
     let rm = row()
         .key(format!("{prefix}-rm-{idx}"))
         .absolute(38.0, 2.0)
         .size(16.0, 16.0)
+        .radius(8.0)
         .center()
         .fill(Color::BLACK.alpha(0.72))
         .role("button")
@@ -239,9 +240,9 @@ pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<E
             .label(format!("Model: {title}"))
             .help(title)
             .focusable(true)
-            .fill(t.muted)
+            .fill(t.frame_tile)
             .border(1.0, t.border)
-            .hover_fill(t.secondary)
+            .hover_fill(t.frame_tile_hover)
             .child(crate::icons::model_logo_el(prov, mid, 13.5, t.foreground))
             .child(text(short_name).font(font(12.0, 500.0)).color(t.foreground))
             .on_press(|s: &mut Pim| s.toggle_menu(Menu::Model));

@@ -61,7 +61,8 @@ fn chat_header(s: &Pim, t: &Tokens, pane_w: f32) -> El {
         .radius(12.0)
         .continuous_corners()
         .center_y()
-        .fill(t.muted)
+        .fill(t.frame_tile)
+        .border(1.0, t.border)
         .child(agent_avatar(s, agent, agent_name, 16.0, t))
         .child(text(agent_name.to_string()).font(font(12.0, 500.0)).color(t.muted_foreground));
 
@@ -161,8 +162,8 @@ fn chat_header(s: &Pim, t: &Tokens, pane_w: f32) -> El {
     row()
         .key("chat-header")
         .w_full()
-        .h(48.0)
-        .px(20.0)
+        .h(52.0)
+        .px(22.0)
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
@@ -187,12 +188,22 @@ fn new_chat_body(s: &Pim, t: &Tokens) -> El {
         .center()
         .gap(12.0)
         .px(28.0)
-        .child(agent_avatar(s, agent, &name, 56.0, t).shadow(6.0, 18.0, color.alpha(0.24)))
-        .child(text(format!("Chat with {name}")).font(t.title_font(600.0)).color(t.foreground));
+        .pb(80.0)
+        .child(agent_avatar(s, agent, &name, 58.0, t).shadow(6.0, 22.0, color.alpha(0.28)))
+        .child(text(format!("Chat with {name}")).font(font(20.0, 600.0)).color(t.foreground));
     if !role.is_empty() {
-        inner = inner.child(meta(role, t.muted_foreground));
+        inner = inner.child(
+            row()
+                .px(11.0)
+                .py(4.0)
+                .radius(12.0)
+                .continuous_corners()
+                .fill(t.frame_tile)
+                .border(1.0, t.border)
+                .child(text(role.to_string()).font(font(12.0, 500.0)).color(t.muted_foreground)),
+        );
     }
-    inner = inner.child(meta("Send a message below to start.", t.muted_foreground).wrap());
+    inner = inner.child(text("Send a message below to start.".to_string()).font(font(13.5, 400.0)).color(t.muted_foreground).wrap());
     inner
 }
 
@@ -380,12 +391,13 @@ fn render_node_body(
                 let bubble = col()
                     .key(format!("user-{}", node.id))
                     .max_w(520.0)
-                    .px(15.0)
-                    .py(10.0)
-                    .radius(14.0)
+                    .px(16.0)
+                    .py(10.5)
+                    .radius(16.0)
                     .continuous_corners()
                     .gap(6.0)
                     .fill(t.bubble)
+                    .border(1.0, t.card_border)
                     .child(text(clean_body).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
                 stack = stack.child(bubble);
             }
@@ -594,15 +606,15 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
     let toggle_id = act.id.clone();
     let mut head = row()
         .key(format!("activity-{}", act.id))
-        .h(26.0)
-        .px(10.0)
-        .gap(6.0)
-        .radius(8.0)
+        .h(28.0)
+        .px(11.0)
+        .gap(7.0)
+        .radius(14.0)
         .continuous_corners()
         .center_y()
-        .fill(t.muted)
+        .fill(t.frame_tile)
         .border(1.0, t.border)
-        .hover_fill(t.secondary)
+        .hover_fill(t.frame_tile_hover)
         .role("button")
         .label(label.clone())
         .expanded(open)

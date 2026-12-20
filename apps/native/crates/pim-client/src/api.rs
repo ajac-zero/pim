@@ -332,6 +332,11 @@ impl Client {
         serde_json::from_slice(&response.body).map_err(|e| Error::Decode(format!("write {path}: {e}")))
     }
 
+    /// Reads a computer app's metadata (`GET /api/computer-apps/:id`), for `canvas_open_app` notices.
+    pub fn computer_app(&self, id: &str) -> Result<Value> {
+        self.call(Method::Get, &format!("/api/computer-apps/{}", encode(id)), None)
+    }
+
     // ---- outposts ----
 
     pub fn outposts(&self) -> Result<Vec<Outpost>> {

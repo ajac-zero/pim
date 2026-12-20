@@ -4,13 +4,29 @@
 //! document is live at a time: the one in focus. Others show as a compact card that brings them into focus. Each
 //! document keeps its own drafts and answers while it is out of focus.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use openui_lang::Library;
 use openui_lang::ordered::OJ;
-use openui_rune::{Controller, HostEvent, OpenUiState, Policy};
+use openui_lang::runtime::Effect;
+use openui_rune::{Controller, FetchOutcome, HostEvent, OpenUiState, Policy};
+use pim_client::model::FileKind;
 use serde_json::{Map, Value, json};
+
+/// Tools exposed to `.openui` `Query(...)` and `Mutation(...)` statements (matching `web/src/lib/openui.ts`).
+pub const AVAILABLE_TOOLS: [&str; 3] = ["workspace_read", "workspace_write", "workspace_list"];
+
+/// A `Query` or `Mutation` fetch emitted by `openui-rune` that the host needs to run off the UI thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingFetch {
+    pub doc_key: String,
+    pub generation: u64,
+    pub id: u64,
+    pub tool: String,
+    pub args: Value,
+    pub mutation: bool,
+}
 
 /// The stock OpenUI library plus Pim's `@Copy(text)` action (`packages/ui-lang/src/catalog.ts`) and `@OpenLink(url)`,
 /// which stands in for `@OpenUrl` (see [`through_open_link`]).
@@ -100,6 +116,12 @@ struct Doc {
     state: OpenUiState,
     /// What was last given to the controller, so an unchanged source is not parsed again.
     fed: (usize, u64, bool),
+    /// Last source string fed to this document, kept so watched-file reloads can re-run queries.
+    last_source: String,
+    /// `(generation, fetch_id)` pairs already dispatched to a background worker.
+    in_flight: HashSet<(u64, u64)>,
+    /// Workspace paths read via `workspace_read`, so `file_changed` notices reload this canvas.
+    queried_paths: HashSet<String>,
 }
 
 fn fingerprint(text: &str) -> u64 {
@@ -135,15 +157,72 @@ impl UiHost {
             policy.allowed_url_hosts.clear();
             let mut state = OpenUiState { controller: Controller::with_library(library()), ..OpenUiState::new() };
             *state.controller.policy_mut() = policy;
-            Doc { state, fed: (usize::MAX, 0, false) }
+            Doc { state, fed: (usize::MAX, 0, false), last_source: String::new(), in_flight: HashSet::new(), queried_paths: HashSet::new() }
         });
         let stamp = (source.len(), fingerprint(source), complete);
         if doc.fed == stamp {
             return;
         }
         doc.fed = stamp;
+        doc.last_source = source.to_string();
         doc.state.controller.set_source(&through_open_link(source), complete);
         doc.state.sync_edits();
+    }
+
+    /// Re-runs a document's runtime queries (for example after a watched workspace file changed)
+    /// while preserving retained user drafts in `OpenUiState`.
+    pub fn reload_doc(&mut self, key: &str) {
+        let Some(doc) = self.docs.get_mut(key) else { return };
+        if doc.last_source.is_empty() {
+            return;
+        }
+        doc.state.controller.restart();
+        doc.in_flight.clear();
+        doc.state.controller.set_source(&through_open_link(&doc.last_source), true);
+        doc.state.sync_edits();
+    }
+
+    /// Returns any newly issued `Query`/`Mutation` fetches from the live document and marks them in flight.
+    pub fn take_pending_fetches(&mut self) -> Vec<PendingFetch> {
+        let Some(doc_key) = self.focus.clone() else { return Vec::new() };
+        let Some(doc) = self.docs.get_mut(&doc_key) else { return Vec::new() };
+        let generation = doc.state.controller.generation();
+        let mut out = Vec::new();
+        for effect in doc.state.controller.pending_fetches() {
+            if let Effect::Fetch { id, tool, args, mutation, .. } = effect
+                && doc.in_flight.insert((generation, *id))
+            {
+                out.push(PendingFetch { doc_key: doc_key.clone(), generation, id: *id, tool: tool.clone(), args: args.to_json(), mutation: *mutation });
+            }
+        }
+        out
+    }
+
+    /// Delivers the result of an asynchronous `Query`/`Mutation` fetch back to its document's controller.
+    pub fn complete_fetch(&mut self, doc_key: &str, generation: u64, id: u64, outcome: FetchOutcome, now_ms: u64) -> bool {
+        let Some(doc) = self.docs.get_mut(doc_key) else { return false };
+        doc.in_flight.remove(&(generation, id));
+        let tools: Vec<String> = AVAILABLE_TOOLS.iter().map(|t| (*t).to_string()).collect();
+        let ok = doc.state.controller.complete_fetch(generation, id, outcome, &tools, now_ms);
+        if ok {
+            doc.state.sync_edits();
+        }
+        ok
+    }
+
+    /// Records a workspace path read by `workspace_read` so `file_changed` notices refresh this document.
+    pub fn record_queried_path(&mut self, doc_key: &str, path: &str) -> bool {
+        self.docs.get_mut(doc_key).is_some_and(|doc| doc.queried_paths.insert(path.to_string()))
+    }
+
+    /// Returns whether `doc_key` either IS `path` or queried `path` via `workspace_read`.
+    pub fn doc_uses_path(&self, doc_key: &str, path: &str) -> bool {
+        doc_key.strip_prefix("canvas:") == Some(path) || self.docs.get(doc_key).is_some_and(|doc| doc.queried_paths.contains(path))
+    }
+
+    /// Pumps any in-flight embedded/allowed image assets owned by the live OpenUI controller.
+    pub fn pump_live_assets(&mut self) -> bool {
+        self.live().controller.pump_assets()
     }
 
     pub fn has(&self, key: &str) -> bool {
@@ -243,6 +322,94 @@ pub fn values_of(form: &Map<String, Value>) -> Map<String, Value> {
     form.iter().map(|(k, v)| (k.clone(), json!(pim_client::transcript::plain(v)))).collect()
 }
 
+/// Validates a workspace path argument from an OpenUI `Query`/`Mutation` (matching `web/src/lib/openui.ts`).
+pub fn normalize_workspace_path(value: &Value, allow_root: bool) -> Result<String, String> {
+    let raw = value.as_str().map(str::trim).unwrap_or("");
+    if allow_root && (raw.is_empty() || raw == "/workspace") {
+        return Ok("/workspace".to_string());
+    }
+    crate::images::canonical_workspace_path(raw).ok_or_else(|| format!("{raw} is not a file under /workspace: use an absolute workspace path"))
+}
+
+/// Converts a read workspace file into its OpenUI runtime value: parsed JSON for `.json` files,
+/// or `{ path, text }` for all other files (matching `web/src/lib/openui.ts::fileValueOf`).
+pub fn file_value_of(path: &str, text: &str) -> openui_lang::Value {
+    if path.ends_with(".json")
+        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+    {
+        return openui_lang::Value::from_json(&parsed);
+    }
+    openui_lang::Value::from_json(&json!({ "path": path, "text": text }))
+}
+
+/// Runs an OpenUI `Query`/`Mutation` workspace tool against `pim_client::Client` off the UI thread.
+///
+/// Returns `Ok((outcome, watched_path))` for every normal completion or tool error (including 404/400),
+/// and `Err(error)` only when Pim refuses authentication (`401`/`403`/`410`).
+pub fn execute_workspace_tool(client: &pim_client::Client, tool: &str, args: &Value) -> Result<(FetchOutcome, Option<String>), pim_client::Error> {
+    match tool {
+        "workspace_read" => {
+            let path_val = args.get("path").unwrap_or(args);
+            let path = match normalize_workspace_path(path_val, false) {
+                Ok(p) => p,
+                Err(msg) => return Ok((FetchOutcome::Failed(msg), None)),
+            };
+            match client.read_file(&path) {
+                Ok(read) => {
+                    let val = file_value_of(&path, &read.text());
+                    Ok((FetchOutcome::Value(val), Some(path)))
+                }
+                Err(e) if e.is_unauthorized() => Err(e),
+                Err(e) => Ok((FetchOutcome::Failed(e.message()), None)),
+            }
+        }
+        "workspace_write" => {
+            let path_val = args.get("path").unwrap_or(&Value::Null);
+            let path = match normalize_workspace_path(path_val, false) {
+                Ok(p) => p,
+                Err(msg) => return Ok((FetchOutcome::Failed(msg), None)),
+            };
+            let content = match args.get("content") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Null) | None => String::new(),
+                Some(other) => serde_json::to_string(other).unwrap_or_default(),
+            };
+            match client.write_file(&path, &content, None, false) {
+                Ok(_) => Ok((FetchOutcome::Value(openui_lang::Value::from_json(&json!({ "path": path, "written": true }))), None)),
+                Err(e) if e.is_unauthorized() => Err(e),
+                Err(e) => Ok((FetchOutcome::Failed(e.message()), None)),
+            }
+        }
+        "workspace_list" => {
+            let path_val = args.get("path").unwrap_or(&Value::Null);
+            let path = match normalize_workspace_path(path_val, true) {
+                Ok(p) => p,
+                Err(msg) => return Ok((FetchOutcome::Failed(msg), None)),
+            };
+            match client.list_files(&path) {
+                Ok(listing) => {
+                    let entries: Vec<Value> = listing
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            json!({
+                                "name": e.name,
+                                "path": e.path,
+                                "type": if e.kind == FileKind::Directory { "directory" } else { "file" },
+                                "size": e.size,
+                            })
+                        })
+                        .collect();
+                    Ok((FetchOutcome::Value(openui_lang::Value::from_json(&Value::Array(entries))), None))
+                }
+                Err(e) if e.is_unauthorized() => Err(e),
+                Err(e) => Ok((FetchOutcome::Failed(e.message()), None)),
+            }
+        }
+        _ => Ok((FetchOutcome::NotFound, None)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +444,20 @@ c = Button("Say \"hi\" @OpenUrl(", Action([@OpenUrl("https://example.org")]))"#;
         let named = serde_json::json!({ "signup": { "email": { "componentType": "Input", "value": "a@b.c" } } });
         assert_eq!(fields_of(&named).unwrap()["email"], "a@b.c");
         assert_eq!(UiHost::form_markdown("Send it", &fields), "Send it\n- **name:** Ada\n- **agree:** true");
+    }
+
+    #[test]
+    fn workspace_path_validation_and_file_value_conversion_match_web() {
+        assert_eq!(normalize_workspace_path(&json!("/workspace/demos/data.json"), false).unwrap(), "/workspace/demos/data.json");
+        assert_eq!(normalize_workspace_path(&json!("/workspace"), true).unwrap(), "/workspace");
+        assert!(normalize_workspace_path(&json!("/workspace"), false).is_err());
+        assert!(normalize_workspace_path(&json!("/workspace/../etc/passwd"), false).is_err());
+        assert!(normalize_workspace_path(&json!("/etc/passwd"), false).is_err());
+
+        // `.json` files parse into structured OpenUI values; other files become `{ path, text }`.
+        let parsed = file_value_of("/workspace/demos/data.json", r#"{"count":3,"items":["a","b"]}"#);
+        assert_eq!(parsed.to_json(), json!({ "count": 3, "items": ["a", "b"] }));
+        let plain = file_value_of("/workspace/notes.md", "# Hello");
+        assert_eq!(plain.to_json(), json!({ "path": "/workspace/notes.md", "text": "# Hello" }));
     }
 }

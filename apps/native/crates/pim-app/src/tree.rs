@@ -25,6 +25,7 @@ pub enum NodeKind {
     Assistant {
         text: String,
         blocks: Vec<Block>,
+        sources: Vec<ImageSource>,
         error: Option<String>,
         streaming: bool,
         cost_usd: Option<f64>,
@@ -122,12 +123,12 @@ impl ConversationTree {
                     self.upsert_server_node(id.clone(), parent.clone(), NodeKind::User { text, images, sources }, timestamp, turn);
                     parent = Some(id);
                 }
-                Item::Assistant { id, text, blocks, error, streaming, timestamp, cost_usd } => {
+                Item::Assistant { id, text, blocks, sources, error, streaming, timestamp, cost_usd } => {
                     let activity = pending_activity.take();
                     self.upsert_server_node(
                         id.clone(),
                         parent.clone(),
-                        NodeKind::Assistant { text, blocks, error, streaming, cost_usd, activity },
+                        NodeKind::Assistant { text, blocks, sources, error, streaming, cost_usd, activity },
                         timestamp,
                         turn.max(1),
                     );
@@ -207,14 +208,23 @@ impl ConversationTree {
         (list.to_vec(), idx)
     }
 
-    /// Returns one adjacent dimmed sibling to peek at the side margin (`(sibling_id, on_right)`).
-    /// Prefers the next sibling on the right; if at the last sibling, peeks the previous sibling on the left.
-    pub fn peeking_sibling(&self, id: &str) -> Option<(String, bool)> {
+    /// Returns the immediate left and right adjacent sibling IDs for `id`, when they exist.
+    pub fn adjacent_siblings(&self, id: &str) -> (Option<String>, Option<String>) {
         let (siblings, idx) = self.siblings_of(id);
         if siblings.len() <= 1 {
-            return None;
+            return (None, None);
         }
-        if idx + 1 < siblings.len() { Some((siblings[idx + 1].clone(), true)) } else { Some((siblings[idx - 1].clone(), false)) }
+        let left = idx.checked_sub(1).and_then(|i| siblings.get(i)).cloned();
+        let right = siblings.get(idx + 1).cloned();
+        (left, right)
+    }
+
+    /// Returns one adjacent dimmed sibling to peek at the side margin (`(sibling_id, on_right)`).
+    /// Prefers the next sibling on the right; if at the last sibling, peeks the previous sibling on the left.
+    #[cfg(test)]
+    pub fn peeking_sibling(&self, id: &str) -> Option<(String, bool)> {
+        let (left, right) = self.adjacent_siblings(id);
+        if let Some(r) = right { Some((r, true)) } else { left.map(|l| (l, false)) }
     }
 
     /// Switches the active branch so `id` (and all of its ancestors) is centered in focus.
@@ -273,7 +283,7 @@ impl ConversationTree {
         self.insert_node(
             id.clone(),
             parent_id.map(str::to_string),
-            NodeKind::Assistant { text, blocks, error: None, streaming, cost_usd, activity: None },
+            NodeKind::Assistant { text, blocks, sources: Vec::new(), error: None, streaming, cost_usd, activity: None },
             timestamp,
             turn_index,
             true,

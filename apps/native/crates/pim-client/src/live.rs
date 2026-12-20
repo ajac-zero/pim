@@ -490,3 +490,121 @@ impl LiveCore {
         }
     }
 }
+
+/// A canvas instruction delivered over LiveSocket (`canvas_open`, `pimos_open`, or `canvas_query`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanvasNotice {
+    /// Open a workspace file (such as `/workspace/demos/openui-demo.openui`) in a chat's canvas.
+    OpenFile { session: Option<String>, path: String, line: Option<u32> },
+    /// Open a static computer app in a chat's canvas (`canvas_open_app` / `pim app open`).
+    OpenApp { session: Option<String>, app_id: String, document: Option<String> },
+    /// Open an http(s) URL in the person's browser (`pimos_open` with `kind: "app"`).
+    OpenBrowser { url: String },
+    /// The agent asked what tabs or selection are currently open in the active chat's canvas.
+    Query { session: String, request: String, what: String },
+}
+
+fn valid_workspace_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if !trimmed.starts_with("/workspace/") {
+        return false;
+    }
+    if trimmed.chars().any(|c| matches!(c, '?' | '#' | '\\' | '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}')) {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    parts.len() >= 3 && !parts[2..].iter().any(|p| p.is_empty() || *p == "." || *p == "..")
+}
+
+/// Parses a LiveSocket notice (`kind`, `data`) into a typed [`CanvasNotice`], matching
+/// `packages/server/src/canvas-tools.ts`, `packages/app/src/pimos-hooks.ts`, and `web/src/lib/pimos-links.ts`.
+pub fn parse_canvas_notice(kind: &str, data: &Value) -> Option<CanvasNotice> {
+    let obj = data.as_object()?;
+    let non_empty = |key: &str| obj.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    match kind {
+        "canvas_open" => {
+            let path = non_empty("path").filter(|p| valid_workspace_path(p))?;
+            let session = non_empty("session").or_else(|| non_empty("chatId"));
+            let line = obj.get("line").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+            Some(CanvasNotice::OpenFile { session, path, line })
+        }
+        "pimos_open" => {
+            let session = non_empty("chatId").or_else(|| non_empty("session"));
+            let target = obj.get("target")?.as_object()?;
+            let t_str = |key: &str| target.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            match target.get("kind").and_then(Value::as_str)? {
+                "file" => {
+                    let path = t_str("path").filter(|p| valid_workspace_path(p))?;
+                    Some(CanvasNotice::OpenFile { session, path, line: None })
+                }
+                "computer-app" => {
+                    let app_id = t_str("appId")?;
+                    let document = match t_str("document") {
+                        Some(doc) if valid_workspace_path(&doc) => Some(doc),
+                        Some(_) => return None,
+                        None => None,
+                    };
+                    Some(CanvasNotice::OpenApp { session, app_id, document })
+                }
+                "app" => {
+                    let url = t_str("url")?;
+                    let lower = url.to_ascii_lowercase();
+                    (lower.starts_with("https://") || lower.starts_with("http://")).then_some(CanvasNotice::OpenBrowser { url })
+                }
+                _ => None,
+            }
+        }
+        "canvas_query" => {
+            let session = non_empty("session")?;
+            let request = non_empty("request")?;
+            let what = non_empty("what")?;
+            Some(CanvasNotice::Query { session, request, what })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod canvas_notice_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn canvas_notices_name_a_workspace_file_an_app_or_a_page_and_refuse_anything_else() {
+        let open = |session: Option<&str>, path: &str, line| CanvasNotice::OpenFile { session: session.map(str::to_string), path: path.into(), line };
+        assert_eq!(
+            parse_canvas_notice("canvas_open", &json!({ "session": "c1", "path": "/workspace/demos/openui-demo.openui", "line": 7 })),
+            Some(open(Some("c1"), "/workspace/demos/openui-demo.openui", Some(7)))
+        );
+        assert_eq!(
+            parse_canvas_notice("pimos_open", &json!({ "chatId": "c2", "target": { "kind": "file", "path": "/workspace/a.md" } })),
+            Some(open(Some("c2"), "/workspace/a.md", None))
+        );
+        assert_eq!(
+            parse_canvas_notice("pimos_open", &json!({ "target": { "kind": "computer-app", "appId": "app1", "document": "/workspace/a.openui" } })),
+            Some(CanvasNotice::OpenApp { session: None, app_id: "app1".into(), document: Some("/workspace/a.openui".into()) })
+        );
+        assert_eq!(
+            parse_canvas_notice("pimos_open", &json!({ "target": { "kind": "app", "url": "https://example.com/x" } })),
+            Some(CanvasNotice::OpenBrowser { url: "https://example.com/x".into() })
+        );
+        assert_eq!(
+            parse_canvas_notice("canvas_query", &json!({ "session": "c1", "request": "r1", "what": "tabs" })),
+            Some(CanvasNotice::Query { session: "c1".into(), request: "r1".into(), what: "tabs".into() })
+        );
+
+        for (kind, data) in [
+            ("canvas_open", json!({ "path": "/etc/passwd" })),
+            ("canvas_open", json!({ "path": "/workspace/../x.openui" })),
+            ("canvas_open", json!({ "path": "/workspace/x.openui?y=1" })),
+            ("canvas_open", json!({ "path": "/workspace/" })),
+            ("pimos_open", json!({ "target": { "kind": "app", "url": "javascript:alert(1)" } })),
+            ("pimos_open", json!({ "target": { "kind": "computer-app", "appId": "a", "document": "/tmp/x" } })),
+            ("canvas_query", json!({ "session": "c1" })),
+            ("file_changed", json!({ "path": "/workspace/x.openui" })),
+        ] {
+            assert_eq!(parse_canvas_notice(kind, &data), None, "{kind} {data}");
+        }
+    }
+}

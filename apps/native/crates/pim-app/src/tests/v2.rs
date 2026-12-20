@@ -371,3 +371,179 @@ fn agent_icons_fetch_asynchronously_with_auth_for_pim_and_without_token_for_exte
         crate::widgets::AgentAvatarKind::Emoji("✨".into())
     );
 }
+
+// ---- OpenUI files on the canvas ----
+
+/// A Live notice, as Pim's socket delivers it.
+fn notice(h: &mut Harness, kind: &'static str, data: Value) {
+    h.rt.update(move |s, tx| s.handle_notice(kind, &data, tx));
+    h.frames(2);
+}
+
+fn file_loaded(path: &'static str) -> impl FnMut(&Pim) -> bool {
+    move |s| s.canvas.file.as_ref().is_some_and(|f| f.path == path && !f.loading)
+}
+
+#[test]
+fn a_live_canvas_open_notice_opens_an_openui_file_full_bleed_and_waits_for_the_chat_it_names() {
+    let mut h = Harness::boot(|s| scenes::open_chat(s, false));
+    assert!(!h.rt.state.canvas_open());
+
+    // Paths that are not a file under /workspace are never opened.
+    notice(&mut h, "canvas_open", json!({ "session": "c1", "path": "/etc/passwd" }));
+    notice(&mut h, "canvas_open", json!({ "session": "c1", "path": "/workspace/../etc/trip.openui" }));
+    assert!(!h.rt.state.canvas_open() && h.rt.state.canvas.file.is_none());
+
+    // The agent's `canvas_open_file` call reaches the open chat: the file opens full-bleed beside the chat's PiP popup.
+    notice(&mut h, "canvas_open", json!({ "session": "c1", "path": "/workspace/trip.openui" }));
+    h.until("the file", file_loaded("/workspace/trip.openui"));
+    h.frames(3);
+    assert!(h.has("canvas") && h.has("canvas-openui") && h.has("pip-chat"));
+    assert_eq!(h.rt.state.canvas.file.as_ref().unwrap().kind, crate::state::FileKind2::OpenUi);
+    let canvas = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("canvas")).unwrap().rect;
+    assert!((canvas[2] - 1180.0).abs() < 2.0, "full-bleed: {canvas:?}");
+    assert!(h.rt.state.watched_files.contains("/workspace/trip.openui"), "an open .openui file is watched for changes");
+    assert!(h.rt.accessibility_json().to_string().contains("Where should I start?"), "the document is drawn by openui-rune");
+
+    // The same instruction for a chat that is not open waits for that chat, then opens in it.
+    notice(&mut h, "pimos_open", json!({ "chatId": "c2", "target": { "kind": "file", "path": "/workspace/notes.md" } }));
+    assert_eq!(h.rt.state.pending_canvas.get("c2").map(String::as_str), Some("/workspace/notes.md"));
+    assert_eq!(h.rt.state.canvas.file.as_ref().unwrap().path, "/workspace/trip.openui");
+    h.rt.update(|s, _| s.open_chat("c2"));
+    h.until("the file for c2", file_loaded("/workspace/notes.md"));
+    assert!(h.rt.state.pending_canvas.is_empty() && h.rt.state.canvas_open());
+}
+
+#[test]
+fn an_openui_file_in_the_files_page_opens_live_and_edits_back_to_a_preview() {
+    let mut h = Harness::boot(scenes::signed_in);
+    h.open_menu_page("files");
+    h.until("the files", |s| s.canvas.entries.data.is_some());
+    h.frames(2);
+    h.click("file-/workspace/trip.openui");
+    h.until("the file", file_loaded("/workspace/trip.openui"));
+    h.frames(3);
+    assert!(h.has("canvas-openui") && h.has("canvas-mode"));
+    assert!(h.rt.accessibility_json().to_string().contains("Where should I start?"));
+
+    // Source shows the text, Preview feeds the edited text back to the live document.
+    h.click("canvas-mode");
+    assert!(h.rt.state.canvas.file.as_ref().unwrap().editing && h.has("canvas-editor") && !h.has("canvas-openui"));
+    h.click("canvas-mode");
+    assert!(!h.rt.state.canvas.file.as_ref().unwrap().editing && h.has("canvas-openui"));
+}
+
+/// Where the tool calls go: `workspace_read` loads a file into the document, `workspace_write` saves from a button.
+const DATA_APP: &str = r#"root = Stack([title, saveBtn])
+title = TextContent(data.title)
+data = Query("workspace_read", {path: "/workspace/data.json"}, {title: "Loading"})
+saved = Mutation("workspace_write", {path: "/workspace/out.json", content: "[1]"})
+saveBtn = Button("Save it", Action([@Run(saved)]))"#;
+
+#[test]
+fn an_openui_document_reads_and_writes_workspace_files_and_refreshes_when_they_change() {
+    let fake = Fake::new();
+    fake.answer_bytes("/api/files/content?path=%2Fworkspace%2Fdata.openui", DATA_APP.as_bytes().to_vec());
+    fake.answer_bytes("/api/files/content?path=%2Fworkspace%2Fdata.json", br#"{"title":"Hello from the workspace"}"#.to_vec());
+    let mut h = Harness::boot_with(fake, Arc::new(MemoryStore::new()), |s| scenes::open_chat(s, false), true);
+    notice(&mut h, "canvas_open", json!({ "session": "c1", "path": "/workspace/data.openui" }));
+    h.until("the file", file_loaded("/workspace/data.openui"));
+
+    // `workspace_read`: the file's JSON replaces the query's default, and the path is now watched.
+    h.until("the data", |s| s.ui.doc_uses_path("canvas:/workspace/data.openui", "/workspace/data.json"));
+    h.frames(3);
+    assert!(h.rt.accessibility_json().to_string().contains("Hello from the workspace"));
+    assert!(h.rt.state.watched_files.contains("/workspace/data.json"));
+    assert_eq!(h.fake.count("GET", "/api/files/content?path=%2Fworkspace%2Fdata.json"), 1);
+
+    // `workspace_write`: the button writes exactly what the document built, to the path it named.
+    let button = h.rt.find_by_role("button", "Save it").expect("the Save it button");
+    let (x, y) = (button.rect[0] + button.rect[2] * 0.5, button.rect[1] + button.rect[3] * 0.5);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_up(x, y);
+    h.until_sent("the write", "PUT", "/api/files/content?path=%2Fworkspace%2Fout.json", 1);
+    let written: Vec<Vec<u8>> =
+        h.fake.log.lock().unwrap().iter().filter(|r| r.method.as_str() == "PUT" && r.url.contains("out.json")).filter_map(|r| r.body.clone()).collect();
+    assert_eq!(written, vec![b"[1]".to_vec()]);
+
+    // A change to the file it read reloads the document with the new data.
+    h.fake.answer_bytes("/api/files/content?path=%2Fworkspace%2Fdata.json", br#"{"title":"Changed on disk"}"#.to_vec());
+    notice(&mut h, "file_changed", json!({ "path": "/workspace/data.json" }));
+    h.until("the new data", |s| s.ui.doc_uses_path("canvas:/workspace/data.openui", "/workspace/data.json"));
+    for _ in 0..200 {
+        h.frames(2);
+        if h.rt.accessibility_json().to_string().contains("Changed on disk") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(h.rt.accessibility_json().to_string().contains("Changed on disk"));
+}
+
+#[test]
+fn the_agents_latest_canvas_open_file_call_opens_the_file_once_the_chat_loads() {
+    let mut h = Harness::boot(|s| scenes::open_chat(s, false));
+    let page: pim_client::model::ChatPage = serde_json::from_value(json!({ "messages": [
+        { "id": "m1", "role": "user", "timestamp": 1, "parts": [{ "type": "text", "text": "Open the form" }] },
+        { "id": "m2", "role": "assistant", "timestamp": 2, "parts": [
+            { "type": "tool-call", "id": "t1", "name": "canvas_open_file", "arguments": { "path": "/workspace/trip.openui" } }] },
+        { "id": "m3", "role": "tool", "timestamp": 3, "parts": [{ "type": "tool-result", "id": "t1", "name": "canvas_open_file", "content": [], "error": false }] },
+        { "id": "m4", "role": "assistant", "timestamp": 4, "parts": [{ "type": "text", "text": "Opened it." }] }
+    ], "liveCursor": "c:1:1" })).unwrap();
+    let view = pim_client::view::ChatView::from_page("c1", &page, false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.rt.update(move |s, _| s.events = Some(rx));
+    tx.send(pim_client::Event::Chat(std::sync::Arc::new(view.clone()))).unwrap();
+    h.until("the file", file_loaded("/workspace/trip.openui"));
+    assert!(h.rt.state.canvas_open());
+
+    // Closing it and receiving the same chat again does not open it a second time.
+    h.rt.update(|s, _| s.tabs.active_tab_mut().canvas_open = false);
+    tx.send(pim_client::Event::Chat(std::sync::Arc::new(view))).unwrap();
+    h.frames(6);
+    assert!(!h.rt.state.canvas_open());
+}
+
+// ---- forks ----
+
+/// The x origin and width of a turn's body, as the chat draws it.
+fn turn_box(h: &Harness, id: &str) -> (f32, f32) {
+    let key = format!("turn-active-{id}");
+    let rect = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key.as_str())).unwrap_or_else(|| panic!("no element {key}")).rect;
+    (rect[0], rect[2])
+}
+
+#[test]
+fn an_active_turn_keeps_the_reading_columns_origin_and_width_with_a_left_right_or_both_siblings() {
+    let mut h = Harness::boot(|s| scenes::open_chat(s, false));
+    let baseline = turn_box(&h, "4");
+    assert!(!h.has("fork-peek-5"), "message 4 has no fork yet");
+    assert!(baseline.1 > 300.0, "a real reading column: {baseline:?}");
+
+    // Message 5 is the first of the siblings; each fork below is added after it.
+    let tree = h.rt.state.trees.get_mut("c1").unwrap();
+    let fork_a = tree.add_reply_fork(Some("4"), "Try Porto instead of Sintra".into(), 10);
+    let fork_b = tree.add_reply_fork(Some("4"), "Keep it to one city, with lots of coffee".into(), 11);
+
+    // Active = first sibling: a right sibling only. Active = last: a left sibling only. Active = middle: both.
+    let cases = [("5", vec![], vec![fork_a.as_str()]), (fork_b.as_str(), vec![fork_a.as_str()], vec![]), (fork_a.as_str(), vec!["5"], vec![fork_b.as_str()])];
+    for (active, lefts, rights) in cases {
+        h.rt.update(|s, _| {
+            let id = active.to_string();
+            s.trees.get_mut("c1").unwrap().select_node(&id);
+        });
+        h.frames(3);
+        assert_eq!(turn_box(&h, active), baseline, "active {active}: the forked turn must sit where an unforked one does");
+        let active_rect = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(format!("turn-active-{active}").as_str())).unwrap().rect;
+        for left in lefts {
+            let peek = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(format!("fork-peek-{left}").as_str())).unwrap().rect;
+            assert!(peek[0] + peek[2] <= active_rect[0], "the left sibling {left} sits in the margin: {peek:?} vs {active_rect:?}");
+        }
+        for right in rights {
+            let peek = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(format!("fork-peek-{right}").as_str())).unwrap().rect;
+            assert!(peek[0] >= active_rect[0] + active_rect[2], "the right sibling {right} sits in the margin: {peek:?} vs {active_rect:?}");
+        }
+        // The message before the fork, and every later turn, stay where they were too.
+        assert_eq!(turn_box(&h, "4").0, baseline.0);
+    }
+}

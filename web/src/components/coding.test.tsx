@@ -314,7 +314,6 @@ const modelSettings: ModelSettings = {
   utility: { model: null, default: null, choices: [] },
   compaction: { model: null, default: null, choices: [] },
   chatgpt: { connected: false, email: null, error: null },
-  chatgptImages: { connected: false, email: null },
   providers: [],
 };
 

@@ -144,7 +144,6 @@ describe("Refreshing a provider's models", () => {
                 providers: [provider],
                 choices: [],
                 chatgpt: { connected: false },
-                chatgptImages: { connected: false },
               } as never
             }
             admin={false}

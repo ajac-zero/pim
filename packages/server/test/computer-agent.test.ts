@@ -25,7 +25,7 @@ const real = describeWith(hasNats());
 const browsers = join(homedir(), ".agent-browser/browsers");
 const CHROME = process.env.PIM_TEST_CHROME ?? (existsSync(browsers) ? readdirSync(browsers, { withFileTypes: true }).map((e) => join(browsers, e.name, "chrome")).find(existsSync) : undefined);
 const COMPUTER = fileURLToPath(new URL("../../../services/computer/pim-computer.ts", import.meta.url));
-/** A real 1x1 PNG, which the image endpoint draws. */
+/** A real 1x1 PNG, which a message may carry as an attachment. */
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==", "base64");
 
 real("an agent on a paired computer", () => {
@@ -41,7 +41,6 @@ real("an agent on a paired computer", () => {
 	let home: string;
 	let root: string;
 	let token: string;
-	let images: ReturnType<typeof createServer> | undefined;
 	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
 	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
 	const transcript = async () => {
@@ -78,18 +77,14 @@ real("an agent on a paired computer", () => {
 		expect(registered.status).toBe(201);
 		ownerId = registered.json.account.ownerId;
 		chatId = (await web.call("POST", "/api/sessions", { title: "Work" })).json.id;
-		// An image endpoint, for generate_image: it answers every request with a real 1x1 PNG.
-		images = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ b64_json: PNG.toString("base64") }] })));
-		await new Promise<void>((resolve) => images!.listen(0, "127.0.0.1", resolve));
 		pulse = await NatsPulse.connect(d.nats.url);
 		stopShown = pulse.subscribeNotices(ownerId, (notice) => void (notice.kind === "pimos_open" && shown.push(notice.data)));
-		runner = await start(d, "runner", { pollMs: 40, providers: () => [faux.provider] }, { PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: stack.url("gate"), OPENAI_API_KEY: "sk-images", PIM_OPENAI_BASE_URL: `http://127.0.0.1:${(images.address() as { port: number }).port}/v1`, PIM_IMAGE_MODEL: "openai/gpt-image-1" });
+		runner = await start(d, "runner", { pollMs: 40, providers: () => [faux.provider] }, { PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: stack.url("gate") });
 	}, 180_000);
 	afterAll(async () => {
 		stopShown?.();
 		await pulse?.close();
 		daemon?.kill("SIGKILL");
-		images?.close();
 		await Promise.allSettled([runner?.close(), gate?.close()]);
 		await app?.db.end();
 		d?.nats.stop();
@@ -341,16 +336,6 @@ real("an agent on a paired computer", () => {
 		expect(read[0]!.mimeType).toBe("image/jpeg");
 		expect(fitted(read[0]!).length).toBeLessThan(750_000);
 		expect(note).toContain("photo.jpg");
-	}, 120_000);
-
-	it("keeps drawn images in Pim-managed files without implicitly writing to the Outpost disk", async () => {
-		const end = await ask("draw a kite", toolUse(fauxToolCall("generate_image", { prompt: "a red kite", path: "/workspace/images/kite.png" })));
-		await end();
-		const answer = JSON.parse((await results("generate_image")).at(-1)!);
-		expect(answer.artifact).toMatchObject({ type: "image_artifact", path: "/workspace/images/kite.png" });
-		expect(existsSync(join(root, "images/kite.png"))).toBe(false);
-		const shown = await fetch(`${base(gate)}/api/files/content?path=${encodeURIComponent("/workspace/images/kite.png")}`, { headers: { "x-pim-ingress-secret": web.ingress, cookie: web.cookie } });
-		expect(Buffer.from(await shown.arrayBuffer()).equals(PNG)).toBe(true);
 	}, 120_000);
 
 	it("lets an app beside the chat add to it or send to it as the person with no allow step, and the agent answers as to any message", async () => {

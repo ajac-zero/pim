@@ -23,7 +23,6 @@ import {
 import { imageContent } from "~/components/chat/composer";
 import { Markdown } from "~/components/chat/markdown-lazy";
 import { ReplyImages } from "~/components/chat/reply-blocks";
-import { FileLink } from "~/components/file-link";
 import { type TranslationKey, useI18n } from "~/components/i18n";
 import {
   AppWindow,
@@ -43,7 +42,6 @@ import {
   GitFork,
   Globe,
   History,
-  ImageIcon,
   Lightbulb,
   ListChecks,
   Loader2,
@@ -97,8 +95,6 @@ import {
   type Agent,
   type Approval,
   type ApprovalStatus,
-  FILES_ROOT,
-  fileContentUrl,
   pim,
   type UserContent,
 } from "~/lib/pim-api";
@@ -1228,57 +1224,6 @@ function ApprovalImage({ src }: { src: string }) {
   );
 }
 
-/* ---------------------------- generated images --------------------------- */
-
-/** The image `generate_image` saved, by its path in your files; null for an answer that isn't one (an error). */
-export function generatedImagePath(output: unknown): string | null {
-  if (typeof output !== "string") return null;
-  try {
-    const path = (JSON.parse(output) as { image?: { path?: unknown } }).image
-      ?.path;
-    return typeof path === "string" && path.startsWith(`${FILES_ROOT}/`)
-      ? path
-      : null;
-  } catch {
-    // Not JSON: an error the tool reported.
-    return null;
-  }
-}
-
-/** An image an agent made, from your files, opening the file. */
-export const GeneratedImage = memo(function GeneratedImage({
-  path,
-  prompt,
-}: {
-  path: string;
-  /** What the agent asked for: the image's description. */
-  prompt?: string;
-}) {
-  const { t } = useI18n();
-  const [missing, setMissing] = useState(false);
-  if (missing) {
-    return (
-      <p className="mb-4 w-fit rounded-2xl border px-3 py-2.5 text-muted-foreground text-sm">
-        {t("generatedImageDeleted")}
-      </p>
-    );
-  }
-  return (
-    <FileLink
-      path={path}
-      title={prompt}
-      className="mb-4 block w-fit max-w-full overflow-hidden rounded-2xl border transition-opacity hover:opacity-90"
-    >
-      <img
-        src={fileContentUrl(path)}
-        alt={prompt ?? path.slice(path.lastIndexOf("/") + 1)}
-        onError={() => setMissing(true)}
-        className="block max-h-96 max-w-full object-contain sm:max-w-sm"
-      />
-    </FileLink>
-  );
-});
-
 /* ------------------------------- indicators ------------------------------ */
 
 /** The agent at work; with `since`, how long its model has been on its answer, counting up. */
@@ -1328,7 +1273,6 @@ const TOOL_STEPS: ReadonlyArray<[RegExp, TranslationKey, PimIcon]> = [
   [/^(?:outpost_)?browser_/, "stepUsingBrowser", Monitor],
   [/^(?:outpost_)?desktop_/, "stepUsingBrowser", Monitor],
   [/^(?:outpost_)?(app|artifact)_/, "stepArtifact", Shapes],
-  [/^generate_image$/, "stepImage", ImageIcon],
   [/^(note|recall|zoom|forget|optmem)$/, "stepMemory", Brain],
   [/scheduled?_task/, "stepSchedule", CalendarClock],
   [

@@ -23,7 +23,6 @@ export type DeploymentSettings = {
 	utilityModel: string | null;
 	memoryModel: string | null;
 	memoryLines: number;
-	imageModel: string | null;
 	limits: Limits;
 	publicUrl: string | null;
 	contentOrigin: string | null;
@@ -121,7 +120,6 @@ export function readDeployment(env: Env, origin: string, appsOrigin: string | un
 		if (lines < 8) throw new Error("must be at least 8");
 		return lines;
 	});
-	const imageModel = variable<string | null>("PIM_IMAGE_MODEL", null, (value) => (value === "off" ? null : model(value)));
 	const limits = Object.fromEntries(LIMIT_NAMES.map((name) => [name, variable<number | null>(limitVariable(name), null, count, 0)])) as unknown as Limits;
 	const publicUrl = variable<string | null>("PIM_PUBLIC_URL", null, url);
 	const contentOrigin = variable<string | null>("PIM_CONTENT_ORIGIN", null, (value) => {
@@ -151,7 +149,7 @@ export function readDeployment(env: Env, origin: string, appsOrigin: string | un
 	return {
 		settings: {
 			registration: policy.mode, maxAccounts: policy.maxAccounts, registrationsPerAddress: policy.perAddressPerDay, approvalPolicy, timeZone, model: defaultModel, models: allowed, utilityModel, memoryModel,
-			memoryLines, imageModel, limits, publicUrl: publicUrl ?? origin, contentOrigin: contentOrigin ?? appsOrigin ?? null, appsOrigin: apps, emailFrom,
+			memoryLines, limits, publicUrl: publicUrl ?? origin, contentOrigin: contentOrigin ?? appsOrigin ?? null, appsOrigin: apps, emailFrom,
 		},
 		variables,
 	};

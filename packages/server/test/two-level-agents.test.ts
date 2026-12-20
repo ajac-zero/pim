@@ -218,7 +218,7 @@ describe("the tools of a temporary agent's chat", () => {
 		expect(await hidden(temp!.chatId)).toEqual(expect.arrayContaining([...WORKER_HIDDEN, ...TEMPORARY_HIDDEN]));
 		for (const tool of ["note", "recall", "zoom", "forget", "move_memory", "create_memory_scope", "share_memory_scope", "manage_connectors", "add_custom_connector", "delegate", "create_agent", "update_agent", "trigger", "mark_task_chats_done"]) expect(await hidden(temp!.chatId)).toContain(tool);
 		// What it works with stays: the shell, files, the web, connectors' tools, coding and the clock are not in the list.
-		for (const tool of ["shell", "file_read", "fetch_url", "http_request", "connector_tools", "connector_call", "coding_start", "current_time", "read_skill", "generate_image", "ui_state"]) expect(await hidden(temp!.chatId)).not.toContain(tool);
+		for (const tool of ["shell", "file_read", "fetch_url", "http_request", "connector_tools", "connector_call", "coding_start", "current_time", "read_skill", "ui_state"]) expect(await hidden(temp!.chatId)).not.toContain(tool);
 		// A permanent agent's task keeps its memory; only a temporary agent has none.
 		const hiddenFromPeer = await hidden(peer!.chatId);
 		expect(hiddenFromPeer).toEqual(expect.arrayContaining([...WORKER_HIDDEN]));

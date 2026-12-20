@@ -417,7 +417,6 @@ const translations = {
     attachedImage: "Attached image",
     addedFromApp: "Added from {app}",
     sentViaApp: "via {app}",
-    generatedImageDeleted: "This image is no longer in your files.",
     approvalImageMissing:
       "This image can't be shown: it moved or changed since it was asked for.",
     imagesOnly: "Only PNG, JPEG, WebP and GIF images can be attached.",
@@ -574,7 +573,6 @@ const translations = {
     stepWebRequest: "Making a web request",
     stepUsingBrowser: "Using the browser",
     stepArtifact: "Working on an app",
-    stepImage: "Making an image",
     stepMemory: "Going through its memory",
     stepSchedule: "Scheduling",
     stepApps: "Using your connectors",
@@ -726,15 +724,6 @@ const translations = {
     workersAI: "Workers AI",
     providerOn: "On",
     chatGPTPlan: "ChatGPT plan",
-    chatGPTImages: "ChatGPT images",
-    chatGPTImagesHint:
-      "Draw images with your plan instead of Workers AI, the way Codex does. Your computer sends the request, since ChatGPT blocks Cloudflare. It uses an unofficial route that OpenAI can change, and needs Plus or Pro.",
-    chatGPTImagesConnected:
-      "Connected as {email}. Agents draw images with your plan.",
-    chatGPTImagesWhyPaste:
-      "This is a separate sign-in from the plan above, and it can only send you back to an address on your own device (localhost), which Pim can't receive from the internet. So you carry that address over to Pim yourself, this once.",
-    chatGPTImagesStepCopy:
-      "The tab ends on a localhost page that doesn't load. That's expected. Copy the whole address from its address bar.",
     addProvider: "Add provider",
     providerName: "Name",
     providerAddress: "Address",
@@ -1246,8 +1235,6 @@ const translations = {
     deploymentOff: "Off",
     deploymentMemoryModel: "Memory model",
     deploymentSameAsDefault: "The default model",
-    deploymentImageModel: "Image model",
-    deploymentImageModelHint: "Makes the images agents draw, on Workers AI.",
     deploymentApps: "Apps",
     deploymentAppsHint:
       "The apps Pim brings, for everyone here. One you turn off leaves agents' tools within a minute; the notes people have stay theirs.",
@@ -2653,7 +2640,6 @@ const translations = {
     attachedImage: "Imagen adjunta",
     addedFromApp: "Añadido desde {app}",
     sentViaApp: "mediante {app}",
-    generatedImageDeleted: "Esta imagen ya no está en tus archivos.",
     approvalImageMissing:
       "No se puede mostrar esta imagen: se movió o cambió desde que se pidió.",
     imagesOnly: "Solo se pueden adjuntar imágenes PNG, JPEG, WebP y GIF.",
@@ -2813,7 +2799,6 @@ const translations = {
     stepWebRequest: "Haciendo una solicitud web",
     stepUsingBrowser: "Usando el navegador",
     stepArtifact: "Trabajando en una app",
-    stepImage: "Creando una imagen",
     stepMemory: "Repasando su memoria",
     stepSchedule: "Programando",
     stepApps: "Usando tus conectores",
@@ -2968,15 +2953,6 @@ const translations = {
     workersAI: "Workers AI",
     providerOn: "Activo",
     chatGPTPlan: "Plan de ChatGPT",
-    chatGPTImages: "Imágenes de ChatGPT",
-    chatGPTImagesHint:
-      "Dibuja imágenes con tu plan en lugar de Workers AI, como lo hace Codex. Tu computadora envía la solicitud, porque ChatGPT bloquea a Cloudflare. Usa una vía no oficial que OpenAI puede cambiar, y requiere Plus o Pro.",
-    chatGPTImagesConnected:
-      "Conectado como {email}. Los agentes dibujan imágenes con tu plan.",
-    chatGPTImagesWhyPaste:
-      "Es un inicio de sesión aparte del plan de arriba, y solo puede devolverte a una dirección en tu propio dispositivo (localhost), que Pim no puede recibir desde internet. Por eso llevas tú esa dirección a Pim, esta única vez.",
-    chatGPTImagesStepCopy:
-      "La pestaña termina en una página de localhost que no carga. Es normal. Copia la dirección completa de la barra de direcciones.",
     addProvider: "Añadir proveedor",
     providerName: "Nombre",
     providerAddress: "Dirección",
@@ -3493,9 +3469,6 @@ const translations = {
     deploymentOff: "Desactivado",
     deploymentMemoryModel: "Modelo de memoria",
     deploymentSameAsDefault: "El modelo predeterminado",
-    deploymentImageModel: "Modelo de imágenes",
-    deploymentImageModelHint:
-      "Hace las imágenes que dibujan los agentes, en Workers AI.",
     deploymentApps: "Apps",
     deploymentAppsHint:
       "Las apps que trae Pim, para todos aquí. La que desactives deja las herramientas de los agentes en un minuto; las notas de cada persona siguen siendo suyas.",

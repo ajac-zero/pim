@@ -176,6 +176,10 @@ pub enum FileKind2 {
     Text,
     /// PNG, JPEG, WebP or GIF: drawn, not read as text.
     Image,
+    /// Standalone HTML file rendered in the native WebView (with Source toggle).
+    Html,
+    /// Static computer app (/computer-apps/:id) rendered live in the native WebView.
+    WebApp,
 }
 
 pub struct OpenFile {
@@ -189,6 +193,12 @@ pub struct OpenFile {
     pub saving: bool,
     pub editing: bool,
     pub error: Option<String>,
+    /// Live URL loaded by the native WebView for WebApp or resolved Html apps.
+    pub web_url: Option<String>,
+    /// Human-readable title (e.g. computer app title).
+    pub title: Option<String>,
+    /// Incremented when the user clicks Reload on a WebApp/Html canvas.
+    pub reload_seq: u64,
 }
 
 impl OpenFile {
@@ -826,35 +836,16 @@ impl Pim {
             CanvasNotice::OpenApp { session, app_id, document } => {
                 let for_active = session.is_none() || session.as_deref() == self.active_chat_id();
                 if !for_active {
-                    if let (Some(chat_id), Some(doc)) = (session, document) {
-                        self.pending_canvas.insert(chat_id, doc);
+                    if let Some(chat_id) = session {
+                        let target = match document {
+                            Some(doc) => format!("/computer-apps/{app_id}?document={doc}"),
+                            None => format!("/computer-apps/{app_id}"),
+                        };
+                        self.pending_canvas.insert(chat_id, target);
                     }
                     return;
                 }
-                if let Some(doc) = document {
-                    self.open_file(&doc);
-                    return;
-                }
-                let id = app_id.clone();
-                self.run_with(
-                    move |c| c.computer_app(&id),
-                    |s, app, tx| {
-                        if let Some(doc) = app.get("document").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
-                            s.open_file(&doc);
-                        } else if let Some(root) = app.get("root").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
-                            let entry = format!("{root}/index.html");
-                            s.open_file(&entry);
-                        } else if let Some(title) = app.get("title").and_then(|v| v.as_str()) {
-                            s.say(format!("Opened {title}"));
-                        }
-                        tx.instant();
-                    },
-                    |s, e, _| {
-                        if e.is_unauthorized() {
-                            s.fail(e);
-                        }
-                    },
-                );
+                self.open_computer_app(&app_id, document);
             }
             CanvasNotice::OpenBrowser { url } => {
                 self.open_link(&url, tx);
@@ -1583,6 +1574,10 @@ impl Pim {
     }
 
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        if let Some((app_id, document)) = parse_computer_app_link(url) {
+            self.open_computer_app(&app_id, document);
+            return;
+        }
         if let Some(path) = crate::images::canonical_workspace_path(url) {
             self.open_file(&path);
             return;
@@ -1616,6 +1611,87 @@ impl Pim {
         self.canvas.inline_ui_title = None;
         self.canvas_tabs.clear();
         self.canvas_active = None;
+        crate::webview::hide(true);
+    }
+
+    pub fn reload_canvas_web(&mut self) {
+        if let Some(file) = self.canvas.file.as_mut() {
+            file.reload_seq = file.reload_seq.wrapping_add(1);
+        }
+    }
+
+    /// Opens a Pim static computer app (/computer-apps/:id) inside the Canvas WebView.
+    pub fn open_computer_app(&mut self, app_id: &str, document: Option<String>) {
+        let tab_key = format!("/computer-apps/{app_id}");
+        if !self.canvas_tabs.contains(&tab_key) {
+            self.canvas_tabs.push(tab_key.clone());
+        }
+        self.canvas_active = Some(tab_key.clone());
+        self.canvas.inline_ui_key = None;
+        self.canvas.inline_ui_title = None;
+        self.tabs.active_tab_mut().canvas_open = true;
+        self.reply_mode = None;
+        self.canvas.file = Some(OpenFile {
+            path: tab_key.clone(),
+            kind: FileKind2::WebApp,
+            edit: TextEdit::new(""),
+            saved: String::new(),
+            sha256: None,
+            loading: true,
+            saving: false,
+            editing: false,
+            error: None,
+            web_url: None,
+            title: Some("App".into()),
+            reload_seq: 0,
+        });
+        let id = app_id.to_string();
+        let target_ok = tab_key.clone();
+        let target_err = tab_key;
+        self.run_with(
+            move |c| c.computer_app(&id),
+            move |s, app, tx| {
+                let server = s.conn.as_ref().map(|c| c.client.credentials().server.clone());
+                let title = app.get("title").and_then(|v| v.as_str()).map(str::to_string);
+                let asset_base = app.get("assetBase").and_then(|v| v.as_str());
+                let entry = app.get("entry").and_then(|v| v.as_str()).unwrap_or("index.html");
+                if let (Some(server), Some(base)) = (server, asset_base) {
+                    let mut rel = format!("{base}{entry}");
+                    if let Some(doc) = &document {
+                        rel.push_str("?document=");
+                        rel.push_str(doc);
+                    }
+                    let full_url = server.join(&rel);
+                    if let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target_ok) {
+                        file.web_url = Some(full_url);
+                        if title.is_some() {
+                            file.title = title;
+                        }
+                        file.loading = false;
+                        file.error = None;
+                    }
+                } else if let Some(doc) = app.get("document").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
+                    s.open_file(&doc);
+                } else if let Some(root) = app.get("root").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
+                    let entry_path = format!("{root}/{entry}");
+                    s.open_file(&entry_path);
+                } else if let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target_ok) {
+                    file.loading = false;
+                    file.error = Some("App did not return an asset URL.".into());
+                }
+                tx.instant();
+            },
+            move |s, e, tx| {
+                if e.is_unauthorized() {
+                    return s.fail(e);
+                }
+                if let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target_err) {
+                    file.loading = false;
+                    file.error = Some(e.message());
+                }
+                tx.instant();
+            },
+        );
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -1696,6 +1772,10 @@ impl Pim {
     }
 
     pub fn open_file(&mut self, path: &str) {
+        if let Some((app_id, document)) = parse_computer_app_link(path) {
+            self.open_computer_app(&app_id, document);
+            return;
+        }
         if !self.canvas_tabs.contains(&path.to_string()) {
             self.canvas_tabs.push(path.to_string());
         }
@@ -1704,6 +1784,8 @@ impl Pim {
             FileKind2::Image
         } else if path.ends_with(".openui") {
             FileKind2::OpenUi
+        } else if path.ends_with(".html") || path.ends_with(".htm") {
+            FileKind2::Html
         } else if path.ends_with(".md") || path.ends_with(".markdown") {
             FileKind2::Markdown
         } else {
@@ -1723,6 +1805,9 @@ impl Pim {
             saving: false,
             editing: false,
             error: None,
+            web_url: None,
+            title: None,
+            reload_seq: 0,
         });
         if kind == FileKind2::Image {
             if let Some(file) = self.canvas.file.as_mut() {
@@ -1755,6 +1840,39 @@ impl Pim {
                         s.ui.feed(&key, &source, true);
                         s.ui.focus(&key);
                         s.act_on_ui(tx);
+                    } else if file.kind == FileKind2::Html && file.web_url.is_none() {
+                        if let Some((parent, name)) = target.rsplit_once('/') {
+                            if name == "index.html" && parent.starts_with("/workspace/") {
+                                let root_dir = parent.to_string();
+                                let target_path = target.clone();
+                                s.run_with(
+                                    move |c| {
+                                        let opened = c.open_computer_app(&root_dir)?;
+                                        let id = opened.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                                        if id.is_empty() {
+                                            return Ok(opened);
+                                        }
+                                        c.computer_app(&id)
+                                    },
+                                    move |s, app, tx| {
+                                        let server = s.conn.as_ref().map(|c| c.client.credentials().server.clone());
+                                        let asset_base = app.get("assetBase").and_then(|v| v.as_str());
+                                        let entry = app.get("entry").and_then(|v| v.as_str()).unwrap_or("index.html");
+                                        if let (Some(server), Some(base)) = (server, asset_base) {
+                                            let full_url = server.join(&format!("{base}{entry}"));
+                                            if let Some(f) = s.canvas.file.as_mut().filter(|f| f.path == target_path) {
+                                                f.web_url = Some(full_url);
+                                                if let Some(t) = app.get("title").and_then(|v| v.as_str()) {
+                                                    f.title = Some(t.to_string());
+                                                }
+                                            }
+                                            tx.instant();
+                                        }
+                                    },
+                                    |_, _, _| {},
+                                );
+                            }
+                        }
                     }
                     tx.instant();
                 }
@@ -2028,4 +2146,37 @@ fn apply_overrides(client: &Client, chat: &str, model: Option<&ModelRef>, thinki
         client.set_chat_thinking(chat, Some(level))?;
     }
     Ok(())
+}
+
+/// Parses a relative or full /computer-apps/<id>[?document=<path>] link.
+pub fn parse_computer_app_link(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    let tail = if let Some(rest) = trimmed.strip_prefix("/computer-apps/") {
+        rest
+    } else if let Ok(parsed) = url::Url::parse(trimmed) {
+        parsed.path().strip_prefix("/computer-apps/")?;
+        let idx = trimmed.find("/computer-apps/")?;
+        &trimmed[idx + "/computer-apps/".len()..]
+    } else {
+        return None;
+    };
+    let (id_part, query_part) = match tail.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (tail, None),
+    };
+    let id = id_part.trim_end_matches('/').trim();
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let document = query_part.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if k == "document" && !v.is_empty() {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        })
+    });
+    Some((id.to_string(), document))
 }

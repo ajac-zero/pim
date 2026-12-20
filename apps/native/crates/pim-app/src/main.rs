@@ -8,6 +8,7 @@ mod icons;
 mod images;
 mod keys;
 mod notify;
+mod webview;
 mod outpost;
 mod palette;
 mod pip;

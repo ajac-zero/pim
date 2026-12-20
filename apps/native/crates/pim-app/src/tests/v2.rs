@@ -47,13 +47,13 @@ fn unread_bell_popover_lists_unread_chats_and_reopens_closed_threads() {
 }
 
 #[test]
-fn split_canvas_shows_chat_and_live_openui_side_by_side() {
+fn canvas_is_main_content_with_floating_pip_chat_popup() {
     let mut h = Harness::boot(|s| {
         scenes::canvas_openui(s);
         s.canvas_tabs = vec!["/workspace/trip.openui".into(), "/workspace/notes.md".into()];
         s.canvas_active = Some("/workspace/trip.openui".into());
     });
-    assert!(h.has("arc-shell") && h.has("split-stage") && h.has("chat-pane") && h.has("canvas"));
+    assert!(h.has("arc-shell") && h.has("canvas") && h.has("pip-chat") && !h.has("chat-pane"));
     assert!(h.has("canvas-tab-bar") && h.has("canvas-tab-/workspace/trip.openui") && h.has("canvas-tab-/workspace/notes.md"));
     assert!(h.has("canvas-openui") && h.rt.accessibility_json().to_string().contains("Where should I start?"));
 
@@ -62,13 +62,13 @@ fn split_canvas_shows_chat_and_live_openui_side_by_side() {
     assert_eq!(h.rt.state.canvas_tabs, vec!["/workspace/trip.openui".to_string()]);
     assert!(h.rt.state.tabs.active_tab().canvas_open);
 
-    // Closing the canvas returns to focused single-card chat.
+    // Expanding PiP or closing Canvas returns to focused single-card chat.
     h.click("canvas-close");
-    assert!(!h.rt.state.tabs.active_tab().canvas_open && !h.has("canvas") && !h.has("split-stage") && h.has("chat-pane"));
+    assert!(!h.rt.state.tabs.active_tab().canvas_open && !h.has("canvas") && !h.has("pip-chat") && h.has("chat-pane"));
 }
 
 #[test]
-fn a_live_canvas_open_notice_opens_split_openui_beside_chat() {
+fn a_live_canvas_open_notice_opens_canvas_main_with_pip_chat() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
     h.fake.answer(
         "GET",
@@ -76,7 +76,7 @@ fn a_live_canvas_open_notice_opens_split_openui_beside_chat() {
         200,
         json!({
             "path": "/workspace/trip.openui",
-            "content": r#"root = Stack([Title("Live beside chat")])"#,
+            "content": r#"root = Stack([Title("Live in canvas")])"#,
             "hash": "h1"
         }),
     );
@@ -85,6 +85,42 @@ fn a_live_canvas_open_notice_opens_split_openui_beside_chat() {
     });
     h.until("the live openui file", |s| s.canvas.file.as_ref().is_some_and(|f| !f.loading && f.path == "/workspace/trip.openui"));
     h.frames(3);
-    assert!(h.rt.state.tabs.active_tab().canvas_open && h.has("split-stage") && h.has("canvas") && h.has("canvas-openui") && h.has("chat-pane"));
+    assert!(h.rt.state.tabs.active_tab().canvas_open && h.has("canvas") && h.has("canvas-openui") && h.has("pip-chat"));
     assert!(h.rt.accessibility_json().to_string().contains("Where should I start?"));
+}
+
+#[test]
+fn computer_app_opens_as_webview_app_instead_of_raw_html() {
+    assert_eq!(
+        crate::state::parse_computer_app_link("/computer-apps/3b2aa838-584d-4bcb-8319-f23d0b57e687"),
+        Some(("3b2aa838-584d-4bcb-8319-f23d0b57e687".into(), None))
+    );
+    assert_eq!(
+        crate::state::parse_computer_app_link("https://pim.example.com/computer-apps/app-1?document=%2Fworkspace%2Fa.md"),
+        Some(("app-1".into(), Some("%2Fworkspace%2Fa.md".into())))
+    );
+
+    let mut h = Harness::boot(|s| scenes::open_chat(s, false));
+    h.fake.answer(
+        "GET",
+        "/api/computer-apps/app-42",
+        200,
+        json!({
+            "id": "app-42",
+            "title": "Joint Lab 42",
+            "root": "/workspace/apps/joint-lab-42",
+            "entry": "index.html",
+            "assetBase": "/api/computer-app-assets/u1/app-42/id1/tok1/"
+        }),
+    );
+    h.rt.update(|s, tx| {
+        s.open_link("/computer-apps/app-42", tx);
+    });
+    h.until("the web app resolves", |s| s.canvas.file.as_ref().is_some_and(|f| !f.loading && f.web_url.is_some()));
+    h.frames(3);
+    let file = h.rt.state.canvas.file.as_ref().unwrap();
+    assert_eq!(file.kind, crate::state::FileKind2::WebApp);
+    assert_eq!(file.title.as_deref(), Some("Joint Lab 42"));
+    assert!(file.web_url.as_deref().unwrap().ends_with("/api/computer-app-assets/u1/app-42/id1/tok1/index.html"));
+    assert!(h.has("canvas-webapp") && h.has("pip-chat") && h.has("canvas-reload") && h.has("canvas-open-browser"));
 }

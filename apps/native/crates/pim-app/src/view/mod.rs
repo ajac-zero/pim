@@ -15,9 +15,10 @@ pub mod tab_bar;
 
 use rune::{Cx, El, col, row, text};
 
-use crate::state::{Phase, Pim};
+use crate::state::{FileKind2, Phase, Pim};
 use crate::tabs::{PageKind, TabKind, effective_tab_bar_leading_inset};
 use crate::theme::Tokens;
+use crate::webview::{WebViewRect, WebViewState};
 use crate::widgets::*;
 
 pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
@@ -33,20 +34,78 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
         Phase::Ready => shell(s, &t, &k, viewport, cx, &mut layer),
     };
     let mut root = col().w_full().h_full().fill(t.frame).child(body);
-    if s.phase == Phase::Ready
-        && let Some(pop) = popovers::active_popover(s, &t)
-    {
+    let active_pop = if s.phase == Phase::Ready { popovers::active_popover(s, &t) } else { None };
+    let active_pal = if s.phase == Phase::Ready { palette::palette(s, &t) } else { None };
+    let overlay_open = active_pop.is_some() || active_pal.is_some() || s.menu.is_some() || !layer.is_empty();
+
+    sync_canvas_webview(s, viewport, overlay_open);
+
+    if let Some(pop) = active_pop {
         root = root.child(pop);
     }
     if let Some(line) = &s.notice {
         root = root.child(notice(line, &t));
     }
-    if s.phase == Phase::Ready
-        && let Some(overlay) = palette::palette(s, &t)
-    {
+    if let Some(overlay) = active_pal {
         root = root.child(overlay);
     }
     rune_kit::root(root, layer)
+}
+
+fn sync_canvas_webview(s: &Pim, viewport: (f32, f32), overlay_open: bool) {
+    if s.phase != Phase::Ready || !s.canvas_open() {
+        crate::webview::hide(true);
+        return;
+    }
+    let Some(file) = s.canvas.file.as_ref() else {
+        crate::webview::hide(true);
+        return;
+    };
+    let wants_webview = match file.kind {
+        FileKind2::WebApp => !file.loading && file.error.is_none() && file.web_url.is_some(),
+        FileKind2::Html => !file.loading && !file.editing && file.error.is_none() && (file.web_url.is_some() || !file.saved.is_empty()),
+        _ => false,
+    };
+    if !wants_webview {
+        crate::webview::hide(true);
+        return;
+    }
+    if overlay_open {
+        // Temporarily hide without unloading while a popover/palette is open above the canvas.
+        crate::webview::hide(false);
+        return;
+    }
+
+    let sidebar_w = if s.sidebar_open { sidebar::SIDEBAR_WIDTH } else { 0.0 };
+    let bezel_l = if s.sidebar_open { 0.0 } else { 8.0 };
+    let stage_w = (viewport.0 - sidebar_w - bezel_l - 8.0).max(320.0);
+
+    // Canvas header is 48px + 1px hairline inside the 8px top bezel and 1px card border.
+    let top_inset = 8.0 + 49.0;
+    let wv_x = sidebar_w + bezel_l + 1.0;
+    let wv_y = top_inset;
+    let wv_w = (stage_w - 2.0).max(0.0);
+    let wv_h = (viewport.1 - top_inset - 9.0).max(0.0);
+
+    let excluded = if s.active_chat_id().is_some() {
+        let (px, py) = s.pip.resolved_pos(viewport);
+        let (pw, ph) = s.pip.size();
+        let pr = if s.pip.minimized { ph / 2.0 } else { 16.0 };
+        Some(WebViewRect { x: px, y: py, w: pw, h: ph, radius: pr })
+    } else {
+        None
+    };
+
+    crate::webview::sync(
+        Some(WebViewState {
+            frame: WebViewRect { x: wv_x, y: wv_y, w: wv_w, h: wv_h, radius: 11.0 },
+            excluded,
+            url: file.web_url.clone(),
+            html: if file.web_url.is_none() { Some(file.saved.clone()) } else { None },
+            reload_seq: file.reload_seq,
+        }),
+        false,
+    );
 }
 
 fn notice(line: &str, t: &Tokens) -> El {
@@ -64,8 +123,8 @@ fn notice(line: &str, t: &Tokens) -> El {
 }
 
 /// Arc-style framed shell: tinted outer frame + 248px collapsible left sidebar wrapping
-/// an 8px bezel around rounded 12px inset card(s). Chat + Canvas renders as two side-by-side
-/// rounded inset cards separated by a 6px gutter.
+/// an 8px bezel around a rounded 12px inset card. When Canvas is open, Canvas takes the full
+/// main inset card and Chat floats above it as a draggable, minimizable PiP popup.
 fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut Cx<Pim>, layer: &mut Vec<El>) -> El {
     let leading = effective_tab_bar_leading_inset(cfg!(target_os = "macos"), cx.titlebar_inset(), cx.is_full_screen());
     let sidebar_w = if s.sidebar_open { sidebar::SIDEBAR_WIDTH } else { 0.0 };
@@ -73,21 +132,7 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
     let stage_w = (viewport.0 - sidebar_w - bezel_l - 8.0).max(320.0);
 
     let stage_content = if s.canvas_open() {
-        if s.canvas_expanded || s.active_chat_id().is_none() {
-            inset_card(t, canvas::canvas(s, t, k, stage_w, layer, cx))
-        } else {
-            let gutter = 6.0;
-            let chat_w = ((stage_w - gutter) * 0.50).max(280.0);
-            let canvas_w = ((stage_w - gutter) - chat_w).max(280.0);
-            row()
-                .key("split-stage")
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .gap(gutter)
-                .child(inset_card(t, main_pane(s, t, k, (chat_w, viewport.1), layer)).w(0.0).grow(1.0).min_w(0.0))
-                .child(inset_card(t, canvas::canvas(s, t, k, canvas_w, layer, cx)).w(0.0).grow(1.0).min_w(0.0))
-        }
+        inset_card(t, canvas::canvas(s, t, k, stage_w, layer, cx))
     } else {
         inset_card(t, main_pane(s, t, k, (stage_w, viewport.1), layer))
     };
@@ -108,7 +153,11 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
     if s.sidebar_open {
         frame = frame.child(sidebar::sidebar(s, t, leading));
     }
-    frame.child(stage)
+    frame = frame.child(stage);
+    if s.canvas_open() && s.active_chat_id().is_some() {
+        frame = frame.child(pip::pip_chat(s, t, viewport));
+    }
+    frame
 }
 
 fn inset_card(t: &Tokens, child: El) -> El {

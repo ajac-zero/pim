@@ -211,6 +211,9 @@ pub fn canvas_notes(s: &mut Pim) {
         saving: false,
         editing: false,
         error: None,
+        web_url: None,
+        title: None,
+        reload_seq: 0,
     });
 }
 
@@ -228,6 +231,9 @@ pub fn canvas_openui(s: &mut Pim) {
         saving: false,
         editing: false,
         error: None,
+        web_url: None,
+        title: None,
+        reload_seq: 0,
     };
     let key = file.key();
     s.canvas.file = Some(file);

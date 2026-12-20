@@ -1,7 +1,6 @@
-#![allow(dead_code)]
-//! The floating Liquid Glass popup chat (PiP) in the bottom-right corner over the full-screen Canvas: a compact agent
-//! header (drag it to move the card), minimize-to-pill and expand-to-chat buttons, the conversation's recent messages
-//! in a scrollable list, and an inline reply bar.
+//! The floating popup chat (PiP) in the bottom-right corner over the full-screen Canvas: a compact agent
+//! header (drag it to move the card), minimize-to-pill and expand-to-chat buttons, the conversation's recent
+//! messages in a scrollable list, and an inline reply bar.
 
 use rune::{Drag, El, Phase as DragPhase, ScrollSpec, col, el, row, text, text_input};
 
@@ -25,7 +24,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
     let mut header = row()
         .key("pip-grabber")
         .w_full()
-        .h(if minimized { h } else { 48.0 })
+        .h(if minimized { h } else { 46.0 })
         .px(12.0)
         .gap(8.0)
         .center_y()
@@ -54,13 +53,21 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         DragPhase::Up => s.pip.end_drag(d.cancelled(), vp),
     });
 
-    let radius = if minimized { h / 2.0 } else { 22.0 };
-    let mut card = glass(col(), t, radius, Glass::Float).key("pip-chat").absolute(x, y).size(w, h).child(header);
+    let radius = if minimized { h / 2.0 } else { 16.0 };
+    let mut card = col()
+        .key("pip-chat")
+        .absolute(x, y)
+        .size(w, h)
+        .radius(radius)
+        .continuous_corners()
+        .fill(t.background)
+        .border(1.0, t.card_border)
+        .shadow(6.0, 24.0, t.shadow_color)
+        .child(header);
     if minimized {
         return card;
     }
 
-    // The recent conversation, as plain messages: soft slate bubbles for you, calm text for the agent.
     let mut messages = col().w_full().px(14.0).py(12.0).gap(10.0);
     let mut shown = 0;
     if let Some(tree) = s.active_tree() {
@@ -71,7 +78,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
                 NodeKind::User { text: body, .. } if !body.trim().is_empty() => {
                     shown += 1;
                     messages = messages.child(row().w_full().justify_end().child(
-                        col().max_w(250.0).px(11.0).py(7.0).radius(15.0).continuous_corners().fill(t.bubble).child(
+                        col().max_w(250.0).px(11.0).py(7.0).radius(14.0).continuous_corners().fill(t.bubble).child(
                             text(pim_client::transcript::truncate(body, 600)).font(font(12.5, 400.0)).color(t.bubble_foreground).wrap().selectable(true),
                         ),
                     ));
@@ -127,7 +134,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
             .radius(18.0)
             .continuous_corners()
             .center_y()
-            .fill(t.surface.alpha(if t.dark { 0.5 } else { 0.8 }))
+            .fill(t.surface)
             .border(1.0, t.border)
             .child(input)
             .child(send_btn),

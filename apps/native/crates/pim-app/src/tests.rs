@@ -559,6 +559,9 @@ fn with_actions_block(s: &mut Pim) {
         saving: false,
         editing: false,
         error: None,
+        web_url: None,
+        title: None,
+        reload_seq: 0,
     };
     let key = file.key();
     s.canvas.file = Some(file);
@@ -600,6 +603,9 @@ fn only_one_view_is_live_and_a_card_brings_another_into_focus() {
             saving: false,
             editing: false,
             error: None,
+            web_url: None,
+            title: None,
+            reload_seq: 0,
         });
     });
     h.until("the transcript", |s| s.chat.is_some());

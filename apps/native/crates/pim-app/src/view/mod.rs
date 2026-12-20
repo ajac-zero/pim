@@ -10,6 +10,8 @@ mod pages;
 mod palette;
 mod popovers;
 mod sidebar;
+pub mod tab_bar;
+pub mod toolbar;
 
 use rune::{Cx, Drag, El, Phase as DragPhase, col, row, text};
 
@@ -78,7 +80,11 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
         let sidebar_el = col().w(sidebar_w).h_full().min_w(0.0).fill(t.surface).border(1.0, t.border).child(sidebar::sidebar(s, t));
         content_row = content_row.child(sidebar_el);
         // draggable handle
-        let handle = col().key("sidebar-resize-handle").w(6.0).h_full().cursor_resize_col().on_drag(move |s: &mut Pim, d: &mut Drag, _| {
+        let handle = col()
+            .key("sidebar-resize-handle")
+            .w(6.0)
+            .h_full()
+            .on_drag(move |s: &mut Pim, d: &mut Drag, _| {
             if d.phase == DragPhase::Move {
                 s.sidebar_width = (s.sidebar_width + d.dx).clamp(220.0, 420.0);
             }
@@ -91,8 +97,12 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
     content_row = content_row.child(col().w(main_w).h_full().min_w(0.0).min_h(0.0).child(main_content));
 
     if canvas_open {
-        let canvas_handle =
-            col().key("canvas-resize-handle").w(6.0).h_full().cursor_resize_col().fill(t.border).on_drag(move |s: &mut Pim, d: &mut Drag, _| {
+        let canvas_handle = col()
+            .key("canvas-resize-handle")
+            .w(6.0)
+            .h_full()
+            .fill(t.border)
+            .on_drag(move |s: &mut Pim, d: &mut Drag, _| {
                 if d.phase == DragPhase::Move {
                     // d.dx positive moves handle right -> canvas shrinks
                     let non_sidebar = 800.0; // approximate, will be recalculated next frame

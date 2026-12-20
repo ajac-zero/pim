@@ -1,7 +1,7 @@
 #![allow(dead_code)]
-//! Pim v2's Apple macOS Sequoia visual language: Apple Daylight (default, warm ceramic-white) and Warm Tinted Dark
-//! (midnight-indigo slate), plus Global and Per-Agent Customize overrides (accent color, font family/size, New Tab
-//! wallpaper). No flat monochrome greyscale and no cyberpunk neon glow.
+//! Pim's Apple macOS Tahoe Liquid Glass visual language: Liquid Glass Daylight (default, crisp porcelain-white canvas with
+//! frosted translucent chrome) and Dark Obsidian (smoked-glass surfaces with subtle rim light), plus Global and
+//! Per-Agent Customize overrides (accent color, font family/size, New Tab wallpaper). No cyberpunk neon glow.
 
 use rune::Color;
 use rune::tok::{Family, TextStyle};
@@ -9,7 +9,7 @@ use rune_kit::{Kit, PaletteSeed};
 
 pub const AGENT_COLORS: [&str; 10] = ["gray", "red", "orange", "amber", "green", "teal", "blue", "indigo", "violet", "pink"];
 
-/// How the window is drawn: Apple Daylight (default) or Warm Tinted Dark.
+/// How the window is drawn: Liquid Glass Daylight (default) or Dark Obsidian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Appearance {
     #[default]
@@ -24,8 +24,8 @@ impl Appearance {
 
     pub fn label(self) -> &'static str {
         match self {
-            Appearance::Light => "Apple Daylight",
-            Appearance::Dark => "Warm Dark",
+            Appearance::Light => "Liquid Glass Daylight",
+            Appearance::Dark => "Dark Obsidian",
         }
     }
 
@@ -265,8 +265,8 @@ impl Wallpaper {
     /// Top, middle, and bottom stops for the gradient backdrop.
     pub fn gradient_stops(&self, dark: bool) -> (Color, Color, Color) {
         match (self, dark) {
-            (Wallpaper::DaylightMist, false) => (color("#f4f7fd"), color("#fbfbfd"), color("#eef2fa")),
-            (Wallpaper::DaylightMist, true) => (color("#181e2e"), color("#151822"), color("#1c2233")),
+            (Wallpaper::DaylightMist, false) => (color("#f3f6fc"), color("#fafbfd"), color("#edf1f9")),
+            (Wallpaper::DaylightMist, true) => (color("#151a24"), color("#0f1218"), color("#171c28")),
             (Wallpaper::SequoiaDawn, false) => (color("#fdf3eb"), color("#fbf7f5"), color("#f2edf9")),
             (Wallpaper::SequoiaDawn, true) => (color("#261d28"), color("#1b1a28"), color("#161b2a")),
             (Wallpaper::CoastalFog, false) => (color("#ebf5f4"), color("#f7fafb"), color("#edf1f8")),
@@ -313,7 +313,7 @@ fn color(hex: &str) -> Color {
     rune::hex(hex).unwrap_or_else(|| panic!("{hex} is a valid hex color"))
 }
 
-/// Complete design tokens for Apple macOS Sequoia (Daylight and Warm Tinted Dark).
+/// Complete design tokens for Apple macOS Tahoe Liquid Glass (Daylight and Dark Obsidian).
 #[derive(Debug, Clone, Copy)]
 pub struct Tokens {
     pub dark: bool,
@@ -338,8 +338,17 @@ pub struct Tokens {
     /// User message bubble fill & text.
     pub bubble: Color,
     pub bubble_foreground: Color,
-    /// Frosted overlay glass tint (toolbars, PiP, popovers).
+    /// Frosted overlay glass tint (popovers, PiP, palette).
     pub glass: Color,
+    /// Thicker glass tint for the floating composer pill and New Tab prompt bar.
+    pub glass_strong: Color,
+    /// Translucent glass fill for inactive tab capsules.
+    pub glass_tab: Color,
+    /// Elevated fill of the active tab capsule (crisp white / dark glass).
+    pub tab_active: Color,
+    /// Specular rim highlight: bright along the top edge, fading toward the bottom edge.
+    pub rim_top: Color,
+    pub rim_bottom: Color,
     pub shadow_color: Color,
     /// Typography settings from Customize.
     pub font_family: Family,
@@ -350,15 +359,15 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    /// Apple Daylight (default): warm ceramic-white canvas, frosted `#f2f2f7` chrome, cobalt focus.
+    /// Liquid Glass Daylight (default): crisp porcelain-white `#fafbfd` canvas, frosted chrome, cobalt focus.
     #[cfg(test)]
     pub fn daylight() -> Tokens {
         Tokens::resolve(&ResolvedTheme { appearance: Appearance::Light, ..ResolvedTheme::default() })
     }
 
-    /// Warm Tinted Dark: midnight-indigo `#151822` canvas, `#1e2230` elevated slate, warm off-white ink.
+    /// Dark Obsidian: near-black `#0e1015` canvas, smoked-glass `#171a22` surfaces, soft off-white ink.
     #[cfg(test)]
-    pub fn warm_dark() -> Tokens {
+    pub fn obsidian() -> Tokens {
         Tokens::resolve(&ResolvedTheme { appearance: Appearance::Dark, ..ResolvedTheme::default() })
     }
 
@@ -374,28 +383,33 @@ impl Tokens {
         if dark {
             Tokens {
                 dark: true,
-                background: color("#151822"),
-                surface: color("#1e2230"),
-                chrome: color("#10131c"),
-                tab_inactive: color("#181c28"),
+                background: color("#0e1015"),
+                surface: color("#171a22"),
+                chrome: color("#0a0c10"),
+                tab_inactive: color("#171a22"),
                 foreground: color("#f5f5f7"),
-                popover: color("#1e2230"),
+                popover: color("#171a22"),
                 primary,
                 primary_foreground: color("#ffffff"),
-                secondary: color("#282e40"),
-                muted: color("#212636"),
-                muted_foreground: color("#9ca3b5"),
+                secondary: color("#232733"),
+                muted: color("#1b1f29"),
+                muted_foreground: color("#9aa1b3"),
                 destructive: color("#ff5147"),
                 link,
                 success: color("#36c96c"),
                 warning: color("#f0a030"),
                 border: Color::WHITE.alpha(0.10),
-                input: color("#363d54"),
+                input: color("#323849"),
                 ring: primary,
-                bubble: color("#0a66d1"),
-                bubble_foreground: color("#ffffff"),
-                glass: color("#1e2230").alpha(0.84),
-                shadow_color: Color::BLACK.alpha(0.42),
+                bubble: color("#26324a"),
+                bubble_foreground: color("#f2f4f8"),
+                glass: color("#171a22").alpha(0.72),
+                glass_strong: color("#1b1f29").alpha(0.78),
+                glass_tab: Color::WHITE.alpha(0.06),
+                tab_active: color("#2a2f3d").alpha(0.86),
+                rim_top: Color::WHITE.alpha(0.24),
+                rim_bottom: Color::WHITE.alpha(0.05),
+                shadow_color: Color::BLACK.alpha(0.5),
                 font_family,
                 body_size,
                 meta_size,
@@ -416,10 +430,10 @@ impl Tokens {
         } else {
             Tokens {
                 dark: false,
-                background: color("#fbfbfd"),
+                background: color("#fafbfd"),
                 surface: color("#ffffff"),
-                chrome: color("#f2f2f7"),
-                tab_inactive: color("#e8e8ee"),
+                chrome: color("#f1f3f8"),
+                tab_inactive: color("#e8ebf2"),
                 foreground: color("#1d1d1f"),
                 popover: color("#ffffff"),
                 primary,
@@ -434,10 +448,15 @@ impl Tokens {
                 border: Color::BLACK.alpha(0.08),
                 input: color("#d2d2d7"),
                 ring: primary,
-                bubble: color("#dff0ff"),
+                bubble: color("#e4eaf6"),
                 bubble_foreground: color("#1d1d1f"),
-                glass: color("#ffffff").alpha(0.86),
-                shadow_color: Color::BLACK.alpha(0.12),
+                glass: color("#ffffff").alpha(0.72),
+                glass_strong: color("#ffffff").alpha(0.78),
+                glass_tab: Color::WHITE.alpha(0.5),
+                tab_active: color("#ffffff"),
+                rim_top: Color::WHITE.alpha(0.95),
+                rim_bottom: Color::BLACK.alpha(0.06),
+                shadow_color: color("#1b2540").alpha(0.14),
                 font_family,
                 body_size,
                 meta_size,
@@ -527,27 +546,30 @@ mod tests {
     }
 
     #[test]
-    fn apple_sequoia_tokens_match_spec_in_daylight_and_warm_dark() {
+    fn liquid_glass_tokens_match_spec_in_daylight_and_obsidian() {
         let day = Tokens::daylight();
         assert!(!day.dark);
-        assert_eq!(hex(day.background), "#fbfbfd");
-        assert_eq!(hex(day.chrome), "#f2f2f7");
+        assert_eq!(hex(day.background), "#fafbfd");
+        assert_eq!(hex(day.tab_active), "#ffffff");
+        assert!(day.glass.a < 1.0 && day.glass_strong.a < 1.0 && day.glass_tab.a < 1.0, "Liquid Glass surfaces are translucent");
+        assert!(day.rim_top.a > day.rim_bottom.a, "the specular rim is brightest along the top edge");
         assert_eq!(hex(day.foreground), "#1d1d1f");
         assert_eq!(hex(day.muted_foreground), "#6e6e73");
         assert_eq!(hex(day.primary), "#007aff");
 
-        let dark = Tokens::warm_dark();
+        let dark = Tokens::obsidian();
         assert!(dark.dark);
-        assert_eq!(hex(dark.background), "#151822");
-        assert_eq!(hex(dark.surface), "#1e2230");
+        assert_eq!(hex(dark.background), "#0e1015");
+        assert_eq!(hex(dark.surface), "#171a22");
+        assert!(dark.glass.a < 1.0 && dark.glass_strong.a < 1.0, "smoked glass is translucent");
         assert_eq!(hex(dark.foreground), "#f5f5f7");
         assert_eq!(hex(dark.primary), "#0a84ff");
     }
 
     #[test]
-    fn daylight_and_warm_dark_body_and_bubble_text_meet_wcag_aa() {
-        for t in [Tokens::daylight(), Tokens::warm_dark()] {
-            let mode = if t.dark { "warm_dark" } else { "daylight" };
+    fn daylight_and_obsidian_body_and_bubble_text_meet_wcag_aa() {
+        for t in [Tokens::daylight(), Tokens::obsidian()] {
+            let mode = if t.dark { "obsidian" } else { "daylight" };
             assert!(contrast(t.foreground, t.background) >= 4.5, "{mode}: body on canvas");
             assert!(contrast(t.foreground, t.surface) >= 4.5, "{mode}: body on surface");
             assert!(contrast(t.foreground, t.chrome) >= 4.5, "{mode}: body on chrome");

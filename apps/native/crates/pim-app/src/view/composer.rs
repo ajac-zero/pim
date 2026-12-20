@@ -1,11 +1,8 @@
-#![allow(dead_code)]
-//! Balanced 50/50 Reply Mode right-hand Prompt Composer:
-//! - Quiet header (`Replying to <Agent> · Turn N` + `×` close)
-//! - Generous full-height multi-paragraph draft area from below the toolbar to the bottom edge
-//! - Optional attachment chips and inline attach picker
-//! - Compact bottom control bar: attach file/image, model & thinking-effort picker, queue/send cobalt up-arrow button.
+//! The signature floating Liquid Glass composer pill: a thick frosted capsule hovering near the bottom of the chat with a
+//! specular rim and soft shadow. It holds the reply field (`Reply to <Agent>…`), attachment chips and path field, the
+//! agent / thinking / model pickers and the attach and send controls.
 
-use rune::{El, col, row, spacer, text, text_input};
+use rune::{Color, El, SurfaceFit, col, el, row, spacer, text, text_input};
 use rune_kit::{ControlSize, Kit, Select, SelectOption};
 
 use crate::images::is_image_path;
@@ -14,49 +11,66 @@ use crate::tabs::TabKind;
 use crate::theme::Tokens;
 use crate::widgets::*;
 
-pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+/// Widest the pill grows: the reading column.
+pub const PILL_MAX_WIDTH: f32 = 760.0;
+/// Room the transcript keeps clear at its end so the last message is never under the floating pill.
+pub const CLEARANCE: f32 = 104.0;
+
+/// The floating composer, drawn in an overlay that lets the transcript beneath keep scrolling.
+pub fn composer_overlay(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+    col()
+        .key("composer-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .justify_end()
+        .items_center()
+        .px(20.0)
+        .pb(10.0)
+        .hover_passes_below()
+        .wheel_passes_below()
+        .child(composer_pill(s, t, k, layer))
+}
+
+fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     let agent_name = s.current_agent().map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
     let running = s.active_chat_id().is_some() && s.chat.as_ref().is_some_and(|c| c.running());
-    let attachments = s.reply_mode.as_ref().map(|r| r.attachments.clone()).unwrap_or_default();
-    let has_text = !s.composer.text.trim().is_empty() || !attachments.is_empty();
+    let (attachments, attaching) = s.reply_mode.as_ref().map(|r| (r.attachments.clone(), r.attaching)).unwrap_or_default();
+    let has_text = !s.composer.text.trim().is_empty() || !attachments.is_empty() || !s.pasted_images.is_empty();
     let is_new_chat = matches!(s.tabs.active_tab().kind, TabKind::NewChat { .. });
 
-    let heading = match s.reply_mode.as_ref() {
-        Some(rm) if rm.target_node_id.is_some() => format!("Replying to {agent_name} · Turn {}", rm.target_turn),
-        _ => format!("New message to {agent_name}"),
-    };
-
-    let is_fork =
-        s.reply_mode.as_ref().and_then(|r| r.target_node_id.as_deref()).and_then(|tid| s.active_tree().map(|tr| tr.is_fork_target(tid))).unwrap_or(false);
-
-    let mut header = row()
-        .key("reply-header")
-        .w_full()
-        .h(46.0)
-        .px(20.0)
-        .gap(8.0)
-        .center_y()
-        .child(text(heading).key("reply-heading").font(t.meta_font(500.0)).color(t.muted_foreground));
-    if is_fork {
-        header = header.child(tag("New branch", t));
-    }
-    header = header.child(spacer()).child(icon_button("reply-close", LucideIcon::X, "Close Reply Mode", t, |s| s.exit_reply_mode()));
-
-    // Generous full-height multi-paragraph draft area.
+    let placeholder = if is_new_chat { format!("Message {agent_name}…") } else { format!("Reply to {agent_name}…") };
     let input = text_input(&s.composer, t.body_font(400.0))
-        .key("composer")
+        .key("composer-input")
         .label(format!("Message {agent_name}"))
-        .placeholder(format!("Write a reply to {agent_name}…"), t.muted_foreground)
+        .placeholder(placeholder, t.muted_foreground)
         .color(t.foreground)
         .w_full()
-        .grow(1.0)
-        .min_h(160.0)
+        .min_h(40.0)
+        .max_h(150.0)
         .on_edit(|s: &mut Pim| &mut s.composer)
         .on_submit(|s: &mut Pim, tx| s.send(tx));
 
-    let mut draft_area = col().w_full().grow(1.0).min_h(0.0).px(22.0).py(16.0).gap(10.0).child(input);
+    let mut pill_el = col().key("composer").w_full().max_w(PILL_MAX_WIDTH).px(14.0).py(12.0).gap(8.0).fill(t.surface).border(1.0, t.border);
 
-    // Optional attachment chips row.
+    if let Some(target) = s.reply_mode.as_ref().filter(|r| r.target_node_id.is_some()) {
+        pill_el = pill_el.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon_el(LucideIcon::Reply, 13.0, t.primary))
+                .child(
+                    text(format!("Replying to {agent_name} · Turn {}", target.target_turn))
+                        .key("reply-heading")
+                        .font(t.meta_font(500.0))
+                        .color(t.muted_foreground),
+                )
+                .child(spacer())
+                .child(icon_button("reply-close", LucideIcon::X, "Close reply", t, |s| s.exit_reply_mode())),
+        );
+    }
+
     if !attachments.is_empty() {
         let mut chips = row().w_full().gap(6.0).center_y();
         for (idx, path) in attachments.iter().enumerate() {
@@ -86,14 +100,22 @@ pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                     ),
             );
         }
-        draft_area = draft_area.child(chips);
+        pill_el = pill_el.child(chips);
     }
 
-    // Inline attach file/image path picker when toggled.
+    if !s.pasted_images.is_empty() {
+        let mut previews = row().w_full().gap(8.0).center_y();
+        for (idx, img) in s.pasted_images.iter().enumerate() {
+            previews = previews.child(pasted_image_thumb(idx, &img.pixels, "composer-pasted", t, move |s| s.remove_pasted_image(idx)));
+        }
+        pill_el = pill_el.child(previews);
+    }
+    pill_el = pill_el.child(input);
+
     if let Some(rm) = &s.reply_mode
-        && rm.attaching
+        && attaching
     {
-        let attach_field = text_input(&rm.attach_input, t.meta_font(400.0))
+        let field = text_input(&rm.attach_input, t.meta_font(400.0))
             .key("reply-attach-input")
             .label("Attach workspace file or image path")
             .placeholder("/workspace/notes.md or /workspace/photo.png", t.muted_foreground)
@@ -104,12 +126,12 @@ pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                 let p = s.reply_mode.as_ref().map(|r| r.attach_input.text.clone()).unwrap_or_default();
                 s.attach_to_reply(&p);
             });
-        draft_area = draft_area.child(
+        pill_el = pill_el.child(
             row()
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(row().grow(1.0).h(32.0).px(10.0).radius(10.0).center_y().fill(t.surface).border(1.0, t.input).child(attach_field))
+                .child(row().grow(1.0).h(32.0).px(12.0).radius(10.0).center_y().fill(t.surface.alpha(0.7)).border(1.0, t.input).child(field))
                 .child(
                     pill("reply-attach-add", "Attach", t, |s| {
                         let p = s.reply_mode.as_ref().map(|r| r.attach_input.text.clone()).unwrap_or_default();
@@ -121,83 +143,105 @@ pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
 
-    // Compact bottom control bar: attach file, attach image, agent (on new chat), model & thinking picker, cobalt send button.
     let mut controls = row()
         .w_full()
-        .h(52.0)
-        .px(18.0)
         .gap(6.0)
         .center_y()
-        .fill(t.surface)
-        .child(icon_button("reply-attach", LucideIcon::Paperclip, "Attach file", t, |s| {
-            if let Some(rm) = s.reply_mode.as_mut() {
-                rm.attaching = !rm.attaching;
-                if rm.attaching {
-                    rm.attach_input.focused = true;
-                }
-            }
-        }))
-        .child(icon_button("reply-attach-image", LucideIcon::Image, "Attach image", t, |s| {
-            if let Some(rm) = s.reply_mode.as_mut() {
-                rm.attaching = true;
-                rm.attach_input.focused = true;
-                if rm.attach_input.text.trim().is_empty() {
-                    rm.attach_input.replace_text("/workspace/");
-                }
-            }
-        }));
-
+        .child(icon_button("composer-attach", LucideIcon::Paperclip, "Attach a workspace file", t, |s| s.toggle_chat_attach()));
     if is_new_chat && s.agents.len() > 1 {
-        let options: Vec<SelectOption> = s.agents.iter().map(|a| SelectOption::new(a.id.clone(), a.name.clone())).collect();
-        let current = s.current_agent().map(|a| a.id.clone());
-        controls = controls.child(
-            Select::options("agent", options)
-                .current(current.as_deref())
-                .open(s.menu == Some(Menu::Agent))
-                .control_size(ControlSize::Large)
-                .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Agent))
-                .on_close(|s: &mut Pim| s.menu = None)
-                .on_choose(|s: &mut Pim, id: &str, _| {
-                    s.set_new_chat_agent(id.to_string());
-                    s.menu = None;
-                })
-                .build(k, layer)
-                .label("Agent"),
-        );
+        controls = controls.child(agent_picker(s, k, layer));
     }
+    controls = controls.child(spacer()).child(right_icon_pickers(s, t, k, layer));
 
-    controls = controls.child(spacer());
+    let stop = running && !has_text;
+    let (icon, fill, ink, label) = if stop {
+        (LucideIcon::Square, t.primary, t.primary_foreground, "Stop")
+    } else if has_text {
+        (LucideIcon::ArrowUp, t.primary, t.primary_foreground, if running { "Queue" } else { "Send" })
+    } else {
+        (LucideIcon::ArrowUp, t.secondary, t.muted_foreground, "Send")
+    };
+    let mut send = row()
+        .key("composer-send")
+        .size(32.0, 32.0)
+        .radius(0.0)
+        .center()
+        .role("button")
+        .label(label.to_string())
+        .help(label.to_string())
+        .fill(fill)
+        .child(icon_el(icon, 16.0, ink));
+    if stop {
+        send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim| s.abort());
+    } else if has_text {
+        send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send(tx));
+    }
+    controls = controls.child(send);
 
+    pill_el.child(controls)
+}
+
+/// The agent picker (new chats only).
+fn agent_picker(s: &Pim, k: &Kit, layer: &mut Vec<El>) -> El {
+    let options: Vec<SelectOption> = s.agents.iter().map(|a| SelectOption::new(a.id.clone(), a.name.clone())).collect();
+    let current = s.current_agent().map(|a| a.id.clone());
+    Select::options("agent", options)
+        .current(current.as_deref())
+        .open(s.menu == Some(Menu::Agent))
+        .control_size(ControlSize::Small)
+        .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Agent))
+        .on_close(|s: &mut Pim| s.menu = None)
+        .on_choose(|s: &mut Pim, id: &str, _| {
+            s.set_new_chat_agent(id.to_string());
+            s.menu = None;
+        })
+        .build(k, layer)
+        .label("Agent")
+}
+
+/// Square thumbnail preview of a pasted clipboard image with a top-right remove button.
+pub(crate) fn pasted_image_thumb(idx: usize, pixels: &rune::Pixels, prefix: &str, t: &Tokens, on_remove: impl Fn(&mut Pim) + 'static) -> El {
+    let thumb = el().size(56.0, 56.0).pixels_fit(pixels, SurfaceFit::Fill).border(1.0, t.border);
+    let rm = row()
+        .key(format!("{prefix}-rm-{idx}"))
+        .absolute(38.0, 2.0)
+        .size(16.0, 16.0)
+        .center()
+        .fill(Color::BLACK.alpha(0.72))
+        .role("button")
+        .label("Remove pasted image")
+        .focusable(true)
+        .child(icon_el(LucideIcon::X, 10.0, Color::WHITE))
+        .on_press(on_remove);
+    col().key(format!("{prefix}-{idx}")).size(56.0, 56.0).child(thumb).child(rm)
+}
+
+/// Model maker icon and Slab Brain thinking-level stepped slider bar, right-aligned beside Send (matching Pim web).
+pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut group = row().gap(6.0).center_y();
     let model = s.effective_model();
-    if let Some(model) = &model
-        && !model.thinking_levels.is_empty()
-    {
-        let options: Vec<SelectOption> = model.thinking_levels.iter().map(|l| SelectOption::new(l.clone(), format!("Thinking: {l}"))).collect();
-        let level = s.effective_thinking();
-        controls = controls.child(
-            Select::options("thinking", options)
-                .current(level.as_deref())
-                .open(s.menu == Some(Menu::Thinking))
-                .control_size(ControlSize::Large)
-                .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Thinking))
-                .on_close(|s: &mut Pim| s.menu = None)
-                .on_choose(|s: &mut Pim, level: &str, _| {
-                    s.pending_thinking = Some(level.to_string());
-                    s.menu = None;
-                })
-                .build(k, layer)
-                .label("Thinking level"),
-        );
-    }
 
     if !s.models.is_empty() {
         let options: Vec<SelectOption> = s.models.iter().map(|m| SelectOption::new(format!("{}|{}", m.provider, m.id), m.display_name().to_string())).collect();
         let current = model.as_ref().map(|m| format!("{}|{}", m.provider, m.id));
-        controls = controls.child(
-            Select::options("model", options)
+        let (prov, mid, title) =
+            model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str(), m.display_name().to_string())).unwrap_or(("", "", "Model".to_string()));
+        let trigger = row()
+            .key("model-trigger")
+            .size(30.0, 30.0)
+            .center()
+            .role("button")
+            .label(format!("Model: {title}"))
+            .help(title)
+            .focusable(true)
+            .hover_fill(t.secondary)
+            .child(crate::icons::model_logo_el(prov, mid, 16.0, t.foreground))
+            .on_press(|s: &mut Pim| s.toggle_menu(Menu::Model));
+        if s.menu == Some(Menu::Model) {
+            let popup = Select::options("model", options)
                 .current(current.as_deref())
-                .open(s.menu == Some(Menu::Model))
-                .control_size(ControlSize::Large)
+                .open(true)
+                .control_size(ControlSize::Small)
                 .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Model))
                 .on_close(|s: &mut Pim| s.menu = None)
                 .on_choose(|s: &mut Pim, id: &str, _| {
@@ -208,45 +252,88 @@ pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                     s.menu = None;
                 })
                 .build(k, layer)
-                .label("Model"),
+                .label("Model");
+            group = group.child(popup);
+        } else {
+            group = group.child(trigger);
+        }
+    }
+
+    if let Some(model) = &model
+        && !model.thinking_levels.is_empty()
+    {
+        let level = s.effective_thinking();
+        let lvl_str = level.as_deref().unwrap_or("off");
+        if s.menu == Some(Menu::Thinking) {
+            group = group.child(thinking_slider_bar(&model.thinking_levels, level.as_deref(), t));
+        }
+        let trigger = row()
+            .key("thinking-trigger")
+            .size(30.0, 30.0)
+            .center()
+            .role("button")
+            .label(format!("Thinking level: {lvl_str}"))
+            .help(format!("Thinking: {lvl_str}"))
+            .focusable(true)
+            .fill(if s.menu == Some(Menu::Thinking) { t.secondary } else { Color::TRANSPARENT })
+            .hover_fill(t.secondary)
+            .child(crate::icons::thinking_brain_el(level.as_deref(), 16.0, t.foreground))
+            .on_press(|s: &mut Pim| s.toggle_menu(Menu::Thinking));
+        group = group.child(trigger);
+    }
+
+    group
+}
+
+/// Discrete stepped pill slider bar for thinking level (blue active track, dot ticks, white circular thumb).
+fn thinking_slider_bar(levels: &[String], current: Option<&str>, t: &Tokens) -> El {
+    let count = levels.len().max(1);
+    let active_idx = current.and_then(|c| levels.iter().position(|l| l.eq_ignore_ascii_case(c))).unwrap_or(0);
+    let seg_w: f32 = 28.0;
+    let bar_w = (count as f32 * seg_w).max(84.0);
+    let bar_h: f32 = 22.0;
+    let thumb_d: f32 = 20.0;
+    let fill_w = ((active_idx as f32 + 0.5) * seg_w + thumb_d * 0.45).clamp(bar_h, bar_w);
+    let thumb_x = ((active_idx as f32 + 0.5) * seg_w - thumb_d * 0.5).clamp(1.0, bar_w - thumb_d - 1.0);
+
+    let mut ticks = row().absolute(0.0, 0.0).w(bar_w).h(bar_h).center_y();
+    for (i, lvl) in levels.iter().enumerate() {
+        let chosen = lvl.clone();
+        let dot_color = if i < active_idx {
+            Color::WHITE.alpha(0.55)
+        } else if i == active_idx {
+            Color::TRANSPARENT
+        } else {
+            t.muted_foreground.alpha(0.55)
+        };
+        ticks = ticks.child(
+            row()
+                .key(format!("thinking-step-{lvl}"))
+                .w(seg_w)
+                .h(bar_h)
+                .center()
+                .role("button")
+                .label(format!("Thinking: {lvl}"))
+                .help(lvl.clone())
+                .focusable(true)
+                .child(el().size(4.0, 4.0).radius(2.0).fill(dot_color))
+                .on_press(move |s: &mut Pim| {
+                    s.pending_thinking = Some(chosen.clone());
+                    s.menu = None;
+                }),
         );
     }
 
-    let stop = running && !has_text;
-    let (ic, fill, ink, label) = if stop {
-        (LucideIcon::Square, t.primary, t.primary_foreground, "Stop")
-    } else if has_text {
-        (LucideIcon::ArrowUp, t.primary, t.primary_foreground, if running { "Queue" } else { "Send" })
-    } else {
-        (LucideIcon::ArrowUp, t.secondary, t.muted_foreground, "Send")
-    };
+    let track = el()
+        .key("thinking-slider-bar")
+        .w(bar_w)
+        .h(bar_h)
+        .radius(bar_h * 0.5)
+        .fill(t.secondary)
+        .border(1.0, t.border)
+        .child(el().absolute(0.0, 0.0).w(fill_w).h(bar_h).radius(bar_h * 0.5).fill(t.primary))
+        .child(ticks)
+        .child(el().absolute(thumb_x, (bar_h - thumb_d) * 0.5).size(thumb_d, thumb_d).radius(thumb_d * 0.5).fill(Color::WHITE));
 
-    let mut send = row()
-        .key("send")
-        .size(34.0, 34.0)
-        .radius(17.0)
-        .center()
-        .role("button")
-        .label(label.to_string())
-        .help(label.to_string())
-        .fill(fill)
-        .child(icon_el(ic, 16.0, ink));
-    if stop {
-        send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim| s.abort());
-    } else if has_text {
-        send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send(tx));
-    }
-    controls = controls.child(send);
-
-    col()
-        .key("reply-composer")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .fill(t.surface)
-        .child(header)
-        .child(hairline_h(t))
-        .child(draft_area)
-        .child(hairline_h(t))
-        .child(controls)
+    row().center_y().gap(6.0).child(track)
 }

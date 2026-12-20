@@ -1,5 +1,5 @@
 //! Persisted app preferences (`prefs.json` in `pim_client::config::config_dir`): last server, Global Customize
-//! settings (Apple Daylight default / Warm Dark, accent color, font family & size, New Tab wallpaper), Per-Agent
+//! settings (Liquid Glass Daylight default / Dark Obsidian, accent color, font family & size, New Tab wallpaper), Per-Agent
 //! Customize overrides, Outpost keep-alive, and desktop notifications.
 
 use std::collections::BTreeMap;
@@ -28,7 +28,7 @@ impl AgentThemeOverride {
 pub struct Prefs {
     /// The server last signed in to, as typed.
     pub server: Option<String>,
-    /// Global appearance: Apple Daylight (`Light`) by default.
+    /// Global appearance: Liquid Glass Daylight (`Light`) by default.
     pub appearance: Appearance,
     /// Global accent color.
     pub accent: AccentColor,
@@ -187,7 +187,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let defaults = Prefs::load(dir.path());
         assert_eq!(defaults, Prefs::default());
-        assert_eq!(defaults.appearance, Appearance::Light, "Apple Daylight is default");
+        assert_eq!(defaults.appearance, Appearance::Light, "Liquid Glass Daylight is default");
 
         let mut per_agent = BTreeMap::new();
         per_agent.insert(

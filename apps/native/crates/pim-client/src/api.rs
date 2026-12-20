@@ -241,10 +241,26 @@ impl Client {
         self.call(Method::Post, "/api/sessions", Some(&Value::Object(body)))
     }
 
-    /// Sends a message. Sent again with the same `operation_id`, a message is placed once. While the agent is at work a
-    /// message waits behind its run, or with `steer` joins it after the agent's current step.
+    /// Sends a text-only message.
     pub fn send_message(&self, chat: &str, text: &str, operation_id: &str, steer: bool) -> Result<()> {
-        let mut body = json!({ "content": text, "text": text, "operationId": operation_id, "commandId": operation_id });
+        self.send_message_with_images(chat, text, &[], operation_id, steer)
+    }
+
+    /// Sends a message with optional inline base64 images.
+    pub fn send_message_with_images(&self, chat: &str, text: &str, images: &[(String, String)], operation_id: &str, steer: bool) -> Result<()> {
+        let content = if images.is_empty() {
+            json!(text)
+        } else {
+            let mut parts: Vec<Value> = Vec::new();
+            if !text.is_empty() {
+                parts.push(json!({ "type": "text", "text": text }));
+            }
+            for (data, mime) in images {
+                parts.push(json!({ "type": "image", "data": data, "mimeType": mime }));
+            }
+            Value::Array(parts)
+        };
+        let mut body = json!({ "content": content, "text": text, "operationId": operation_id, "commandId": operation_id });
         if steer {
             body["whenBusy"] = json!("steer");
         }

@@ -1,17 +1,17 @@
 #![allow(dead_code)]
-//! Draggable Picture-in-Picture (PiP) chat popup state shown in the bottom-right corner whenever a full-bleed
-//! OpenUI / Markdown / Canvas app is open from a chat tab. Supports dragging by the top grabber pill, clamping to
+//! Floating popup chat (PiP) state, shown in the bottom-right corner whenever the full-screen Canvas (an OpenUI app,
+//! Markdown or shared document) is open from a chat tab. Supports dragging by the top grabber pill, clamping to
 //! window bounds, minimizing/expanding, and quick chat input.
 
 use rune::TextEdit;
 
-pub const PIP_WIDTH: f32 = 340.0;
-pub const PIP_HEIGHT: f32 = 416.0;
-pub const PIP_MIN_WIDTH: f32 = 248.0;
-pub const PIP_MIN_HEIGHT: f32 = 46.0;
+pub const PIP_WIDTH: f32 = 360.0;
+pub const PIP_HEIGHT: f32 = 460.0;
+pub const PIP_MIN_WIDTH: f32 = 236.0;
+pub const PIP_MIN_HEIGHT: f32 = 48.0;
 pub const PIP_MARGIN: f32 = 16.0;
-/// Top inset below the tab bar + icon toolbar so the PiP never overlaps top chrome.
-pub const PIP_TOP_INSET: f32 = 86.0;
+/// Top inset below the 48px header so the PiP never overlaps it.
+pub const PIP_TOP_INSET: f32 = 60.0;
 
 pub struct PipState {
     pub x: f32,

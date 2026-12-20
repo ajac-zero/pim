@@ -27,7 +27,7 @@ use crate::pip::PipState;
 use crate::prefs::{AgentThemeOverride, Prefs};
 use crate::tabs::{PageKind, TabKind, TabStrip};
 use crate::theme::{AccentColor, Appearance, FontChoice, FontSizeChoice, ResolvedTheme, Tokens, Wallpaper};
-use crate::tree::{ConversationTree, NodeKind};
+use crate::tree::ConversationTree;
 use crate::ui_host::{UiAction, UiHost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,11 +38,15 @@ pub enum Phase {
     Ready,
 }
 
-/// Which toolbar / corner-circle popover is currently open (at most one at a time).
+/// Which header / chat-bar popover is currently open (at most one at a time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Popover {
+    /// The header's Computers button: this computer's Outpost, remote Outposts and connected apps.
     Outposts,
-    Terminal,
+    /// The header's Bell: every chat with an unread reply.
+    Unread,
+    /// The New Tab prompt bar's agent picker.
+    NewTabAgent,
     Context,
     SessionInfo,
     Minimap,
@@ -56,22 +60,6 @@ pub enum CustomizeScope {
     #[default]
     Global,
     Agent(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarPanel {
-    All,
-    Notifications,
-    Tags,
-}
-
-impl SidebarPanel {
-    pub fn is_notifications(self) -> bool {
-        self == SidebarPanel::Notifications
-    }
-    pub fn is_tags(self) -> bool {
-        self == SidebarPanel::Tags
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +91,46 @@ pub struct ReplyMode {
 impl ReplyMode {
     pub fn targeting(node_id: Option<String>, turn: usize) -> ReplyMode {
         ReplyMode { target_node_id: node_id, target_turn: turn, attachments: Vec::new(), attaching: false, attach_input: line("") }
+    }
+}
+
+/// The New Tab screen's prompt bar: what is typed, which agent it goes to, and attached workspace paths.
+/// An image pasted from the clipboard into the prompt bar, ready to preview and send.
+#[derive(Clone)]
+pub struct PastedImage {
+    pub base64: String,
+    pub mime_type: String,
+    pub pixels: rune::Pixels,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl std::fmt::Debug for PastedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PastedImage").field("mime_type", &self.mime_type).field("width", &self.width).field("height", &self.height).finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTabPrompt {
+    pub input: TextEdit,
+    /// The agent chosen in the picker; `None` is the default agent.
+    pub agent: Option<String>,
+    pub attachments: Vec<String>,
+    pub pasted_images: Vec<PastedImage>,
+    pub attaching: bool,
+    pub attach_input: TextEdit,
+}
+
+impl NewTabPrompt {
+    pub fn new() -> NewTabPrompt {
+        NewTabPrompt { input: TextEdit::new(""), agent: None, attachments: Vec::new(), pasted_images: Vec::new(), attaching: false, attach_input: line("") }
+    }
+}
+
+impl Default for NewTabPrompt {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -202,7 +230,7 @@ pub struct Pim {
     pub models: Vec<ModelInfo>,
     pub default_model: Option<ModelInfo>,
 
-    /// Browser-style multi-tab strip (no permanent sidebar).
+    /// The horizontal Liquid Glass tab strip (there is no permanent sidebar).
     pub tabs: TabStrip,
     /// Optional tab spec requested via CLI (`--chat <id>` / `--tab <spec>`) when launched as a detached window.
     pub launch_tab: Option<TabKind>,
@@ -219,7 +247,7 @@ pub struct Pim {
     pub trees: HashMap<String, ConversationTree>,
     /// Active 50/50 Reply Mode (when replying to a message or drafting a new chat).
     pub reply_mode: Option<ReplyMode>,
-    /// Draggable Picture-in-Picture chat popup when Canvas is open full-bleed.
+    /// Floating Liquid Glass popup chat (PiP) over the full-screen Canvas.
     pub pip: PipState,
     /// Live context-window stats for the active chat (`GET /api/sessions/:id/context`).
     pub session_context: Option<SessionContext>,
@@ -229,6 +257,7 @@ pub struct Pim {
     pub mcp_servers: Loadable<Vec<ConnectedMcp>>,
 
     pub composer: TextEdit,
+    pub pasted_images: Vec<PastedImage>,
     /// Chosen in the composer, applied to the chat with the next message.
     pub pending_model: Option<ModelRef>,
     pub pending_thinking: Option<String>,
@@ -283,15 +312,11 @@ pub struct Pim {
     pub pending_copy: Option<String>,
     /// Spawner for detaching a tab into a new Pim window.
     pub detach_spawner: DetachSpawner,
-    // --- Web-parity shell state ---
-    pub sidebar_collapsed: bool,
-    pub sidebar_width: f32,
-    pub sidebar_search: TextEdit,
-    pub sidebar_search_open: bool,
-    pub sidebar_panel: SidebarPanel,
+    /// The New Tab screen's prompt bar.
+    pub new_tab: NewTabPrompt,
+    /// Files open in the full-screen Canvas, and the one showing.
     pub canvas_tabs: Vec<String>,
     pub canvas_active: Option<String>,
-    pub canvas_width_pct: f32,
 }
 
 impl HostState for Pim {
@@ -348,6 +373,7 @@ impl Pim {
             session_cost: None,
             mcp_servers: Loadable::default(),
             composer: TextEdit::new(""),
+            pasted_images: Vec::new(),
             pending_model: None,
             pending_thinking: None,
             menu: None,
@@ -384,14 +410,9 @@ impl Pim {
             launch_at_login: false,
             pending_copy: None,
             detach_spawner: default_detach_spawner(),
-            sidebar_collapsed: false,
-            sidebar_width: 272.0,
-            sidebar_search: TextEdit::new(""),
-            sidebar_search_open: false,
-            sidebar_panel: SidebarPanel::All,
+            new_tab: NewTabPrompt::new(),
             canvas_tabs: Vec::new(),
             canvas_active: None,
-            canvas_width_pct: 55.0,
         }
     }
 
@@ -1017,6 +1038,135 @@ impl Pim {
         self.sync_active_tab();
     }
 
+    /// Chats with an unread reply, newest first: what the header Bell lists. Done chats and the chat being read are not
+    /// listed, since there is nothing to come back to.
+    pub fn unread_chats(&self) -> Vec<&Session> {
+        let reading = self.active_chat_id();
+        let mut chats: Vec<&Session> = self.sidebar.sessions.iter().filter(|c| c.unread && !c.done && Some(c.id.as_str()) != reading).collect();
+        chats.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+        chats
+    }
+
+    /// Opens (or focuses) an unread chat as a tab and marks it read, in the list at once and on the server.
+    pub fn open_unread_chat(&mut self, id: &str) {
+        self.popover = None;
+        if let Some(chat) = Arc::make_mut(&mut self.sidebar).sessions.iter_mut().find(|c| c.id == id) {
+            chat.unread = false;
+        }
+        self.open_chat(id);
+    }
+
+    /// The agent the New Tab prompt bar sends to: the one picked, else the default, else the first.
+    pub fn new_tab_agent(&self) -> Option<&Agent> {
+        self.new_tab
+            .agent
+            .as_ref()
+            .and_then(|id| self.agents.iter().find(|a| a.id == *id))
+            .or_else(|| self.agents.iter().find(|a| a.default))
+            .or(self.agents.first())
+    }
+
+    pub fn set_new_tab_agent(&mut self, agent_id: String) {
+        self.new_tab.agent = Some(agent_id);
+        self.popover = None;
+    }
+
+    pub fn attach_to_new_tab(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.new_tab.attachments.iter().any(|a| a == trimmed) {
+            self.new_tab.attachments.push(trimmed.to_string());
+        }
+        self.new_tab.attach_input.clear();
+        self.new_tab.attaching = false;
+    }
+
+    /// Starts a chat with what the New Tab prompt bar holds, right in that tab: the tab becomes the new chat once it exists.
+    pub fn send_new_tab(&mut self, tx: &mut Tx) {
+        let raw = self.new_tab.input.text.trim().to_string();
+        let attachments = self.new_tab.attachments.clone();
+        let images: Vec<(String, String)> = self.new_tab.pasted_images.iter().map(|i| (i.base64.clone(), i.mime_type.clone())).collect();
+        if (raw.is_empty() && attachments.is_empty() && images.is_empty()) || self.conn.is_none() || !self.tabs.active_tab().kind.is_new_tab() {
+            return;
+        }
+        let Some(agent) = self.new_tab_agent().map(|a| a.id.clone()) else { return };
+        let text = with_attachments(raw, &attachments);
+        let tab_id = self.tabs.active_tab().id;
+        self.new_tab.input.clear();
+        self.new_tab.attachments.clear();
+        self.new_tab.pasted_images.clear();
+        self.new_tab.attaching = false;
+        self.menu = None;
+        let (model, thinking) = (self.pending_model.take(), self.pending_thinking.take());
+        tx.instant();
+        let operation = uuid::Uuid::new_v4().to_string();
+        self.run(
+            move |c| {
+                let id = c.create_chat(Some(agent.as_str()), None)?.id;
+                apply_overrides(&c, &id, model.as_ref(), thinking.as_deref())?;
+                c.send_message_with_images(&id, &text, &images, &operation, false)?;
+                Ok(id)
+            },
+            move |s, id, _| {
+                if s.tabs.promote_tab(tab_id, &id) {
+                    if s.tabs.active_tab().id == tab_id {
+                        s.sync_active_tab();
+                    }
+                } else {
+                    s.open_chat(&id);
+                }
+            },
+        );
+    }
+
+    /// Reads an image from the OS clipboard and attaches it to the active prompt (New Tab or chat composer).
+    pub fn paste_image_if_available(&mut self) -> bool {
+        let on_new_tab = self.tabs.active_tab().kind.is_new_tab();
+        let on_chat = matches!(self.tabs.active_tab().kind, TabKind::Chat { .. } | TabKind::NewChat { .. });
+        if !on_new_tab && !on_chat {
+            return false;
+        }
+        let Some(png) = crate::notify::clipboard_image_png() else { return false };
+        let Ok(decoded) = image::load_from_memory(&png) else { return false };
+        let rgba = decoded.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let pixels = rune::Pixels::from_rgba(w, h, rgba.into_raw());
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+        let item = PastedImage { base64: b64, mime_type: "image/png".into(), pixels, width: w, height: h };
+        if on_new_tab {
+            if self.new_tab.pasted_images.len() < 4 {
+                self.new_tab.pasted_images.push(item);
+            }
+        } else if self.pasted_images.len() < 4 {
+            self.pasted_images.push(item);
+        }
+        true
+    }
+
+    pub fn remove_pasted_image(&mut self, index: usize) {
+        if index < self.pasted_images.len() {
+            self.pasted_images.remove(index);
+        }
+    }
+
+    pub fn remove_new_tab_pasted_image(&mut self, index: usize) {
+        if index < self.new_tab.pasted_images.len() {
+            self.new_tab.pasted_images.remove(index);
+        }
+    }
+
+    /// Opens or closes the attachment path field of the chat composer.
+    pub fn toggle_chat_attach(&mut self) {
+        let rm = self.reply_mode.get_or_insert_with(|| ReplyMode::targeting(None, 1));
+        rm.attaching = !rm.attaching;
+        self.composer.focused = !rm.attaching;
+    }
+
     pub fn toggle_popover(&mut self, pop: Popover) {
         if self.popover == Some(pop) {
             self.popover = None;
@@ -1031,11 +1181,6 @@ impl Pim {
                 }
                 if self.mcp_servers.data.is_none() {
                     self.load_mcp_servers();
-                }
-            }
-            Popover::Terminal => {
-                if self.coding.data.is_none() {
-                    self.load_coding();
                 }
             }
             Popover::Context | Popover::SessionInfo => {
@@ -1054,7 +1199,7 @@ impl Pim {
                     self.wallpaper_input.replace_text(path);
                 }
             }
-            Popover::Minimap | Popover::UserMenu => {}
+            Popover::Minimap | Popover::UserMenu | Popover::Unread | Popover::NewTabAgent => {}
         }
     }
 
@@ -1166,22 +1311,17 @@ impl Pim {
         }
     }
 
-    /// Sends what is in the composer (from 50/50 Reply Mode or PiP quick composer).
-    /// Replying to an earlier turn in `ConversationTree` creates a single-focus fork branch.
+    /// Sends what is in the composer linearly (no UI forks).
     pub fn send(&mut self, tx: &mut Tx) {
         let raw_text = self.composer.text.trim().to_string();
         let attachments = self.reply_mode.as_ref().map(|r| r.attachments.clone()).unwrap_or_default();
-        if (raw_text.is_empty() && attachments.is_empty()) || self.conn.is_none() {
+        let images: Vec<(String, String)> = self.pasted_images.iter().map(|i| (i.base64.clone(), i.mime_type.clone())).collect();
+        if (raw_text.is_empty() && attachments.is_empty() && images.is_empty()) || self.conn.is_none() {
             return;
         }
-        let text = if attachments.is_empty() {
-            raw_text
-        } else {
-            let refs = attachments.iter().map(|a| format!("[Attached: {a}]")).collect::<Vec<_>>().join("\n");
-            if raw_text.is_empty() { refs } else { format!("{raw_text}\n\n{refs}") }
-        };
+        let text = with_attachments(raw_text, &attachments);
         self.composer.clear();
-        let target_node = self.reply_mode.as_ref().and_then(|r| r.target_node_id.clone());
+        self.pasted_images.clear();
         self.reply_mode = None;
         self.menu = None;
         tx.instant();
@@ -1190,35 +1330,7 @@ impl Pim {
         let operation = uuid::Uuid::new_v4().to_string();
         match self.tabs.active_tab().kind.clone() {
             TabKind::Chat { chat_id } => {
-                // If targeting a non-leaf earlier node, create a sibling fork branch in the ConversationTree.
-                let is_fork = target_node.as_deref().and_then(|tid| self.trees.get(&chat_id).map(|tr| tr.is_fork_target(tid))).unwrap_or(false);
-                if is_fork {
-                    let now = self.now();
-                    let tree = self.trees.entry(chat_id.clone()).or_insert_with(|| ConversationTree::new(&chat_id));
-                    tree.add_reply_fork(target_node.as_deref(), text.clone(), now);
-                    // Also request a server-side fork when targeting an assistant message, falling back cleanly.
-                    if let Some(anchor) = target_node {
-                        let cid = chat_id.clone();
-                        let txt = text.clone();
-                        let op = operation.clone();
-                        self.run_with(
-                            move |c| {
-                                let target_chat = match c.fork_chat(&cid, &anchor) {
-                                    Ok(forked) => forked.id,
-                                    Err(_) => cid,
-                                };
-                                apply_overrides(&c, &target_chat, model.as_ref(), thinking.as_deref())?;
-                                c.send_message(&target_chat, &txt, &op, false)
-                            },
-                            |_, _, _| {},
-                            |s, e, _| s.fail(e),
-                        );
-                    } else {
-                        self.post_message(chat_id, text, operation, model, thinking);
-                    }
-                } else {
-                    self.post_message(chat_id, text, operation, model, thinking);
-                }
+                self.post_message_with_images(chat_id, text, images, operation, model, thinking);
             }
             TabKind::NewChat { .. } => {
                 let agent = self.current_agent().map(|a| a.id.clone());
@@ -1226,7 +1338,7 @@ impl Pim {
                     move |c| {
                         let id = c.create_chat(agent.as_deref(), None)?.id;
                         apply_overrides(&c, &id, model.as_ref(), thinking.as_deref())?;
-                        c.send_message(&id, &text, &operation, false)?;
+                        c.send_message_with_images(&id, &text, &images, &operation, false)?;
                         Ok(id)
                     },
                     |s, id, _| {
@@ -1252,14 +1364,10 @@ impl Pim {
         }
     }
 
-    /// Retries a specific assistant message: creates a sibling fork node and triggers server retry.
+    /// Retries a specific assistant message in place on the server (linear, no UI forks).
     pub fn retry_message(&mut self, message_id: &str) {
         let Some(chat_id) = self.active_chat_id().map(str::to_string) else { return };
-        let now = self.now();
         let parent_user_id = self.trees.get(&chat_id).and_then(|t| t.nodes.get(message_id)).and_then(|n| n.parent_id.clone());
-        if let Some(tree) = self.trees.get_mut(&chat_id) {
-            tree.add_assistant_fork(parent_user_id.as_deref(), "Retrying response…".into(), None, true, now);
-        }
         if let Some(user_id) = parent_user_id {
             let cid = chat_id.clone();
             self.run_with(move |c| c.retry_from_message(&cid, &user_id).or_else(|_| c.retry(&cid)), |_, _, _| {}, |s, e, _| s.say(e.message()));
@@ -1268,41 +1376,21 @@ impl Pim {
         }
     }
 
-    /// Anchors a first-class Compaction node beneath `anchor_id` and invokes `POST /api/sessions/:id/compact`.
-    pub fn compact_at(&mut self, anchor_id: &str) {
+    /// Compacts the active chat linearly on the server (no UI forks).
+    pub fn compact_at(&mut self, _anchor_id: &str) {
         let Some(chat_id) = self.active_chat_id().map(str::to_string) else { return };
-        let now = self.now();
-        let summary = {
-            let tree = self.trees.entry(chat_id.clone()).or_insert_with(|| ConversationTree::new(&chat_id));
-            let turns = tree.nodes.get(anchor_id).map(|n| n.turn_index).unwrap_or(1);
-            format!("Compacted context through Turn {turns}")
-        };
-        let node_id = self.trees.get_mut(&chat_id).and_then(|t| t.add_compaction(anchor_id, summary, false, now));
-        if let Some(nid) = node_id {
-            let cid = chat_id.clone();
-            let nid_done = nid.clone();
-            let cid_done = chat_id.clone();
-            self.run_with(
-                move |c| c.compact_chat(&cid),
-                move |s, _, _| {
-                    if let Some(tree) = s.trees.get_mut(&cid_done)
-                        && let Some(node) = tree.nodes.get_mut(&nid_done)
-                        && let NodeKind::Compaction { server_synced, .. } = &mut node.kind
-                    {
-                        *server_synced = true;
-                    }
-                    s.say("Compaction node created");
-                },
-                |s, e, _| {
-                    if e.is_unauthorized() {
-                        s.fail(e);
-                    } else {
-                        // Local compaction branch remains usable in the Session Minimap even when server rejects (e.g. short chat).
-                        s.say("Created local compaction branch");
-                    }
-                },
-            );
-        }
+        self.say("Compacting chat…");
+        self.run_with(
+            move |c| c.compact_chat(&chat_id),
+            |s, _, _| s.say("Chat compacted"),
+            |s, e, _| {
+                if e.is_unauthorized() {
+                    s.fail(e);
+                } else {
+                    s.say(e.message());
+                }
+            },
+        );
     }
 
     /// Switches a branch point in the active chat's `ConversationTree` to a specific node ID.
@@ -1320,10 +1408,22 @@ impl Pim {
     }
 
     fn post_message(&self, chat: String, text: String, operation: String, model: Option<ModelRef>, thinking: Option<String>) {
+        self.post_message_with_images(chat, text, Vec::new(), operation, model, thinking);
+    }
+
+    fn post_message_with_images(
+        &self,
+        chat: String,
+        text: String,
+        images: Vec<(String, String)>,
+        operation: String,
+        model: Option<ModelRef>,
+        thinking: Option<String>,
+    ) {
         self.run(
             move |c| {
                 apply_overrides(&c, &chat, model.as_ref(), thinking.as_deref())?;
-                c.send_message(&chat, &text, &operation, false)
+                c.send_message_with_images(&chat, &text, &images, &operation, false)
             },
             |_, _, _| {},
         );
@@ -1525,10 +1625,6 @@ impl Pim {
             self.canvas_tabs.clear();
             self.canvas_active = None;
         }
-    }
-
-    pub fn toggle_sidebar(&mut self) {
-        self.sidebar_collapsed = !self.sidebar_collapsed;
     }
 
     pub fn open_canvas_tab(&mut self, path: &str) {
@@ -1890,6 +1986,15 @@ impl Pim {
 }
 
 /// A one-line field.
+/// A message with its attached workspace paths written under it.
+fn with_attachments(text: String, attachments: &[String]) -> String {
+    if attachments.is_empty() {
+        return text;
+    }
+    let refs = attachments.iter().map(|a| format!("[Attached: {a}]")).collect::<Vec<_>>().join("\n");
+    if text.is_empty() { refs } else { format!("{text}\n\n{refs}") }
+}
+
 pub fn line(text: &str) -> TextEdit {
     let mut edit = TextEdit::new(text);
     edit.set_single_line(true);

@@ -1,6 +1,6 @@
-//! Frosted Apple popovers anchored to the unified icon toolbar and New Tab corner circles:
-//! 1. Connected Apps & Outposts (`Popover::Outposts`)
-//! 2. Quick Terminal & Coding drawer (`Popover::Terminal`)
+//! Liquid Glass popovers anchored to the header's icon buttons, the chat bar and the New Tab prompt bar:
+//! 1. Computers: connected apps & Outposts (`Popover::Outposts`), the unread Bell (`Popover::Unread`) and the New Tab agent
+//!    picker (`Popover::NewTabAgent`)
 //! 3. Context Window Stats (`Popover::Context`)
 //! 4. Session Info (`Popover::SessionInfo`)
 //! 5. Interactive Session Minimap tree (`Popover::Minimap`)
@@ -19,33 +19,21 @@ use crate::theme::{AccentColor, Appearance, FontChoice, FontSizeChoice, Tokens, 
 use crate::tree::{MinimapRole, format_cost};
 use crate::view::outpost::tone_color;
 use crate::view::tab_bar::page_icon;
-use crate::view::toolbar::context_usage_fraction;
 use crate::widgets::*;
 
-/// Renders the currently open popover (if any) with a click-outside scrim.
+/// Renders the currently open popover (if any) with a click-outside scrim that starts under the header, so a click on
+/// another header button switches popovers in one press.
 pub fn active_popover(s: &Pim, t: &Tokens) -> Option<El> {
     let pop = s.popover?;
-    let on_new_tab = s.tabs.active_tab().kind.is_new_tab();
     let (anchor_key, side, align, card) = match pop {
-        Popover::Outposts => ("tb-outposts", Side::Bottom, Align::Start, outposts_popover(s, t)),
-        Popover::Terminal => ("tb-terminal", Side::Bottom, Align::Start, terminal_popover(s, t)),
-        Popover::Context => ("tb-context", Side::Bottom, Align::Start, context_popover(s, t)),
-        Popover::SessionInfo => ("tb-info", Side::Bottom, Align::Start, session_info_popover(s, t)),
-        Popover::Minimap => ("tb-minimap", Side::Bottom, Align::Start, minimap_popover(s, t)),
-        Popover::Customize => {
-            if on_new_tab {
-                ("new-tab-customize", Side::Top, Align::End, customize_popover(s, t))
-            } else {
-                ("tb-customize", Side::Bottom, Align::Start, customize_popover(s, t))
-            }
-        }
-        Popover::UserMenu => {
-            if on_new_tab {
-                ("new-tab-user-avatar", Side::Top, Align::Start, user_menu_popover(s, t))
-            } else {
-                ("tb-user-avatar", Side::Bottom, Align::End, user_menu_popover(s, t))
-            }
-        }
+        Popover::Outposts => ("hd-computers", Side::Bottom, Align::End, outposts_popover(s, t)),
+        Popover::Unread => ("hd-bell", Side::Bottom, Align::End, unread_popover(s, t)),
+        Popover::NewTabAgent => ("nt-agent-pill", Side::Bottom, Align::Start, agent_picker_popover(s, t)),
+        Popover::Context => ("tb-context", Side::Bottom, Align::End, context_popover(s, t)),
+        Popover::SessionInfo => ("tb-info", Side::Bottom, Align::End, session_info_popover(s, t)),
+        Popover::Minimap => ("tb-minimap", Side::Bottom, Align::End, minimap_popover(s, t)),
+        Popover::Customize => ("hd-settings", Side::Bottom, Align::End, customize_popover(s, t)),
+        Popover::UserMenu => ("hd-menu", Side::Bottom, Align::End, user_menu_popover(s, t)),
     };
 
     let anchored = card
@@ -54,12 +42,119 @@ pub fn active_popover(s: &Pim, t: &Tokens) -> Option<El> {
         // Swallow presses inside the popover so the scrim does not dismiss it.
         .on_press(|_: &mut Pim| {});
 
-    // On active tabs, keep the scrim below the tab bar + icon toolbar so clicking another toolbar icon switches
-    // popovers in a single click instead of needing a dismiss click first.
-    let scrim_top = if on_new_tab { 0.0 } else { crate::view::tab_bar::TAB_BAR_HEIGHT + crate::view::toolbar::TOOLBAR_HEIGHT };
     Some(
-        el().key("popover-scrim").absolute(0.0, scrim_top).w_full().h_full().fill(Color::TRANSPARENT).on_press(|s: &mut Pim| s.close_popover()).child(anchored),
+        el().key("popover-scrim")
+            .absolute(0.0, crate::view::tab_bar::TAB_BAR_HEIGHT)
+            .w_full()
+            .h_full()
+            .fill(Color::TRANSPARENT)
+            .on_press(|s: &mut Pim| s.close_popover())
+            .child(anchored),
     )
+}
+
+/// Context-window fullness of the active chat (`0.0..=1.0`), from live stats or the session's token count.
+pub fn context_usage_fraction(s: &Pim) -> f32 {
+    if let Some(ctx) = &s.session_context {
+        return ctx.fraction();
+    }
+    if let Some(chat_id) = s.active_chat_id()
+        && let Some(tokens) = s.session(chat_id).and_then(|c| c.context_tokens)
+    {
+        return (tokens.max(0) as f32 / 200_000.0).clamp(0.0, 1.0);
+    }
+    0.0
+}
+
+// ---- Unread Bell ----
+
+/// The Bell's Liquid Glass popover: every chat with an unread reply (agent badge, title, agent name, relative time and a
+/// blue dot). Pressing one opens or focuses it as a tab and marks it read.
+fn unread_popover(s: &Pim, t: &Tokens) -> El {
+    let chats = s.unread_chats();
+    let mut list = col().key("unread-list").w_full().px(6.0).py(6.0).gap(2.0);
+    if chats.is_empty() {
+        list = list.child(row().key("unread-empty").w_full().h(56.0).center().child(meta("You're all caught up", t.muted_foreground)));
+    }
+    for chat in &chats {
+        let id = chat.id.clone();
+        let agent = s.agent_of(&chat.id);
+        let agent_name = chat.agent.as_ref().map(|a| a.name.as_str()).or(agent.map(|a| a.name.as_str())).unwrap_or("Pim");
+        let title = chat.display_title().to_string();
+        list = list.child(
+            row()
+                .key(format!("unread-row-{}", chat.id))
+                .w_full()
+                .h(52.0)
+                .px(8.0)
+                .gap(10.0)
+                .radius(12.0)
+                .continuous_corners()
+                .center_y()
+                .role("menuitem")
+                .label(title.clone())
+                .help(format!("Open {title}"))
+                .focusable(true)
+                .hover_fill(t.secondary)
+                .child(agent_avatar(s, agent, agent_name, 30.0, t))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(title).font(t.body_font(600.0)).color(t.foreground).truncate().shrink())
+                        .child(meta(&format!("{agent_name} · {}", ago(s.now(), chat.updated_at)), t.muted_foreground)),
+                )
+                .child(dot(9.0, t.primary).key(format!("unread-dot-{}", chat.id)))
+                .on_press(move |s: &mut Pim| s.open_unread_chat(&id)),
+        );
+    }
+    let trailing = (!chats.is_empty()).then(|| count_badge("unread-count", chats.len(), t.primary, t.primary_foreground));
+    frosted_surface(t, 20.0)
+        .key("popover-unread")
+        .w(344.0)
+        .child(popover_header("Unread", trailing, t))
+        .child(hairline_h(t))
+        .child(col().w_full().max_h(420.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+}
+
+// ---- New Tab agent picker ----
+
+fn agent_picker_popover(s: &Pim, t: &Tokens) -> El {
+    let chosen = s.new_tab_agent().map(|a| a.id.clone());
+    let mut list = col().key("agent-picker").w_full().px(6.0).py(6.0).gap(2.0);
+    for agent in &s.agents {
+        let id = agent.id.clone();
+        let selected = chosen.as_deref() == Some(agent.id.as_str());
+        let mut item = row()
+            .key(format!("ntagent-{}", agent.id))
+            .w_full()
+            .h(44.0)
+            .px(8.0)
+            .gap(10.0)
+            .radius(12.0)
+            .continuous_corners()
+            .center_y()
+            .role("menuitem")
+            .label(agent.name.clone())
+            .checked(selected)
+            .focusable(true)
+            .hover_fill(t.secondary)
+            .child(agent_avatar(s, Some(agent), &agent.name, 28.0, t))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(text(agent.name.clone()).font(t.body_font(500.0)).color(t.foreground).truncate().shrink())
+                    .child(meta(&agent.role, t.muted_foreground)),
+            );
+        if selected {
+            item = item.child(icon_el(LucideIcon::Check, 15.0, t.primary));
+        }
+        list = list.child(item.on_press(move |s: &mut Pim| s.set_new_tab_agent(id.clone())));
+    }
+    frosted_surface(t, 20.0).key("popover-agent-picker").w(300.0).child(col().w_full().max_h(360.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
 }
 
 fn popover_header(title: &str, trailing: Option<El>, t: &Tokens) -> El {
@@ -205,78 +300,6 @@ fn outposts_popover(s: &Pim, t: &Tokens) -> El {
         .child(popover_header("Connected Apps & Outposts", Some(ghost("pop-open-outpost", "Manage", t, |s| s.open_page(PageKind::Outpost))), t))
         .child(hairline_h(t))
         .child(body)
-}
-
-// ---- 2. Terminal / Quick Coding & Outpost Shell Drawer ----
-
-fn terminal_popover(s: &Pim, t: &Tokens) -> El {
-    let mut body = col().w_full().px(14.0).py(12.0).gap(10.0);
-
-    // Active local Outpost shell tasks.
-    let tasks = s.outpost.snap.as_ref().map(|sn| sn.tasks.as_slice()).unwrap_or(&[]);
-    let mut shell_sec = col().w_full().gap(6.0).child(meta("Outpost Shell Activity", t.muted_foreground));
-    if tasks.is_empty() {
-        shell_sec = shell_sec.child(meta("No active shell commands running on this computer", t.muted_foreground));
-    } else {
-        for task in tasks.iter().take(4) {
-            shell_sec = shell_sec.child(
-                row()
-                    .w_full()
-                    .h(28.0)
-                    .px(8.0)
-                    .radius(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .fill(t.muted)
-                    .child(dot(6.0, t.success))
-                    .child(text(task.description.clone()).font(font(12.0, 400.0).mono()).color(t.foreground).truncate().shrink()),
-            );
-        }
-    }
-    body = body.child(shell_sec).child(hairline_h(t));
-
-    // Recent coding threads.
-    let mut coding_sec = col().w_full().gap(6.0).child(meta("Coding Threads", t.muted_foreground));
-    match &s.coding.data {
-        Some(list) if !list.is_empty() => {
-            for thread in list.iter().take(4) {
-                let tid = thread.id.clone();
-                coding_sec = coding_sec.child(
-                    row()
-                        .key(format!("pop-thread-{}", thread.id))
-                        .w_full()
-                        .h(32.0)
-                        .px(8.0)
-                        .radius(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .role("button")
-                        .label(thread.task.clone())
-                        .focusable(true)
-                        .hover_fill(t.secondary)
-                        .child(dot(7.0, if thread.state == "running" { t.success } else { t.muted_foreground }))
-                        .child(text(thread.task.clone()).font(t.meta_font(400.0)).color(t.foreground).truncate().shrink())
-                        .child(spacer())
-                        .child(meta(&thread.state, t.muted_foreground))
-                        .on_press(move |s: &mut Pim| {
-                            s.open_page(PageKind::Coding);
-                            s.open_thread(&tid);
-                        }),
-                );
-            }
-        }
-        _ => {
-            coding_sec = coding_sec.child(meta("No coding threads loaded", t.muted_foreground));
-        }
-    }
-    body = body.child(coding_sec).child(row().w_full().gap(8.0).child(pill("pop-open-coding", "Open Coding", t, |s| s.open_page(PageKind::Coding))).child(
-        pill("pop-new-coding", "New Thread", t, |s| {
-            s.open_page(PageKind::Coding);
-            s.new_thread_form();
-        }),
-    ));
-
-    frosted_surface(t, 16.0).key("popover-terminal").w(340.0).child(popover_header("Terminal & Coding", None, t)).child(hairline_h(t)).child(body)
 }
 
 // ---- 3. Context Window Stats ----

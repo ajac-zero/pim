@@ -35,6 +35,8 @@ mod macos {
         fn pim_macos_notify_init(on_click: extern "C" fn(*const c_char));
         fn pim_macos_notify_send(title: *const c_char, body: *const c_char, chat_id: *const c_char);
         fn pim_macos_hide_app();
+        fn pim_macos_clipboard_image_png(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
+        fn pim_macos_clipboard_free(ptr: *mut u8);
     }
 
     extern "C" fn on_notification_click(raw: *const c_char) {
@@ -59,6 +61,18 @@ mod macos {
 
     pub fn hide_app() {
         unsafe { pim_macos_hide_app() };
+    }
+
+    pub fn clipboard_image_png() -> Option<Vec<u8>> {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        let ok = unsafe { pim_macos_clipboard_image_png(&mut ptr, &mut len) };
+        if ok == 0 || ptr.is_null() || len == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        unsafe { pim_macos_clipboard_free(ptr) };
+        Some(bytes)
     }
 }
 
@@ -89,6 +103,18 @@ pub fn system_notifier(on_open_chat: Arc<dyn Fn(String) + Send + Sync>) -> Notif
                 let _ = child.wait();
             });
         })
+    }
+}
+
+/// Reads a PNG image from the system clipboard if one is present.
+pub fn clipboard_image_png() -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::clipboard_image_png()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

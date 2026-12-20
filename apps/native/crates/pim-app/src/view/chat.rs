@@ -1,26 +1,28 @@
-//! Chat Canvas:
-//! - No persistent bottom prompt bar by default; full vertical breathing room for reading.
-//! - Right-aligned sky-blue (Daylight) / Apple-blue (Warm Dark) user bubbles with circular user avatar on the right.
-//! - Full-width unbubbled editorial assistant responses with circular agent badge on the left.
+//! The normal linear chat view:
+//! - A full-width porcelain reading canvas with a centered readable column (`MAX_WIDTH`) and generous whitespace.
+//! - Soft slate-blue user bubbles on the right; calm, unbubbled assistant responses with a circular agent badge.
+//! - The Liquid Glass composer pill floats over the bottom of the transcript (see `composer`).
 //! - Per-message action row under each assistant response: Reply, Retry, Compact, Copy, and subtle cost badge.
 //! - First-class Compaction nodes in the transcript tree.
 //! - Single-Focus Inline Forking: NO boxes around forks; centered active fork with curved branch connector and dimmed
 //!   (~30% opacity) adjacent sibling peeking at the side margin.
-//! - Balanced 50/50 split when Reply Mode is active (target conversation left, full-height Apple composer right).
+//! - Replying to an earlier turn dims the others while the composer targets it.
 
 use std::collections::HashMap;
 
 use pim_client::model::Approval;
 use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, markdown_image_urls, reply_items, ui_block_ids};
 use rune::{Color, El, Image as RuneImage, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
-use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage, Spinner};
+use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage};
 
 use crate::images::{Slot, fit, inline_key};
-use crate::state::{Pim, ui_key};
+use crate::state::{Pim, Popover, ui_key};
 use crate::tabs::TabKind;
 use crate::theme::Tokens;
 use crate::tree::{ActivitySummary, ConversationTree, NodeKind, TreeNode, format_cost};
 
+use crate::view::composer;
+use crate::view::popovers::context_usage_fraction;
 use crate::widgets::*;
 
 /// Readable width for centered full-width reading view.
@@ -33,117 +35,60 @@ const PEEK_OUTER: f32 = 12.0;
 const PEEK_MIN_W: f32 = 112.0;
 const PEEK_MAX_W: f32 = 180.0;
 
-pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, top_strip: f32, layer: &mut Vec<El>) -> El {
-    let header = chat_header(s, t, top_strip);
+pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
+    let header = chat_header(s, t);
     let body = match &s.tabs.active_tab().kind {
         TabKind::NewChat { .. } => new_chat_body(s, t),
         TabKind::Chat { .. } => transcript_linear(s, t, k, pane_w, layer),
         _ => col().w_full().grow(1.0),
     };
-    let composer_el = persistent_composer(s, t, k);
-    col()
-        .key("chat-pane")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .fill(t.background)
-        .child(header)
-        .child(hairline_h(t))
-        .child(body)
-        .child(hairline_h(t))
-        .child(composer_el)
+    // The transcript fills the pane edge to edge; the Liquid Glass composer pill floats over its bottom.
+    let stage = col().key("chat-stage").w_full().grow(1.0).min_h(0.0).child(body).child(composer::composer_overlay(s, t, k, layer));
+    col().key("chat-pane").w_full().h_full().min_h(0.0).fill(t.background).child(header).child(stage)
 }
 
-fn chat_header(s: &Pim, t: &Tokens, top_strip: f32) -> El {
-    let active = s.tabs.active_tab();
-    let is_chat = matches!(active.kind, crate::tabs::TabKind::Chat { .. } | crate::tabs::TabKind::NewChat { .. });
-    let title = if is_chat {
-        s.active_chat_id().and_then(|id| s.session(id)).map(|sess| sess.display_title().to_string()).unwrap_or_else(|| "New chat".into())
-    } else {
-        "Pim".into()
-    };
+/// The slim title row under the header: the agent and chat title on the left; tags, context, info, minimap and Done on
+/// the right. (Tabs, search, the Bell and Canvas live in the header.)
+fn chat_header(s: &Pim, t: &Tokens) -> El {
+    let is_chat = s.tabs.active_tab().kind.is_chat();
+    let title = s.active_chat_id().and_then(|id| s.session(id)).map(|sess| sess.display_title().to_string()).unwrap_or_else(|| "New chat".into());
     let agent = s.current_agent();
     let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
-    let mut left = row().grow(1.0).min_w(0.0).gap(8.0).center_y();
-    if s.sidebar_collapsed {
-        left = left.child(icon_button("expand-sidebar", LucideIcon::PanelLeft, "Expand sidebar", t, |s| s.toggle_sidebar()));
-    }
-    if is_chat {
-        left = left.child(agent_avatar(s, agent, agent_name, 28.0, t)).child(text(title).font(t.body_font(600.0)).color(t.foreground).truncate());
-    } else {
-        left = left.child(text(title).font(t.title_font(600.0)).color(t.foreground));
-    }
-    let mut right = row().gap(6.0).center_y();
+    let left = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
+        .child(agent_avatar(s, agent, agent_name, 26.0, t))
+        .child(text(title).key("chat-title").font(t.body_font(600.0)).color(t.foreground).truncate().shrink())
+        .child(meta(agent_name, t.muted_foreground));
+    let mut right = row().gap(2.0).center_y();
     if is_chat {
         if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
             for tag in sess.tags.iter().take(3) {
                 right = right
-                    .child(row().px(6.0).py(2.0).radius(6.0).fill(t.muted).child(text(format!("#{tag}")).font(t.meta_font(500.0)).color(t.muted_foreground)));
+                    .child(row().px(7.0).py(2.0).radius(7.0).fill(t.muted).child(text(format!("#{tag}")).font(t.meta_font(500.0)).color(t.muted_foreground)));
             }
-            let done_icon = if sess.done { LucideIcon::RotateCcw } else { LucideIcon::Check };
-            let done_label = if sess.done { "Reopen chat" } else { "Mark done" };
-            right = right.child(icon_button("done-toggle", done_icon, done_label, t, |s| {
-                s.toggle_done();
-            }));
         }
-        right = right.child(icon_button("open-canvas", LucideIcon::Folder, "Open files", t, |s| s.toggle_canvas())).child(icon_button(
-            "new-chat-header",
-            LucideIcon::Plus,
-            "New chat",
-            t,
-            |s| s.new_chat(None),
-        ));
+        let gauge = context_usage_fraction(s);
+        right = right
+            .child(toolbar_icon_button(
+                "tb-context",
+                LucideIcon::Gauge,
+                &format!("Context window · {}%", (gauge * 100.0).round() as u32),
+                s.popover == Some(Popover::Context),
+                t,
+                |s| s.toggle_popover(Popover::Context),
+            ))
+            .child(toolbar_icon_button("tb-info", LucideIcon::Info, "Session info", s.popover == Some(Popover::SessionInfo), t, |s| {
+                s.toggle_popover(Popover::SessionInfo)
+            }));
+        if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
+            let (icon, label) = if sess.done { (LucideIcon::RotateCcw, "Reopen chat") } else { (LucideIcon::Check, "Mark done") };
+            right = right.child(icon_button("done-toggle", icon, label, t, |s| s.toggle_done()));
+        }
     }
-    col().w_full().pt(top_strip).fill(t.background).child(row().key("chat-header").w_full().h(44.0).px(14.0).gap(8.0).center_y().child(left).child(right))
-}
-
-fn persistent_composer(s: &Pim, t: &Tokens, _k: &Kit) -> El {
-    let running = s.active_chat_id().is_some() && s.chat.as_ref().is_some_and(|c| c.running());
-    let has_text = !s.composer.text.trim().is_empty();
-    let input = rune::text_input(&s.composer, t.body_font(400.0))
-        .key("composer-input")
-        .label("Message")
-        .placeholder("Send a message…", t.muted_foreground)
-        .color(t.foreground)
-        .w_full()
-        .min_h(44.0)
-        .max_h(160.0)
-        .on_edit(|s: &mut Pim| &mut s.composer)
-        .on_submit(|s: &mut Pim, tx| s.send(tx));
-    let send_label = if running && !has_text { "Stop" } else { "Send" };
-    let mut btn = row()
-        .key("composer-send")
-        .size(32.0, 32.0)
-        .radius(16.0)
-        .center()
-        .role("button")
-        .label(send_label.to_string())
-        .fill(if has_text || running { t.primary } else { t.secondary })
-        .child(icon_el(
-            if running && !has_text { LucideIcon::Square } else { LucideIcon::ArrowUp },
-            16.0,
-            if has_text || running { t.primary_foreground } else { t.muted_foreground },
-        ));
-    if has_text {
-        btn = btn.focusable(true).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send(tx));
-    } else if running {
-        btn = btn.focusable(true).on_press(|s: &mut Pim| s.abort());
-    }
-    let controls =
-        row().w_full().gap(8.0).center_y().child(icon_button("composer-attach", LucideIcon::Paperclip, "Attach", t, |_| {})).child(spacer()).child(btn);
-    let card = col()
-        .w_full()
-        .max_w(MAX_WIDTH)
-        .px(12.0)
-        .py(10.0)
-        .gap(8.0)
-        .radius(16.0)
-        .fill(t.surface)
-        .border(1.0, t.border)
-        .shadow(4.0, 12.0, t.shadow_color)
-        .child(input)
-        .child(controls);
-    col().key("composer").w_full().px(12.0).py(12.0).child(row().w_full().justify_center().child(card))
+    row().key("chat-header").w_full().h(46.0).px(20.0).gap(8.0).center_y().child(left).child(right)
 }
 
 fn transcript_linear(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
@@ -287,7 +232,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
         column = column.child(centered_row(center_w, pad_x, None, working(t, k), None));
     }
 
-    column = column.child(el().key("transcript-end").h(12.0));
+    column = column.child(el().key("transcript-end").h(composer::CLEARANCE));
 
     col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(column)
 }
@@ -298,83 +243,23 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
 #[allow(clippy::too_many_arguments)]
 fn tree_node_el(
     s: &Pim,
-    tree: &ConversationTree,
+    _tree: &ConversationTree,
     node: &TreeNode,
     is_reply_target: bool,
     dimmed_by_reply: bool,
     center_w: f32,
     pad_x: f32,
     content_max_w: f32,
-    peek_w: Option<f32>,
+    _peek_w: Option<f32>,
     t: &Tokens,
     k: &Kit,
     style: &MarkdownStyle,
     layer: &mut Vec<El>,
 ) -> El {
-    let (siblings, sib_idx) = tree.siblings_of(&node.id);
-    let has_forks = siblings.len() > 1;
-
     let main_el = render_node_body(s, node, is_reply_target, content_max_w, t, k, style, layer);
     let main_el = if dimmed_by_reply { main_el.opacity(0.52) } else { main_el };
     let body_box = col().key(format!("turn-active-{}", node.id)).w_full().child(main_el);
-
-    if !has_forks {
-        return centered_row(center_w, pad_x, None, body_box, None);
-    }
-
-    // Single-Focus Inline Forking: subtle `< 2/3 >` indicator + curved connector centered above the active turn,
-    // and dimmed (~28% opacity) left/right sibling peeks sitting purely in the outer margin gutters.
-    let (left_sib_id, right_sib_id) = tree.adjacent_siblings(&node.id);
-    let prev_id = node.id.clone();
-    let next_id = node.id.clone();
-
-    let connector_bar = row()
-        .key(format!("fork-bar-{}", node.id))
-        .w_full()
-        .justify_center()
-        .center_y()
-        .gap(8.0)
-        .child(icon_button(&format!("fork-prev-{}", node.id), LucideIcon::ChevronLeft, "Previous fork", t, move |s| {
-            s.switch_fork_sibling(&prev_id, -1);
-        }))
-        .child(branch_connector_el(left_sib_id.is_some(), right_sib_id.is_some(), t.muted_foreground.alpha(0.55)))
-        .child(meta(&format!("{}/{}", sib_idx + 1, siblings.len()), t.muted_foreground))
-        .child(icon_button(&format!("fork-next-{}", node.id), LucideIcon::ChevronRight, "Next fork", t, move |s| {
-            s.switch_fork_sibling(&next_id, 1);
-        }));
-
-    let left_peek = peek_w.and_then(|pw| left_sib_id.as_deref().and_then(|id| tree.nodes.get(id)).map(|sib| dimmed_sibling_peek(sib, pw, t)));
-    let right_peek = peek_w.and_then(|pw| right_sib_id.as_deref().and_then(|id| tree.nodes.get(id)).map(|sib| dimmed_sibling_peek(sib, pw, t)));
-
-    col()
-        .key(format!("fork-group-{}", node.id))
-        .w_full()
-        .gap(4.0)
-        .child(centered_row(center_w, pad_x, None, connector_bar, None))
-        .child(centered_row(center_w, pad_x, left_peek, body_box, right_peek))
-}
-
-/// Dimmed (~28% opacity) unboxed sibling fork peeking in the outer left/right margin gutter; clicking switches it into center focus.
-fn dimmed_sibling_peek(sib: &TreeNode, width: f32, t: &Tokens) -> El {
-    let preview = match &sib.kind {
-        NodeKind::User { text, .. } => pim_client::transcript::truncate(text, 90),
-        NodeKind::Assistant { text, .. } => pim_client::transcript::truncate(text, 110),
-        NodeKind::Compaction { summary, .. } => format!("Compacted: {}", pim_client::transcript::truncate(summary, 70)),
-        NodeKind::System { text } => pim_client::transcript::truncate(text, 80),
-    };
-    let sib_id = sib.id.clone();
-    col()
-        .key(format!("fork-peek-{}", sib.id))
-        .w(width)
-        .pt(4.0)
-        .gap(4.0)
-        .opacity(0.28)
-        .role("button")
-        .label("Switch to sibling fork")
-        .help("Click to focus this fork")
-        .focusable(true)
-        .child(text(preview).font(t.meta_font(400.0)).color(t.foreground).wrap())
-        .on_press(move |s: &mut Pim| s.focus_tree_node(&sib_id))
+    centered_row(center_w, pad_x, None, body_box, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,49 +275,52 @@ fn render_node_body(
 ) -> El {
     match &node.kind {
         NodeKind::User { text: body, images, sources } => {
-            let mut bubble = col().key(format!("user-{}", node.id)).max_w(520.0).px(16.0).py(11.0).radius(20.0).continuous_corners().gap(6.0).fill(t.bubble);
-            if !body.trim().is_empty() {
-                bubble = bubble.child(text(body.clone()).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
-            }
-            for (n, source) in sources.iter().enumerate() {
-                let key = match source {
-                    ImageSource::Url(url) => url.clone(),
-                    ImageSource::Inline { .. } => inline_key(&node.id, n),
-                };
-                bubble = bubble.child(image_el(s, &key, format!("user-image-{}-{n}", node.id), 340.0, 260.0, t));
+            let clean_body = strip_upload_links(body);
+            let mut stack = col().items_end().gap(6.0).max_w(520.0);
+            if !sources.is_empty() {
+                let (img_w, img_h) = if sources.len() == 1 { (340.0, 260.0) } else { (254.0, 190.0) };
+                for (chunk_idx, chunk) in sources.chunks(2).enumerate() {
+                    let mut imgs = row().justify_end().gap(6.0);
+                    for (offset, source) in chunk.iter().enumerate() {
+                        let n = chunk_idx * 2 + offset;
+                        let key = match source {
+                            ImageSource::Url(url) => url.clone(),
+                            ImageSource::Inline { .. } => inline_key(&node.id, n),
+                        };
+                        imgs = imgs.child(image_el(s, &key, format!("user-image-{}-{n}", node.id), img_w, img_h, t));
+                    }
+                    stack = stack.child(imgs);
+                }
             }
             if *images > sources.len() {
                 let hidden = *images - sources.len();
-                bubble = bubble.child(meta(&format!("{hidden} image{}", if hidden == 1 { "" } else { "s" }), t.bubble_foreground.alpha(0.75)));
+                stack = stack.child(meta(&format!("{hidden} image{}", if hidden == 1 { "" } else { "s" }), t.muted_foreground));
             }
-            row().w_full().justify_end().items_end().gap(10.0).child(bubble).child(user_avatar(&account_initial(s), 28.0, t))
+            if !clean_body.is_empty() {
+                let bubble = col()
+                    .key(format!("user-{}", node.id))
+                    .max_w(520.0)
+                    .px(16.0)
+                    .py(11.0)
+                    .radius(0.0)
+                    .gap(6.0)
+                    .fill(t.bubble)
+                    .child(text(clean_body).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
+                stack = stack.child(bubble);
+            }
+            row().w_full().justify_end().items_end().gap(10.0).child(stack).child(user_avatar(&account_initial(s), 28.0, t))
         }
         NodeKind::System { text: line } => row().key(format!("system-{}", node.id)).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
-        NodeKind::Compaction { summary, compacted_turns, server_synced } => {
-            let reply_id = node.id.clone();
-            let turn = node.turn_index;
-            let status_note = if *server_synced { "Synced" } else { "Branch" };
-            let reply_btn = action_chip(&format!("reply-msg-{}", node.id), LucideIcon::Reply, "Reply", is_reply_target, t, move |s| {
-                s.enter_reply_mode(Some(reply_id.clone()), Some(turn))
-            });
+        NodeKind::Compaction { summary, .. } => {
+            let _ = is_reply_target;
+            let label = if summary.trim().is_empty() { "Chat compacted".to_string() } else { summary.trim().to_string() };
             row()
                 .key(format!("compaction-{}", node.id))
                 .w_full()
                 .gap(10.0)
                 .center_y()
                 .child(el().grow(1.0).h(1.0).fill(t.border))
-                .child(
-                    row()
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(14.0)
-                        .gap(8.0)
-                        .center_y()
-                        .fill(t.warning.alpha(if t.dark { 0.16 } else { 0.12 }))
-                        .child(icon_el(LucideIcon::FoldVertical, 13.5, t.warning))
-                        .child(text(format!("{summary} · {compacted_turns}t · {status_note}")).font(font(12.0, 500.0)).color(t.foreground))
-                        .child(reply_btn),
-                )
+                .child(meta(&label, t.muted_foreground))
                 .child(el().grow(1.0).h(1.0).fill(t.border))
         }
         NodeKind::Assistant { text: whole, blocks, sources: attached_images, error, streaming, cost_usd, activity: act } => {
@@ -491,21 +379,18 @@ fn render_node_body(
                 content = content.child(text(err.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap());
             }
 
-            // Per-message action row directly under each assistant response: Reply, Retry, Compact, Copy, and subtle cost badge.
+            // Per-message icon-only action row under each assistant response (fades in on response hover).
             if !*streaming {
-                let id_reply = node.id.clone();
+                let _ = is_reply_target;
                 let id_retry = node.id.clone();
                 let id_compact = node.id.clone();
-                let turn = node.turn_index;
                 let mut actions = row()
                     .key(format!("actions-{}", node.id))
                     .w_full()
-                    .pt(2.0)
-                    .gap(6.0)
+                    .pt(4.0)
+                    .gap(4.0)
                     .center_y()
-                    .child(action_chip(&format!("reply-msg-{}", node.id), LucideIcon::Reply, "Reply", is_reply_target, t, move |s| {
-                        s.enter_reply_mode(Some(id_reply.clone()), Some(turn));
-                    }))
+                    .group_opacity(0.0, 1.0)
                     .child(action_chip(&format!("retry-msg-{}", node.id), LucideIcon::RotateCcw, "Retry", false, t, move |s| {
                         s.retry_message(&id_retry);
                     }))
@@ -534,7 +419,7 @@ fn render_node_body(
             }
 
             // Full-width unbubbled editorial assistant layout with circular agent badge on the left.
-            row().w_full().items_start().gap(12.0).child(col().pt(2.0).child(agent_avatar(s, agent, agent_name, 28.0, t))).child(content)
+            row().w_full().items_start().gap(12.0).hover_group().child(col().pt(2.0).child(agent_avatar(s, agent, agent_name, 28.0, t))).child(content)
         }
     }
 }
@@ -546,19 +431,17 @@ fn action_chip(key: &str, ic: LucideIcon, label: &str, active: bool, t: &Tokens,
     let hover = if active { t.primary } else { t.secondary };
     row()
         .key(key.to_string())
-        .h(26.0)
-        .px(9.0)
-        .radius(13.0)
-        .gap(5.0)
-        .center_y()
+        .size(26.0, 26.0)
+        .radius(0.0)
+        .center()
         .role("button")
         .label(label.to_string())
+        .help(label.to_string())
         .checked(active)
         .focusable(true)
         .fill(bg)
         .hover_fill(hover)
-        .child(icon_el(ic, 13.0, fg))
-        .child(text(label.to_string()).font(font(12.0, 500.0)).color(fg))
+        .child(icon_el(ic, 14.0, fg))
         .on_press(move |s: &mut Pim| on_press(s))
 }
 
@@ -567,7 +450,10 @@ fn working(t: &Tokens, k: &Kit) -> El {
         .h(24.0)
         .gap(8.0)
         .center_y()
-        .child(Spinner::new().size(14.0).color(t.muted_foreground).essential(true).build(k))
+        .child({
+            let _ = k;
+            crate::icons::thinking_brain_el(Some("high"), 15.0, t.primary)
+        })
         .child(meta("Working…", t.muted_foreground))
 }
 
@@ -621,7 +507,8 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
     let toggle_id = act.id.clone();
     let mut head = row().key(format!("activity-{}", act.id)).h(24.0).gap(6.0).center_y().role("button").label(label.clone()).expanded(open).focusable(true);
     if act.running {
-        head = head.child(Spinner::new().size(14.0).color(t.muted_foreground).essential(true).build(k));
+        let _ = k;
+        head = head.child(crate::icons::thinking_brain_el(Some("high"), 15.0, t.primary));
     } else {
         head = head.child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 13.0, t.muted_foreground));
     }
@@ -633,19 +520,19 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
             }
         });
     }
-    let mut column = col().w_full().gap(4.0).child(head);
+    let mut column = col().w_full().gap(8.0).child(head);
     if open {
-        let mut list = col().w_full().pl(18.0).gap(3.0).border_sides([1.0, 0.0, 0.0, 0.0], t.border);
+        let mut list = col().w_full().pl(16.0).py(6.0).gap(10.0).border_sides([1.0, 0.0, 0.0, 0.0], t.border);
         for step in &act.steps {
-            let (mark, ink) = match step {
-                Step::Thinking { .. } => (LucideIcon::Sparkles, t.muted_foreground),
-                Step::Tool { status: StepStatus::Failed, .. } => (LucideIcon::Wrench, t.destructive),
-                Step::Tool { .. } => (LucideIcon::Wrench, t.muted_foreground),
-            };
             let running_step = matches!(step, Step::Tool { status: StepStatus::Running, .. });
+            let (mark_el, ink) = match step {
+                Step::Thinking { .. } => (crate::icons::thinking_brain_el(Some("medium"), 14.0, t.primary), t.muted_foreground),
+                Step::Tool { status: StepStatus::Failed, .. } => (icon_el(LucideIcon::Wrench, 13.0, t.destructive), t.destructive),
+                Step::Tool { .. } => (icon_el(LucideIcon::Wrench, 13.0, t.muted_foreground), t.muted_foreground),
+            };
             list =
                 list.child(
-                    row().gap(8.0).center_y().child(icon_el(mark, 13.0, ink)).child(
+                    row().gap(10.0).center_y().child(mark_el).child(
                         text(step.label().to_string()).font(t.meta_font(400.0)).color(if running_step { t.foreground } else { ink }).truncate().shrink(),
                     ),
                 );
@@ -659,14 +546,14 @@ pub(super) fn image_el(s: &Pim, key: &str, element_key: String, max_w: f32, max_
     match s.images.get(key.trim()) {
         Some(Slot::Ready { pixels, size, .. }) => {
             let (w, h) = fit(*size, max_w, max_h);
-            let mut pic = el().key(element_key).w(w).h(h).radius(12.0).continuous_corners().border(1.0, t.border).pixels_fit(pixels, SurfaceFit::Fit);
+            let mut pic = el().key(element_key).w(w).h(h).radius(0.0).border(1.0, t.border).pixels_fit(pixels, SurfaceFit::Fit);
             if let Some(ws_path) = crate::images::canonical_workspace_path(key) {
                 pic = pic.role("image").focusable(true).on_press(move |s: &mut Pim| s.open_file(&ws_path));
             }
             pic
         }
         Some(Slot::Failed) => row().key(element_key).h(28.0).center_y().child(meta("Could not load this image", t.muted_foreground)),
-        _ => row().key(element_key).w(160.0).h(96.0).radius(12.0).fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
+        _ => row().key(element_key).w(160.0).h(96.0).radius(0.0).fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
     }
 }
 
@@ -891,4 +778,24 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
         )
         .child(text("Open".to_string()).font(t.meta_font(500.0)).color(t.link))
         .on_press(move |s: &mut Pim| s.ui.focus(&owned))
+}
+
+/// Strips Pim inline upload Markdown links (e.g. [image (152).png](</workspace/uploads/image (152).png>))
+/// from a user message body so attached images render cleanly above the bubble without raw file paths.
+fn strip_upload_links(body: &str) -> String {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let is_upload_md =
+            trimmed.starts_with('[') && (trimmed.contains("](</workspace/uploads/") || trimmed.contains("](/workspace/uploads/")) && trimmed.ends_with(')');
+        if !is_upload_md {
+            out.push(line);
+        }
+    }
+    out.join(
+        "
+",
+    )
+    .trim()
+    .to_string()
 }

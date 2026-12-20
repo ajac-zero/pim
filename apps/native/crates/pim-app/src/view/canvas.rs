@@ -6,7 +6,9 @@ use crate::theme::Tokens;
 use crate::view::chat;
 use crate::widgets::*;
 
-pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, top_strip: f32, layer: &mut Vec<El>, _cx: &mut Cx<Pim>) -> El {
+/// The full-screen Canvas: every pixel of the window under the header, edge to edge. The chat floats over it as the popup
+/// chat, so the Canvas only draws its own file tabs and the open file.
+pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, cx: &mut Cx<Pim>) -> El {
     let tabs = s.canvas_tabs.clone();
     let active = s.canvas_active.clone().unwrap_or_else(|| tabs.first().cloned().unwrap_or_default());
     let bar_inner = if tabs.len() > 1 {
@@ -80,10 +82,10 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, top_strip: f32, layer: &mut Vec<El>,
             .child(spacer())
             .child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
     };
-    let tab_bar = col().w_full().pt(top_strip).fill(t.background).child(bar_inner).child(hairline_h(t));
+    let tab_bar = col().w_full().fill(t.background).child(bar_inner).child(hairline_h(t));
 
     let body = if let Some(file) = &s.canvas.file {
-        file_view(s, file, 760.0, t, k, layer)
+        file_view(s, file, (cx.window_size().0 - 64.0).clamp(320.0, 1040.0), t, k, layer)
     } else {
         col().w_full().grow(1.0).center().child(meta("No file open", t.muted_foreground))
     };

@@ -1,5 +1,5 @@
 //! Window-wide keyboard shortcuts for Native Pim v2:
-//! - `Cmd/Ctrl+T` new tab, `Cmd/Ctrl+W` close tab, `Cmd/Ctrl+1..9` switch tab
+//! - `Cmd/Ctrl+T` new tab (Chrome-style New Tab screen), `Cmd/Ctrl+W` close tab, `Cmd/Ctrl+1..9` switch tab
 //! - `Cmd/Ctrl+Shift+]` / `[` cycle next / previous tab
 //! - `Cmd/Ctrl+K` / `Cmd/Ctrl+F` command palette
 //! - `Cmd/Ctrl+N` new chat, `Cmd/Ctrl+,` settings
@@ -44,10 +44,6 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                 tx.focus("composer-input", true);
                 true
             }
-            Key::Command('b') => {
-                s.toggle_sidebar();
-                true
-            }
             Key::Command('k') | Key::Command('f') => {
                 if s.palette.is_some() {
                     s.close_palette();
@@ -62,6 +58,7 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                 s.open_page(PageKind::Settings);
                 true
             }
+            Key::Command('v') => s.paste_image_if_available(),
             Key::Command(d @ '1'..='9') => {
                 let digit = (*d as u8) - b'0';
                 s.select_tab_shortcut(digit);

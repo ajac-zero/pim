@@ -811,7 +811,7 @@ fn pictures_in_chat_are_drawn_and_only_this_pims_own_addresses_are_fetched() {
         ["/api/images/abc", "inline:m1:1", "/workspace/logo.png"].iter().all(|k| matches!(s.images.get(k), Some(crate::images::Slot::Ready { .. })))
     });
     h.frames(3);
-    assert!(h.has("user-image-m1-0") && h.has("user-image-m1-1") && h.has("card-image-1-0"));
+    assert!(h.has("user-image-m1-0") && h.has("user-image-m1-1") && h.has("gallery-image-1-0"));
     assert!(h.rt.accessibility_json().to_string().contains("Could not load this image"), "a picture that cannot be fetched says so");
     assert!(
         matches!(h.rt.state.images.get("https://evil.example/track.png"), Some(crate::images::Slot::Failed)),
@@ -819,6 +819,109 @@ fn pictures_in_chat_are_drawn_and_only_this_pims_own_addresses_are_fetched() {
     );
     let outside: Vec<String> = h.fake.requests().into_iter().map(|(_, p, _)| p).filter(|p| p.contains("evil")).collect();
     assert!(outside.is_empty(), "{outside:?}");
+}
+
+/// A reply with Markdown pictures from each place a workspace picture can live, one with a space in its name, one that is
+/// not a picture, one outside this Pim, one in a code fence, and a tool result that returned a picture.
+fn reply_with_markdown_pictures(s: &mut Pim) {
+    scenes::signed_in(s);
+    s.tabs.open_chat("c1");
+    let reply = concat!(
+        "Here are the shots:\n\n",
+        "![Daylight chat](/workspace/images/pim-final-daylight-chat.png)\n\n",
+        "![Upload](/workspace/uploads/my%20photo.jpg)\n\n",
+        "![Capture](/workspace/.pim/captures/shot.png)\n\n",
+        "![Broken one](/workspace/images/broken.png)\n\n",
+        "![Elsewhere](https://evil.example/track.png)\n\n",
+        "```md\n![Skipped](/workspace/images/skipped.png)\n```\n",
+    );
+    let page: ChatPage = serde_json::from_value(json!({ "messages": [
+        { "id": "m1", "role": "user", "timestamp": 1, "parts": [{ "type": "text", "text": "Show me" }] },
+        { "id": "m2", "role": "assistant", "timestamp": 2, "parts": [{ "type": "tool-call", "id": "t1", "name": "screenshot", "arguments": {} }] },
+        { "id": "m3", "role": "tool", "timestamp": 3, "parts": [{ "type": "tool-result", "id": "t1", "name": "screenshot", "error": false,
+            "content": [{ "type": "image", "mimeType": "image/png", "url": "/workspace/.pim/captures/tool.png" },
+                        { "type": "image", "mimeType": "image/png", "url": "/workspace/.pim/captures/shot.png" }] }] },
+        { "id": "m4", "role": "assistant", "timestamp": 4, "parts": [{ "type": "text", "text": reply }] }
+    ], "liveCursor": "c:1:1" }))
+    .unwrap();
+    let view = ChatView::from_page("c1", &page, false);
+    let mut tree = crate::tree::ConversationTree::new("c1");
+    tree.sync_from_chat(&view);
+    s.trees.insert("c1".into(), tree);
+    s.chat = Some(Arc::new(view));
+}
+
+#[test]
+fn markdown_pictures_resolve_workspace_addresses_decode_off_the_ui_thread_and_open_in_the_canvas() {
+    let fake = Fake::new();
+    let content = |name: &str| format!("/api/files/content?path={}", pim_client::api::encode(name));
+    fake.answer_bytes(&content("/workspace/images/pim-final-daylight-chat.png"), png(16, 8));
+    fake.answer_bytes(&content("/workspace/uploads/my photo.jpg"), png(24, 12));
+    fake.answer_bytes(&content("/workspace/.pim/captures/shot.png"), png(32, 16));
+    fake.answer_bytes(&content("/workspace/.pim/captures/tool.png"), png(20, 10));
+    fake.answer_bytes(&content("/workspace/images/broken.png"), b"not a picture".to_vec());
+    let mut h = Harness::boot_with(fake, Arc::new(MemoryStore::new()), reply_with_markdown_pictures, true);
+
+    // Asked for as soon as the chat first draws: on its way (or already here), never skipped.
+    for key in ["/workspace/images/pim-final-daylight-chat.png", "/workspace/uploads/my%20photo.jpg", "/workspace/.pim/captures/shot.png"] {
+        assert!(h.rt.state.images.get(key).is_some(), "{key} was not requested");
+    }
+    // Loading becomes Ready for a picture and Failed for bytes that are not one; an address elsewhere never loads.
+    h.until("every picture settles", |s| {
+        let ready = |k: &str| matches!(s.images.get(k), Some(crate::images::Slot::Ready { .. }));
+        [
+            "/workspace/images/pim-final-daylight-chat.png",
+            "/workspace/uploads/my%20photo.jpg",
+            "/workspace/.pim/captures/shot.png",
+            "/workspace/.pim/captures/tool.png",
+        ]
+        .iter()
+        .all(|k| ready(k))
+            && matches!(s.images.get("/workspace/images/broken.png"), Some(crate::images::Slot::Failed))
+    });
+    h.frames(3);
+    assert!(matches!(h.rt.state.images.get("https://evil.example/track.png"), Some(crate::images::Slot::Failed)));
+    assert!(h.fake.requests().iter().all(|(_, p, _)| !p.contains("evil") && !p.contains("skipped")), "only this Pim's pictures outside code are fetched");
+    assert!(h.rt.state.images.get("/workspace/images/skipped.png").is_none(), "a picture inside a code fence is text, not a picture");
+
+    // Each ready picture is drawn inline at its own size, with its name in the accessibility tree when it is missing.
+    let size_of = |h: &Harness, key: &str| {
+        let rect = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no element {key}")).rect;
+        (rect[2].round(), rect[3].round())
+    };
+    assert_eq!(size_of(&h, "md-image-/workspace/images/pim-final-daylight-chat.png"), (16.0, 8.0));
+    assert_eq!(size_of(&h, "md-image-/workspace/uploads/my%20photo.jpg"), (24.0, 12.0));
+    assert_eq!(size_of(&h, "md-image-/workspace/.pim/captures/shot.png"), (32.0, 16.0));
+    assert!(!h.has("md-image-/workspace/images/broken.png"), "a failed picture is drawn as its alt text");
+    assert!(h.rt.accessibility_json().to_string().contains("Broken one"));
+
+    // A tool's picture is attached to the answer once; the one the Markdown already shows is not repeated.
+    assert!(h.has("assistant-image-m4-0") && !h.has("assistant-image-m4-1"));
+    assert_eq!(size_of(&h, "assistant-image-m4-0"), (20.0, 10.0));
+
+    // A workspace picture opens in the canvas when pressed.
+    h.click("md-image-/workspace/.pim/captures/shot.png");
+    assert!(h.rt.state.canvas_open());
+    assert_eq!(h.rt.state.canvas.file.as_ref().map(|f| f.path.as_str()), Some("/workspace/.pim/captures/shot.png"));
+    h.frames(3);
+    assert_eq!(size_of(&h, "canvas-image"), (32.0, 16.0));
+}
+
+#[test]
+fn markdown_pictures_in_a_file_open_in_the_canvas_are_drawn_too() {
+    let fake = Fake::new();
+    fake.answer_bytes("/api/files/content?path=%2Fworkspace%2Fimages%2Fa.png", png(12, 6));
+    let mut h = Harness::boot_with(fake, Arc::new(MemoryStore::new()), scenes::canvas_notes, true);
+    h.rt.update(|s, _| {
+        let text = "# Readme\n\n![A](/workspace/images/a.png)\n";
+        if let Some(file) = s.canvas.file.as_mut() {
+            file.edit = rune::TextEdit::new(text);
+            file.saved = text.to_string();
+        }
+    });
+    h.until("the picture", |s| matches!(s.images.get("/workspace/images/a.png"), Some(crate::images::Slot::Ready { size: (12, 6), .. })));
+    h.frames(3);
+    assert!(h.has("md-image-/workspace/images/a.png"));
 }
 
 // ---- chat extras ----

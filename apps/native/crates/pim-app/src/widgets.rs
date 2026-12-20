@@ -241,28 +241,34 @@ pub fn user_avatar(initial: &str, size: f32, t: &Tokens) -> El {
 }
 
 /// Curved subtle branch connector drawn above a forked turn from parent center down to centered active fork
-/// and horizontally toward the dimmed sibling peeking at the side margin.
-pub fn branch_connector_el(peeks_right: bool, color: Color) -> El {
+/// and horizontally toward any dimmed left and/or right sibling peeking in the outer margin gutters.
+pub fn branch_connector_el(has_left: bool, has_right: bool, color: Color) -> El {
     let w = 220.0;
     let h = 22.0;
     let mid_x = w * 0.5;
     // Vertical trunk from parent down to active centered fork.
     let mut shape = Shape::new().segment([mid_x, 0.0], [mid_x, h], 1.4, LineCap::Round, color);
-    // Smooth quadratic bezier curving out to the peeking sibling side.
-    let end_x = if peeks_right { w - 4.0 } else { 4.0 };
     let ctrl_x = mid_x;
     let ctrl_y = h * 0.72;
     let steps = 14usize;
-    let curve: Vec<[f32; 2]> = (0..=steps)
-        .map(|i| {
-            let t = i as f32 / steps as f32;
-            let inv = 1.0 - t;
-            let x = inv * inv * mid_x + 2.0 * inv * t * ctrl_x + t * t * end_x;
-            let y = inv * inv * 2.0 + 2.0 * inv * t * ctrl_y + t * t * (h - 2.0);
-            [x, y]
-        })
-        .collect();
-    shape = shape.stroke_with(curve, false, 1.3, LineCap::Round, color.alpha(0.65));
+    let add_curve = |shape: Shape, end_x: f32| {
+        let curve: Vec<[f32; 2]> = (0..=steps)
+            .map(|i| {
+                let t = i as f32 / steps as f32;
+                let inv = 1.0 - t;
+                let x = inv * inv * mid_x + 2.0 * inv * t * ctrl_x + t * t * end_x;
+                let y = inv * inv * 2.0 + 2.0 * inv * t * ctrl_y + t * t * (h - 2.0);
+                [x, y]
+            })
+            .collect();
+        shape.stroke_with(curve, false, 1.3, LineCap::Round, color.alpha(0.65))
+    };
+    if has_right {
+        shape = add_curve(shape, w - 4.0);
+    }
+    if has_left {
+        shape = add_curve(shape, 4.0);
+    }
     canvas(shape).size(w, h)
 }
 
@@ -345,14 +351,13 @@ mod tests {
 
         // While icon is not yet cached (or loading/failed), falls back to emoji.
         assert_eq!(resolve_agent_avatar(&cache, Some(&agent), "Pim"), AgentAvatarKind::Emoji("🦊".into()));
-        cache.insert_slot_for_test(key.clone(), Slot::Loading);
+        cache.insert_slot(key.clone(), Slot::Loading);
         assert_eq!(resolve_agent_avatar(&cache, Some(&agent), "Pim"), AgentAvatarKind::Emoji("🦊".into()));
-        cache.insert_slot_for_test(key.clone(), Slot::Failed);
+        cache.insert_slot(key.clone(), Slot::Failed);
         assert_eq!(resolve_agent_avatar(&cache, Some(&agent), "Pim"), AgentAvatarKind::Emoji("🦊".into()));
 
         // Once decoded, real image wins over emoji and initial.
-        let px = rune::Pixels::from_rgba(1, 1, vec![0, 122, 255, 255]);
-        cache.insert_slot_for_test(key.clone(), Slot::Ready { pixels: px, size: (1, 1) });
+        cache.insert_rgba(key.clone(), 1, 1, vec![0, 122, 255, 255]);
         assert_eq!(resolve_agent_avatar(&cache, Some(&agent), "Pim"), AgentAvatarKind::Image { key });
 
         // Without decoded image or emoji (or with ASCII named-icon slug), falls back to initial letter.

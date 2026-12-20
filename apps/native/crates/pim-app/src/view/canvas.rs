@@ -3,7 +3,7 @@
 //! When opened from a Chat tab, the chat collapses into the draggable frosted PiP popup (`view/pip.rs`).
 
 use rune::{Cx, El, ScrollSpec, col, row, spacer, text, text_input};
-use rune_kit::{Kit, Markdown};
+use rune_kit::Kit;
 
 use crate::state::{FileKind2, OpenFile, Pim};
 use crate::theme::Tokens;
@@ -44,16 +44,20 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, cx: &mut Cx<Pim
     if let Some(file) = &s.canvas.file {
         if file.kind == FileKind2::Image {
             // Images are viewed only.
-        } else if file.kind != FileKind2::OpenUi || file.editing {
-            bar = bar.child(ghost("canvas-mode", if file.editing { "Preview" } else { "Edit" }, t, |s| {
-                if let Some(f) = s.canvas.file.as_mut() {
-                    f.editing = !f.editing;
+        } else if file.kind == FileKind2::OpenUi {
+            bar = bar.child(ghost("canvas-mode", if file.editing { "Preview" } else { "Source" }, t, |s| {
+                let Some(f) = s.canvas.file.as_mut() else { return };
+                f.editing = !f.editing;
+                if !f.editing {
+                    let (key, source) = (f.key(), f.edit.text.clone());
+                    s.ui.feed(&key, &source, true);
+                    s.ui.focus(&key);
                 }
             }));
         } else {
-            bar = bar.child(ghost("canvas-mode", "Edit source", t, |s| {
+            bar = bar.child(ghost("canvas-mode", if file.editing { "Preview" } else { "Edit" }, t, |s| {
                 if let Some(f) = s.canvas.file.as_mut() {
-                    f.editing = true;
+                    f.editing = !f.editing;
                 }
             }));
         }
@@ -122,11 +126,9 @@ fn file_view(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &
             .on_edit(|s: &mut Pim| &mut s.canvas.file.as_mut().expect("a file is open while it is edited").edit)
     } else {
         match file.kind {
-            FileKind2::Markdown => Markdown::new(file.edit.text.clone())
-                .key("canvas-markdown")
-                .selectable(true)
-                .on_link(|s: &mut Pim, url: &str| s.pending_open = Some(url.to_string()))
-                .render(&chat::markdown_style(t, k)),
+            FileKind2::Markdown => {
+                chat::markdown_el(s, &file.edit.text, "canvas-markdown".to_string(), false, (max_w - 56.0).max(200.0), t, &chat::markdown_style(t, k))
+            }
             FileKind2::OpenUi => openui(s, file, max_w, t, k, layer),
             FileKind2::Image => chat::image_el(s, &file.path, "canvas-image".to_string(), max_w, 640.0, t),
             FileKind2::Text => text(file.edit.text.clone()).font(font(14.0, 400.0).mono()).color(t.foreground).wrap().selectable(true),
@@ -138,6 +140,23 @@ fn file_view(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &
 fn openui(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     let key = file.key();
     if s.ui.is_live(&key) && s.ui.has(&key) {
+        let controller = &s.ui.live_ref().controller;
+        if controller.tree().is_none() {
+            if controller.pending_fetch_count() > 0 {
+                return col().key("canvas-openui").w_full().py(24.0).center().child(meta("Loading data…", t.muted_foreground));
+            }
+            let detail = controller
+                .problems()
+                .first()
+                .map(|p| p.message.clone())
+                .unwrap_or_else(|| "This .openui file has no root component yet. Switch to Source to inspect it.".into());
+            return col()
+                .key("canvas-openui")
+                .w_full()
+                .gap(8.0)
+                .child(text(detail).font(t.meta_font(400.0)).color(t.muted_foreground).wrap())
+                .child(text(file.edit.text.clone()).font(font(13.0, 400.0).mono()).color(t.foreground).wrap().selectable(true));
+        }
         let mut pal = openui_rune::render::Palette::new(t.dark);
         pal.t.bg = t.background;
         pal.t.card = t.surface;

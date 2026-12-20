@@ -8,10 +8,12 @@
 //!   (~30% opacity) adjacent sibling peeking at the side margin.
 //! - Balanced 50/50 split when Reply Mode is active (target conversation left, full-height Apple composer right).
 
+use std::collections::HashMap;
+
 use pim_client::model::Approval;
-use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
-use rune_kit::{Kit, Markdown, MarkdownStyle, Spinner};
+use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, markdown_image_urls, reply_items, ui_block_ids};
+use rune::{Color, El, Image as RuneImage, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
+use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage, Spinner};
 
 use crate::images::{Slot, fit, inline_key};
 use crate::state::{Pim, ui_key};
@@ -23,18 +25,26 @@ use crate::widgets::*;
 
 /// Readable width for centered full-width reading view.
 pub const MAX_WIDTH: f32 = 760.0;
+/// Gap between the centered conversation column and dimmed sibling peeks in the outer margin gutters.
+const PEEK_GAP: f32 = 16.0;
+/// Breathing room between a dimmed sibling peek and the outer window edge.
+const PEEK_OUTER: f32 = 12.0;
+/// Minimum gutter width required before dimmed sibling peeks appear; narrower windows hide peeks gracefully.
+const PEEK_MIN_W: f32 = 112.0;
+const PEEK_MAX_W: f32 = 180.0;
 
 pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, viewport_w: f32, layer: &mut Vec<El>) -> El {
     let reply_open = s.reply_mode.is_some();
+    let pane_w = if reply_open { ((viewport_w - 1.0) * 0.5).max(240.0) } else { viewport_w.max(240.0) };
     let left_body = match &s.tabs.active_tab().kind {
         TabKind::NewChat { .. } => new_chat_body(s, t),
-        TabKind::Chat { .. } => transcript(s, t, k, layer, reply_open),
+        TabKind::Chat { .. } => transcript(s, t, k, layer, reply_open, pane_w),
         _ => col().w_full().grow(1.0),
     };
 
     if reply_open {
         // Balanced 50/50 split: target conversation left, wide full-height Apple composer right.
-        let half_w = ((viewport_w - 1.0) * 0.5).max(240.0);
+        let half_w = pane_w;
         row()
             .key("reply-split")
             .w_full()
@@ -72,45 +82,82 @@ fn new_chat_body(s: &Pim, t: &Tokens) -> El {
     inner
 }
 
-fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: bool) -> El {
+/// Places `center` in a fixed-width centered column (`center_w` with `pad_x` horizontal padding)
+/// flanked by symmetrical equal-width outer gutters (`flex-basis: 0`, `flex-grow: 1`). Any left/right
+/// dimmed sibling peeks live strictly inside the outer gutters, so forked turns keep the exact same
+/// X-origin and width as non-forked turns pixel-for-pixel.
+fn centered_row(center_w: f32, pad_x: f32, left: Option<El>, center: El, right: Option<El>) -> El {
+    let mut left_gutter = col().w(0.0).grow(1.0).min_w(0.0).items_end().clip_x();
+    if let Some(el) = left {
+        left_gutter = left_gutter.child(col().pl(PEEK_OUTER).pr(PEEK_GAP).child(el));
+    }
+    let mut right_gutter = col().w(0.0).grow(1.0).min_w(0.0).items_start().clip_x();
+    if let Some(el) = right {
+        right_gutter = right_gutter.child(col().pl(PEEK_GAP).pr(PEEK_OUTER).child(el));
+    }
+    row().w_full().items_start().child(left_gutter).child(col().w(center_w).px(pad_x).child(center)).child(right_gutter)
+}
+
+fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: bool, pane_w: f32) -> El {
     let Some(chat) = &s.chat else {
         return col().w_full().grow(1.0).min_h(0.0).center().child(meta("Loading…", t.muted_foreground));
     };
     let tree = s.active_tree();
     let style = markdown_style(t, k);
     let max_w = if compact_width { 620.0 } else { MAX_WIDTH };
+    let pad_x = if compact_width { 20.0 } else { 28.0 };
+    let center_w = pane_w.min(max_w);
+    let content_max_w = (center_w - pad_x * 2.0 - 40.0).max(200.0);
+    let side_margin = ((pane_w - center_w) * 0.5).max(0.0);
+    let peek_avail = side_margin - PEEK_GAP - PEEK_OUTER;
+    let peek_w = (!compact_width && peek_avail >= PEEK_MIN_W).then(|| peek_avail.min(PEEK_MAX_W));
     let target_id = s.reply_mode.as_ref().and_then(|r| r.target_node_id.as_deref());
 
-    let mut column = col().w_full().max_w(max_w).px(if compact_width { 20.0 } else { 28.0 }).py(22.0).gap(20.0);
+    let mut column = col().w_full().py(22.0).gap(20.0);
 
     if chat.next_before.is_some() {
-        column = column.child(row().w_full().justify_center().child(ghost("load-earlier", "Show earlier messages", t, |s| s.load_earlier())));
+        column = column.child(centered_row(
+            center_w,
+            pad_x,
+            None,
+            row().w_full().justify_center().child(ghost("load-earlier", "Show earlier messages", t, |s| s.load_earlier())),
+            None,
+        ));
     }
 
     if let Some(tree) = tree {
         let path = tree.active_path();
         if path.is_empty() && !chat.running() {
-            column = column.child(col().w_full().py(40.0).center().gap(12.0).child(meta("No messages yet", t.muted_foreground)).child(primary(
-                "empty-reply",
-                "Reply",
-                t,
-                true,
-                |s| s.enter_reply_mode(None, Some(1)),
-            )));
+            column = column.child(centered_row(
+                center_w,
+                pad_x,
+                None,
+                col().w_full().py(40.0).center().gap(12.0).child(meta("No messages yet", t.muted_foreground)).child(primary(
+                    "empty-reply",
+                    "Reply",
+                    t,
+                    true,
+                    |s| s.enter_reply_mode(None, Some(1)),
+                )),
+                None,
+            ));
         }
         for node in path {
             let dimmed_by_reply = target_id.is_some_and(|tid| tid != node.id);
             let is_reply_target = target_id == Some(node.id.as_str());
-            column = column.child(tree_node_el(s, tree, node, is_reply_target, dimmed_by_reply, compact_width, t, k, &style, layer));
+            column = column.child(tree_node_el(s, tree, node, is_reply_target, dimmed_by_reply, center_w, pad_x, content_max_w, peek_w, t, k, &style, layer));
         }
         if let Some(act) = &tree.trailing_activity {
-            column = column.child(activity(s, act, t, k));
+            column = column.child(centered_row(center_w, pad_x, None, activity(s, act, t, k), None));
         }
     }
 
     for queued in &chat.queue {
         let (steer, cancel) = (queued.id, queued.id);
-        column = column.child(
+        column = column.child(centered_row(
+            center_w,
+            pad_x,
+            None,
             row()
                 .key(format!("queued-{}", queued.id))
                 .w_full()
@@ -120,37 +167,45 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
                 .child(meta(&format!("Queued: {}", pim_client::transcript::truncate(&queued.text(), 80)), t.muted_foreground))
                 .child(ghost(&format!("queued-steer-{}", queued.id), "Send now", t, move |s| s.steer_queued(steer)))
                 .child(ghost(&format!("queued-cancel-{}", queued.id), "Cancel", t, move |s| s.cancel_queued(cancel))),
-        );
+            None,
+        ));
     }
 
     if let Some(chat_id) = s.active_chat_id() {
         for approval in s.approvals_for(chat_id) {
-            column = column.child(approval_card(s, approval, t));
+            column = column.child(centered_row(center_w, pad_x, None, approval_card(s, approval, t), None));
         }
     }
 
     if chat.can_retry() {
-        column = column.child(row().w_full().gap(10.0).center_y().child(meta("The model could not answer this time.", t.muted_foreground)).child(pill(
-            "retry",
-            "Try again",
-            t,
-            |s| s.retry_chat(),
-        )));
+        column = column.child(centered_row(
+            center_w,
+            pad_x,
+            None,
+            row().w_full().gap(10.0).center_y().child(meta("The model could not answer this time.", t.muted_foreground)).child(pill(
+                "retry",
+                "Try again",
+                t,
+                |s| s.retry_chat(),
+            )),
+            None,
+        ));
     }
 
     let has_running_tail = tree.is_some_and(|tr| tr.trailing_activity.as_ref().is_some_and(|a| a.running))
         || tree.is_some_and(|tr| tr.active_path().last().is_some_and(|n| matches!(n.kind, NodeKind::Assistant { streaming: true, .. })));
     if chat.running() && !has_running_tail {
-        column = column.child(working(t, k));
+        column = column.child(centered_row(center_w, pad_x, None, working(t, k), None));
     }
 
     column = column.child(el().key("transcript-end").h(12.0));
 
-    col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(row().w_full().justify_center().child(column))
+    col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(column)
 }
 
-/// Renders one node along the active branch, including single-focus inline fork connectors & dimmed (~30% opacity)
-/// side-margin sibling peeks (with ZERO boxes around forks).
+/// Renders one node along the active branch, keeping the active turn strictly in the fixed centered column
+/// (matching non-forked turns pixel-for-pixel) while any dimmed (~28% opacity) left/right adjacent sibling peeks
+/// live exclusively in the outer margin gutters.
 #[allow(clippy::too_many_arguments)]
 fn tree_node_el(
     s: &Pim,
@@ -158,7 +213,10 @@ fn tree_node_el(
     node: &TreeNode,
     is_reply_target: bool,
     dimmed_by_reply: bool,
-    compact_width: bool,
+    center_w: f32,
+    pad_x: f32,
+    content_max_w: f32,
+    peek_w: Option<f32>,
     t: &Tokens,
     k: &Kit,
     style: &MarkdownStyle,
@@ -167,16 +225,17 @@ fn tree_node_el(
     let (siblings, sib_idx) = tree.siblings_of(&node.id);
     let has_forks = siblings.len() > 1;
 
-    let main_el = render_node_body(s, node, is_reply_target, t, k, style, layer);
+    let main_el = render_node_body(s, node, is_reply_target, content_max_w, t, k, style, layer);
     let main_el = if dimmed_by_reply { main_el.opacity(0.52) } else { main_el };
+    let body_box = col().key(format!("turn-active-{}", node.id)).w_full().child(main_el);
 
     if !has_forks {
-        return main_el;
+        return centered_row(center_w, pad_x, None, body_box, None);
     }
 
-    // Single-Focus Inline Forking: curved connector + compact switcher + dimmed 30% peeking sibling at the margin.
-    let peek = tree.peeking_sibling(&node.id);
-    let peeks_right = peek.as_ref().map(|(_, r)| *r).unwrap_or(true);
+    // Single-Focus Inline Forking: subtle `< 2/3 >` indicator + curved connector centered above the active turn,
+    // and dimmed (~28% opacity) left/right sibling peeks sitting purely in the outer margin gutters.
+    let (left_sib_id, right_sib_id) = tree.adjacent_siblings(&node.id);
     let prev_id = node.id.clone();
     let next_id = node.id.clone();
 
@@ -189,32 +248,25 @@ fn tree_node_el(
         .child(icon_button(&format!("fork-prev-{}", node.id), LucideIcon::ChevronLeft, "Previous fork", t, move |s| {
             s.switch_fork_sibling(&prev_id, -1);
         }))
-        .child(branch_connector_el(peeks_right, t.muted_foreground.alpha(0.55)))
+        .child(branch_connector_el(left_sib_id.is_some(), right_sib_id.is_some(), t.muted_foreground.alpha(0.55)))
         .child(meta(&format!("{}/{}", sib_idx + 1, siblings.len()), t.muted_foreground))
         .child(icon_button(&format!("fork-next-{}", node.id), LucideIcon::ChevronRight, "Next fork", t, move |s| {
             s.switch_fork_sibling(&next_id, 1);
         }));
 
-    let mut stage = row().w_full().gap(16.0).items_start();
-    if let Some((sib_id, on_right)) = peek
-        && !compact_width
-        && let Some(sib_node) = tree.nodes.get(&sib_id)
-    {
-        let peek_el = dimmed_sibling_peek(sib_node, t);
-        if on_right {
-            stage = stage.child(col().grow(1.0).min_w(0.0).child(main_el)).child(peek_el);
-        } else {
-            stage = stage.child(peek_el).child(col().grow(1.0).min_w(0.0).child(main_el));
-        }
-    } else {
-        stage = stage.child(col().grow(1.0).min_w(0.0).child(main_el));
-    }
+    let left_peek = peek_w.and_then(|pw| left_sib_id.as_deref().and_then(|id| tree.nodes.get(id)).map(|sib| dimmed_sibling_peek(sib, pw, t)));
+    let right_peek = peek_w.and_then(|pw| right_sib_id.as_deref().and_then(|id| tree.nodes.get(id)).map(|sib| dimmed_sibling_peek(sib, pw, t)));
 
-    col().key(format!("fork-group-{}", node.id)).w_full().gap(4.0).child(connector_bar).child(stage)
+    col()
+        .key(format!("fork-group-{}", node.id))
+        .w_full()
+        .gap(4.0)
+        .child(centered_row(center_w, pad_x, None, connector_bar, None))
+        .child(centered_row(center_w, pad_x, left_peek, body_box, right_peek))
 }
 
-/// Dimmed (~30% opacity) unboxed sibling fork peeking at the side margin; clicking switches it into center focus.
-fn dimmed_sibling_peek(sib: &TreeNode, t: &Tokens) -> El {
+/// Dimmed (~28% opacity) unboxed sibling fork peeking in the outer left/right margin gutter; clicking switches it into center focus.
+fn dimmed_sibling_peek(sib: &TreeNode, width: f32, t: &Tokens) -> El {
     let preview = match &sib.kind {
         NodeKind::User { text, .. } => pim_client::transcript::truncate(text, 90),
         NodeKind::Assistant { text, .. } => pim_client::transcript::truncate(text, 110),
@@ -224,10 +276,10 @@ fn dimmed_sibling_peek(sib: &TreeNode, t: &Tokens) -> El {
     let sib_id = sib.id.clone();
     col()
         .key(format!("fork-peek-{}", sib.id))
-        .w(148.0)
+        .w(width)
         .pt(4.0)
         .gap(4.0)
-        .opacity(0.30)
+        .opacity(0.28)
         .role("button")
         .label("Switch to sibling fork")
         .help("Click to focus this fork")
@@ -236,7 +288,17 @@ fn dimmed_sibling_peek(sib: &TreeNode, t: &Tokens) -> El {
         .on_press(move |s: &mut Pim| s.focus_tree_node(&sib_id))
 }
 
-fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens, k: &Kit, style: &MarkdownStyle, layer: &mut Vec<El>) -> El {
+#[allow(clippy::too_many_arguments)]
+fn render_node_body(
+    s: &Pim,
+    node: &TreeNode,
+    is_reply_target: bool,
+    content_max_w: f32,
+    t: &Tokens,
+    k: &Kit,
+    style: &MarkdownStyle,
+    layer: &mut Vec<El>,
+) -> El {
     match &node.kind {
         NodeKind::User { text: body, images, sources } => {
             let mut bubble = col().key(format!("user-{}", node.id)).max_w(520.0).px(16.0).py(11.0).radius(20.0).continuous_corners().gap(6.0).fill(t.bubble);
@@ -284,7 +346,7 @@ fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens,
                 )
                 .child(el().grow(1.0).h(1.0).fill(t.border))
         }
-        NodeKind::Assistant { text: whole, blocks, error, streaming, cost_usd, activity: act } => {
+        NodeKind::Assistant { text: whole, blocks, sources: attached_images, error, streaming, cost_usd, activity: act } => {
             let agent = s.current_agent();
             let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
 
@@ -304,13 +366,14 @@ fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens,
             }
             for (n, block) in blocks.iter().enumerate() {
                 content = content.child(match block {
-                    Block::Markdown(src) => markdown(src, format!("md-{}-{n}", node.id), *streaming && n + 1 == blocks.len(), t, style),
+                    Block::Markdown(src) => markdown_el(s, src, format!("md-{}-{n}", node.id), *streaming && n + 1 == blocks.len(), content_max_w, t, style),
                     Block::Fence { kind: FenceKind::Ui, source, open, .. } => {
                         let block_id = ids.next().unwrap_or_default();
                         ui_block(s, &ui_key(&message_id, &block_id), source, *open, t, k, layer)
                     }
-                    Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Gallery | FenceKind::Videos), source, open, .. } => {
-                        cards(s, source, *open, *kind, n, t)
+                    Block::Fence { kind: FenceKind::Gallery, source, open, .. } => gallery(s, source, *open, n, content_max_w, t),
+                    Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Videos), source, open, .. } => {
+                        cards(s, source, *open, *kind, n, content_max_w, t)
                     }
                     Block::Fence { language, source, .. } => {
                         let copied = source.clone();
@@ -324,9 +387,16 @@ fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens,
                                     .justify_end()
                                     .child(ghost(&format!("copy-code-{}-{n}", node.id), "Copy", t, move |s| s.pending_copy = Some(copied.clone()))),
                             )
-                            .child(markdown(&format!("```{language}\n{source}\n```"), format!("md-code-{}-{n}", node.id), false, t, style))
+                            .child(markdown_el(s, &format!("```{language}\n{source}\n```"), format!("md-code-{}-{n}", node.id), false, content_max_w, t, style))
                     }
                 });
+            }
+            for (n, source) in attached_images.iter().enumerate() {
+                let key = match source {
+                    ImageSource::Url(url) => url.clone(),
+                    ImageSource::Inline { .. } => inline_key(&node.id, n),
+                };
+                content = content.child(image_el(s, &key, format!("assistant-image-{}-{n}", node.id), content_max_w, 420.0, t));
             }
             if let Some(err) = error {
                 content = content.child(text(err.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap());
@@ -416,11 +486,35 @@ pub fn markdown_style(t: &Tokens, k: &Kit) -> MarkdownStyle {
     MarkdownStyle::from_kit(k).link(t.link)
 }
 
-fn markdown(src: &str, key: String, streaming: bool, _t: &Tokens, style: &MarkdownStyle) -> El {
+pub(super) fn markdown_el(s: &Pim, src: &str, key: String, streaming: bool, max_w: f32, t: &Tokens, style: &MarkdownStyle) -> El {
+    let mut ready_images: HashMap<String, RuneImage> = HashMap::new();
+    for url in markdown_image_urls(src) {
+        if let Some(img) = s.images.rune_image(&url) {
+            ready_images.insert(url, img);
+        }
+    }
+    let border_color = t.border;
+    let img_max_w = max_w.max(200.0);
+    let img_max_h = 480.0;
     Markdown::new(src.to_string())
         .key(key)
         .streaming(streaming)
         .selectable(true)
+        .missing_image(MissingImage::AltText)
+        .images(move |url| ready_images.get(url.trim()).cloned())
+        .image_frame(move |el, frame| {
+            let mut framed = if let Some([w, h]) = frame.image.size() {
+                let (dw, dh) = fit((w, h), img_max_w, img_max_h);
+                el.w(dw).h(dh).max_w(dw).pixels_fit(frame.image.pixels(), SurfaceFit::Fit)
+            } else {
+                el.max_w(img_max_w)
+            };
+            framed = framed.key(format!("md-image-{}", frame.src.trim())).radius(12.0).continuous_corners().border(1.0, border_color);
+            if let Some(ws_path) = crate::images::canonical_workspace_path(frame.src) {
+                framed = framed.focusable(true).on_press(move |s: &mut Pim| s.open_file(&ws_path));
+            }
+            framed
+        })
         .on_link(|s: &mut Pim, url: &str| s.pending_open = Some(url.to_string()))
         .render(style)
 }
@@ -473,17 +567,60 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
 }
 
 pub(super) fn image_el(s: &Pim, key: &str, element_key: String, max_w: f32, max_h: f32, t: &Tokens) -> El {
-    match s.images.get(key) {
-        Some(Slot::Ready { pixels, size }) => {
+    match s.images.get(key.trim()) {
+        Some(Slot::Ready { pixels, size, .. }) => {
             let (w, h) = fit(*size, max_w, max_h);
-            el().key(element_key).w(w).h(h).radius(12.0).continuous_corners().pixels_fit(pixels, SurfaceFit::Fit)
+            let mut pic = el().key(element_key).w(w).h(h).radius(12.0).continuous_corners().border(1.0, t.border).pixels_fit(pixels, SurfaceFit::Fit);
+            if let Some(ws_path) = crate::images::canonical_workspace_path(key) {
+                pic = pic.role("image").focusable(true).on_press(move |s: &mut Pim| s.open_file(&ws_path));
+            }
+            pic
         }
         Some(Slot::Failed) => row().key(element_key).h(28.0).center_y().child(meta("Could not load this image", t.muted_foreground)),
         _ => row().key(element_key).w(160.0).h(96.0).radius(12.0).fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
     }
 }
 
-fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, t: &Tokens) -> El {
+fn gallery(s: &Pim, source: &str, open: bool, n: usize, max_w: f32, t: &Tokens) -> El {
+    let Some(items) = reply_items(source) else {
+        return row().h(24.0).center_y().child(meta(if open { "Loading images…" } else { "Could not read this gallery" }, t.muted_foreground));
+    };
+    let mut list = col().key(format!("gallery-{n}")).w_full().gap(12.0);
+    for (i, item) in items.iter().enumerate() {
+        let mut tile = col().key(format!("gallery-item-{n}-{i}")).w_full().gap(6.0);
+        if let Some(image) = &item.image {
+            tile = tile.child(image_el(s, image, format!("gallery-image-{n}-{i}"), max_w, 420.0, t));
+        }
+        if let Some(caption) = item.caption.as_ref().or(item.title.as_ref()).filter(|c| !c.trim().is_empty()) {
+            tile = tile.child(meta(caption, t.muted_foreground).wrap().key(format!("gallery-caption-{n}-{i}")));
+        }
+        if let Some(url) = item.url.as_ref().and_then(|u| crate::ui_host::safe_https_url(u)) {
+            let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "link".into());
+            tile = tile.child(
+                row().child(
+                    row()
+                        .key(format!("gallery-link-{n}-{i}"))
+                        .h(26.0)
+                        .px(10.0)
+                        .radius(13.0)
+                        .center()
+                        .role("link")
+                        .label(format!("Open {host}"))
+                        .help(url.clone())
+                        .focusable(true)
+                        .fill(t.secondary)
+                        .hover_fill(t.muted)
+                        .child(text(format!("Open {host}")).font(t.meta_font(500.0)).color(t.link))
+                        .on_press(move |s: &mut Pim| s.pending_open = Some(url.clone())),
+                ),
+            );
+        }
+        list = list.child(tile);
+    }
+    list
+}
+
+fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, max_w: f32, t: &Tokens) -> El {
     let Some(items) = reply_items(source) else {
         return row().h(24.0).center_y().child(meta(if open { "Loading…" } else { "Could not read these cards" }, t.muted_foreground));
     };
@@ -493,7 +630,7 @@ fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, t: &Token
         let mut card =
             col().key(format!("card-{n}-{i}")).w_full().px(14.0).py(12.0).radius(16.0).continuous_corners().gap(6.0).fill(t.surface).border(1.0, t.border);
         if let Some(image) = &item.image {
-            card = card.child(image_el(s, image, format!("card-image-{n}-{i}"), 420.0, 300.0, t));
+            card = card.child(image_el(s, image, format!("card-image-{n}-{i}"), (max_w - 28.0).min(480.0), 340.0, t));
         }
         let heading = title.clone().or_else(|| item.url.clone()).or_else(|| item.image.clone()).unwrap_or_default();
         if !heading.is_empty() {

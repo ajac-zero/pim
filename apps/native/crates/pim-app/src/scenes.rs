@@ -146,6 +146,31 @@ pub fn open_chat(s: &mut Pim, streaming: bool) {
     s.sync_ui_blocks();
 }
 
+/// A reply with a Markdown picture from the workspace, drawn from pixels made here instead of a fetch.
+pub fn chat_images(s: &mut Pim) {
+    open_chat(s, false);
+    let (w, h) = (640u32, 360u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgba.extend_from_slice(&[(40 + x * 180 / w) as u8, (110 + y * 90 / h) as u8, 220, 255]);
+        }
+    }
+    s.images.insert_rgba("/workspace/images/pim-final-daylight-chat.png".into(), w, h, rgba);
+    let text = "Here is the final daylight chat:\n\n![Pim final daylight chat](/workspace/images/pim-final-daylight-chat.png)\n\nAnd one that could not be loaded:\n\n![A missing capture](/workspace/.pim/captures/missing.png)";
+    let page: ChatPage = serde_json::from_value(json!({ "messages": [
+        message("1", "user", json!([{ "type": "text", "text": "Show me the final screenshot" }]), minutes(5)),
+        message("2", "assistant", json!([{ "type": "text", "text": text }]), minutes(4)),
+    ], "liveCursor": "c:1:1" }))
+    .unwrap();
+    let view = ChatView::from_page("c1", &page, false);
+    let mut tree = ConversationTree::new("c1");
+    tree.sync_from_chat(&view);
+    s.trees.insert("c1".into(), tree);
+    s.chat = Some(Arc::new(view));
+    s.images.insert_slot("/workspace/.pim/captures/missing.png".into(), crate::images::Slot::Failed);
+}
+
 pub fn forked_chat(s: &mut Pim) {
     open_chat(s, false);
     if let Some(tree) = s.trees.get_mut("c1") {
@@ -391,6 +416,7 @@ pub const SCENES: &[Scene] = &[
         open_chat(s, false);
         s.enter_reply_mode(Some("4".into()), Some(1));
     }),
+    ("chat-images", chat_images),
     ("forked-chat", forked_chat),
     ("minimap", |s| {
         forked_chat(s);

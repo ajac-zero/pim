@@ -32,6 +32,8 @@ shown once). The token is kept in the macOS Keychain (service `dev.pim.native`),
 
 Shortcuts: ⌘T (Ctrl+T) new tab, ⌘W close tab, ⌘1–9 switch tabs, ⌘⇧[ / ⌘⇧] cycle tabs, ⌘K command palette, R or ⌘↩ Reply Mode, Left/Right switch sibling forks, ⌘, settings. Pass `--chat <id>` or `--tab <spec>` to open a detached window directly into a tab.
 
+**Pictures and apps in chats.** A Markdown picture in a reply (`![alt](/workspace/images/a.png)`, also `/workspace/uploads/…`, `/workspace/.pim/captures/…` and Pim's own `/api/…` addresses) is fetched with your token, decoded off the UI thread and drawn inline; pressing a workspace picture opens it on the canvas. An address on any other host is never fetched. When an agent calls `canvas_open_file` (or Pim sends a `canvas_open` or `pimos_open` notice) for a `.openui` file, it opens full-bleed with the chat as the PiP popup, and the document's `workspace_read`, `workspace_write` and `workspace_list` calls run against your workspace. The open file is watched, so a change on disk reloads it.
+
 **The command palette** (⌘K) searches chats, agents, pages, and the Outpost's actions (Pause or Resume, Stop Active Task, Reconnect, Open) as
 you type, by what you typed or by its letters in order. Up and Down move, Enter runs, Escape closes. It also starts a new chat and
 switches the theme.
@@ -57,7 +59,7 @@ Every screen renders headless, so a change can be looked at without a window:
 
 ```sh
 cargo run -p pim-app -- --list-scenes
-cargo run -p pim-app -- --snap out.png --scene chat --size 1180x760 --scale 2    # also: streaming, canvas-openui, settings-light, …
+cargo run -p pim-app -- --snap out.png --scene chat --size 1180x760 --scale 2    # also: streaming, chat-images, canvas-openui, settings-light, …
 ```
 
 The macOS Keychain stores only compile on macOS, and so does everything that talks to CoreGraphics and the Accessibility API. Check them

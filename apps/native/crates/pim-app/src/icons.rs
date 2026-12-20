@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Bundled Lucide vector icon pack (MIT license, 24x24 viewBox, 1.75px rounded stroke) rasterized
 //! locally via `resvg` / `usvg` at HiDPI scale and cached as tinted [`rune::Pixels`].
 //!

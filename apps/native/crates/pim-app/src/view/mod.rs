@@ -64,65 +64,62 @@ fn notice(line: &str, t: &Tokens) -> El {
 }
 
 fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut Cx<Pim>, layer: &mut Vec<El>) -> El {
-    let leading_inset = if cfg!(target_os = "macos") && !cx.is_full_screen() { cx.titlebar_inset().max(28.0) } else { 8.0 };
-    // Sidebar
+    let top_strip = if cfg!(target_os = "macos") && !cx.is_full_screen() { 28.0 } else { 0.0 };
     let sidebar_w = if s.sidebar_collapsed { 0.0 } else { s.sidebar_width.clamp(220.0, 420.0) };
     let canvas_open = s.tabs.active_tab().canvas_open;
     let canvas_pct = s.canvas_width_pct.clamp(30.0, 75.0);
-    let non_sidebar_w = (viewport.0 - sidebar_w).max(340.0);
-    let canvas_w = if canvas_open { ((non_sidebar_w * canvas_pct / 100.0).clamp(320.0, non_sidebar_w - 340.0)).max(320.0) } else { 0.0 };
+    let handle_w = 5.0;
+    let used_handles = if s.sidebar_collapsed { 0.0 } else { handle_w } + if canvas_open { handle_w } else { 0.0 };
+    let non_sidebar_w = (viewport.0 - sidebar_w - used_handles).max(340.0);
+    let canvas_w = if canvas_open {
+        let max_c = (non_sidebar_w - 340.0).max(320.0);
+        (non_sidebar_w * canvas_pct / 100.0).clamp(320.0, max_c)
+    } else {
+        0.0
+    };
     let main_w = (non_sidebar_w - canvas_w).max(340.0);
 
     let mut content_row = row().w_full().grow(1.0).min_h(0.0);
 
-    // Sidebar pane
     if !s.sidebar_collapsed {
-        let sidebar_el = col().w(sidebar_w).h_full().min_w(0.0).fill(t.surface).border(1.0, t.border).child(sidebar::sidebar(s, t));
+        let sidebar_el = col().w(sidebar_w).h_full().min_w(0.0).fill(t.surface).child(sidebar::sidebar(s, t, top_strip));
         content_row = content_row.child(sidebar_el);
-        // draggable handle
-        let handle = col()
-            .key("sidebar-resize-handle")
-            .w(6.0)
-            .h_full()
-            .on_drag(move |s: &mut Pim, d: &mut Drag, _| {
-            if d.phase == DragPhase::Move {
-                s.sidebar_width = (s.sidebar_width + d.dx).clamp(220.0, 420.0);
-            }
-        });
+        let handle = row().key("sidebar-resize-handle").w(handle_w).h_full().justify_center().child(col().w(1.0).h_full().fill(t.border)).on_drag(
+            move |s: &mut Pim, d: &mut Drag, _| {
+                if d.phase == DragPhase::Move {
+                    s.sidebar_width = (s.sidebar_width + d.dx).clamp(220.0, 420.0);
+                }
+            },
+        );
         content_row = content_row.child(handle);
     }
 
-    // Main content (chat or page) with top bar inset for traffic lights
-    let main_content = main_pane(s, t, k, main_w, leading_inset, layer);
+    let main_content = main_pane(s, t, k, main_w, top_strip, layer);
     content_row = content_row.child(col().w(main_w).h_full().min_w(0.0).min_h(0.0).child(main_content));
 
     if canvas_open {
-        let canvas_handle = col()
-            .key("canvas-resize-handle")
-            .w(6.0)
-            .h_full()
-            .fill(t.border)
-            .on_drag(move |s: &mut Pim, d: &mut Drag, _| {
+        let drag_span = non_sidebar_w.max(640.0);
+        let canvas_handle = row().key("canvas-resize-handle").w(handle_w).h_full().justify_center().child(col().w(1.0).h_full().fill(t.border)).on_drag(
+            move |s: &mut Pim, d: &mut Drag, _| {
                 if d.phase == DragPhase::Move {
-                    // d.dx positive moves handle right -> canvas shrinks
-                    let non_sidebar = 800.0; // approximate, will be recalculated next frame
-                    let delta_pct = -d.dx / non_sidebar * 100.0;
+                    let delta_pct = -d.dx / drag_span * 100.0;
                     s.canvas_width_pct = (s.canvas_width_pct + delta_pct).clamp(30.0, 75.0);
                 }
-            });
+            },
+        );
         content_row = content_row.child(canvas_handle);
-        let canvas_el = col().w(canvas_w).h_full().min_w(0.0).fill(t.background).child(canvas::canvas(s, t, k, layer, cx));
+        let canvas_el = col().w(canvas_w).h_full().min_w(0.0).fill(t.background).child(canvas::canvas(s, t, k, top_strip, layer, cx));
         content_row = content_row.child(canvas_el);
     }
 
     col().w_full().h_full().min_h(0.0).fill(t.background).child(content_row)
 }
 
-fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, _main_w: f32, leading_inset: f32, layer: &mut Vec<El>) -> El {
+fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, main_w: f32, top_strip: f32, layer: &mut Vec<El>) -> El {
     let active = s.tabs.active_tab();
     match &active.kind {
         TabKind::NewTab => new_tab::new_tab(s, t),
-        TabKind::NewChat { .. } | TabKind::Chat { .. } => chat::chat_pane(s, t, k, leading_inset, layer),
+        TabKind::NewChat { .. } | TabKind::Chat { .. } => chat::chat_pane(s, t, k, main_w, top_strip, layer),
         TabKind::Page(page) => match page {
             PageKind::Agents => lists::agents(s, t, k, layer),
             PageKind::Files => pages::files(s, t),

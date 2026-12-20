@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! The ```ui blocks of replies and `.openui` files of the workspace, drawn natively by openui-rune.
 //!
 //! openui-rune keeps one document's state in the app's state (its handlers reach it through `HostState`), so one

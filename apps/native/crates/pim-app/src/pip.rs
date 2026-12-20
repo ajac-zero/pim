@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Draggable Picture-in-Picture (PiP) chat popup state shown in the bottom-right corner whenever a full-bleed
 //! OpenUI / Markdown / Canvas app is open from a chat tab. Supports dragging by the top grabber pill, clamping to
 //! window bounds, minimizing/expanding, and quick chat input.

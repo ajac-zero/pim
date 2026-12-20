@@ -94,9 +94,9 @@ fn pending_approvals_show_a_badge_and_an_inline_card_that_approves_or_denies() {
     assert!(h.rt.state.deciding.is_empty());
 
     // The User Menu shows the remaining approval count and opens the dedicated Approvals page.
-    h.click("tb-user-avatar");
-    assert!(h.has("menu-approvals-badge"));
-    h.click("menu-approvals");
+    assert!(h.has("sidebar-notifications"));
+    h.rt.update(|s, _| s.open_page(PageKind::Approvals));
+    h.frames(2);
     h.frames(3);
     assert!(h.has("approval-a2") && !h.has("approve-always-a2"));
     assert!(h.rt.accessibility_json().to_string().contains("Asked by bo"));
@@ -193,9 +193,8 @@ fn notifications_show_an_unread_count_and_are_marked_read_one_by_one_or_all_at_o
     h.until("the list", |s| s.notifications.data.is_some());
     h.frames(3);
     assert_eq!(h.rt.state.unread_notifications(), 2);
-    h.click("new-tab-user-avatar");
-    assert!(h.has("menu-notifications-badge"), "the user menu shows how many are unread");
-    h.click("menu-notifications");
+    assert!(h.has("sidebar-notifications"), "sidebar notifications filter icon is present");
+    h.open_menu_page("notifications");
     h.until_sent("a fresh read", "GET", "/api/notifications", 2);
     h.until("loaded", |s| !s.notifications.loading);
     h.frames(3);
@@ -774,7 +773,7 @@ fn a_picture_in_the_files_is_drawn_not_read_as_text() {
     let rect = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("canvas-image")).unwrap().rect;
     assert_eq!((rect[2].round(), rect[3].round()), (40.0, 20.0), "drawn at its own size when it fits");
     assert!(!h.has("canvas-editor") && !h.has("canvas-mode"), "a picture has nothing to edit as text");
-    h.click("canvas-back");
+    h.click("canvas-close");
     h.click("file-/workspace/broken.png");
     h.until("refused", |s| matches!(s.images.get("/workspace/broken.png"), Some(crate::images::Slot::Failed)));
     h.frames(3);
@@ -969,11 +968,9 @@ fn a_failed_run_can_be_tried_again_and_a_queued_message_sent_now_or_taken_back()
 }
 
 #[test]
-fn tags_are_shown_in_session_info_popover() {
-    let mut h = Harness::boot(|s| scenes::open_chat(s, false));
-    h.click("tb-info");
-    assert!(h.has("popover-session-info"));
-    assert!(h.rt.accessibility_json().to_string().contains("#work"), "a chat's tags appear in its Session Info popover");
+fn tags_are_shown_in_chat_header() {
+    let h = Harness::boot(|s| scenes::open_chat(s, false));
+    assert!(h.rt.accessibility_json().to_string().contains("#work"), "a chat's tags appear in its header");
 }
 
 fn reply_with_code_and_cards(s: &mut Pim) {

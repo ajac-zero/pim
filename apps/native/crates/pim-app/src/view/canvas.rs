@@ -6,81 +6,81 @@ use crate::theme::Tokens;
 use crate::view::chat;
 use crate::widgets::*;
 
-pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, _cx: &mut Cx<Pim>) -> El {
+pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, top_strip: f32, layer: &mut Vec<El>, _cx: &mut Cx<Pim>) -> El {
     let tabs = s.canvas_tabs.clone();
     let active = s.canvas_active.clone().unwrap_or_else(|| tabs.first().cloned().unwrap_or_default());
-    let tab_bar = if tabs.len() > 1 {
-        let mut bar = row().key("canvas-tabs").w_full().h(40.0).px(4.0).gap(2.0).center_y().fill(t.surface).child(hairline_h(t));
-        let mut tabs_row = row().grow(1.0).gap(2.0).center_y().scroll(ScrollSpec { stick_bottom: false });
-        // Actually non-scroll container
-        let mut inner = row().gap(2.0).center_y();
+    let bar_inner = if tabs.len() > 1 {
+        let mut inner = row().gap(2.0).h_full().center_y();
         for tab in &tabs {
             let is_active = tab == &active;
             let name = tab.rsplit('/').next().unwrap_or(tab);
-            let tab_path = tab.clone();
             let close_path = tab.clone();
             let select_path = tab.clone();
+            let tab_row = row()
+                .h(42.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .child(text(name.to_string()).font(t.meta_font(if is_active { 600.0 } else { 400.0 })).color(if is_active {
+                    t.foreground
+                } else {
+                    t.muted_foreground
+                }))
+                .child(
+                    row()
+                        .key(format!("close-{}", tab))
+                        .size(16.0, 16.0)
+                        .radius(8.0)
+                        .center()
+                        .role("button")
+                        .label("Close")
+                        .child(icon_el(LucideIcon::X, 10.0, t.muted_foreground))
+                        .on_press(move |s: &mut Pim| s.close_canvas_tab(&close_path)),
+                );
+            let indicator = col().w_full().h(2.0).fill(if is_active { t.foreground } else { rune::Color::TRANSPARENT });
             inner = inner.child(
-                row()
+                col()
                     .key(format!("canvas-tab-{}", tab))
-                    .h(32.0)
-                    .px(10.0)
-                    .radius(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .fill(if is_active { t.muted } else { rune::Color::TRANSPARENT })
-                    .border(1.0, if is_active { t.border } else { rune::Color::TRANSPARENT })
-                    .child(text(name.to_string()).font(t.meta_font(500.0)).color(if is_active { t.foreground } else { t.muted_foreground }))
-                    .child(
-                        row()
-                            .key(format!("close-{}", tab))
-                            .size(16.0, 16.0)
-                            .radius(8.0)
-                            .center()
-                            .role("button")
-                            .label("Close")
-                            .child(icon_el(LucideIcon::X, 10.0, t.muted_foreground))
-                            .on_press(move |s: &mut Pim| s.close_canvas_tab(&close_path)),
-                    )
+                    .h(44.0)
+                    .child(tab_row)
+                    .child(indicator)
                     .role("button")
                     .label(name.to_string())
                     .focusable(true)
                     .on_press(move |s: &mut Pim| s.select_canvas_tab(&select_path)),
             );
         }
-        bar = row().key("canvas-tab-bar").w_full().h(40.0).px(8.0).gap(8.0).center_y().fill(t.surface).child(inner).child(spacer()).child(icon_button(
+        row().key("canvas-tab-bar").w_full().h(44.0).px(8.0).gap(8.0).center_y().child(inner).child(spacer()).child(icon_button(
             "canvas-close",
             LucideIcon::X,
             "Close canvas",
             t,
             |s| s.close_canvas(),
-        ));
-        // wrap with border
-        col().w_full().child(bar).child(hairline_h(t))
+        ))
     } else if let Some(tab) = tabs.first() {
         let name = tab.rsplit('/').next().unwrap_or(tab);
         row()
             .key("canvas-tab-single")
             .w_full()
-            .h(40.0)
+            .h(44.0)
             .px(12.0)
             .gap(8.0)
             .center_y()
-            .fill(t.surface)
             .child(text(name.to_string()).font(t.meta_font(600.0)).color(t.foreground))
             .child(spacer())
             .child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
     } else {
         row()
+            .key("canvas-tab-single")
             .w_full()
-            .h(40.0)
+            .h(44.0)
             .px(12.0)
             .center_y()
-            .fill(t.surface)
             .child(text("Canvas".to_string()).font(t.meta_font(600.0)).color(t.foreground))
             .child(spacer())
             .child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
     };
+    let tab_bar = col().w_full().pt(top_strip).fill(t.background).child(bar_inner).child(hairline_h(t));
 
     let body = if let Some(file) = &s.canvas.file {
         file_view(s, file, 760.0, t, k, layer)

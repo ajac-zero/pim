@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Top Chrome/Safari rounded-top tab bar: `agent icon + title`, graceful collapse to icon-only when narrow, close `×`
 //! button, `+` New Tab button, and drag-to-reorder.
 

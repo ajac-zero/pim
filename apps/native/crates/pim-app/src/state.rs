@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Everything the Native Pim v2 window knows, and every change to it. Views only read this; background work (requests,
 //! Live, Outpost) reports back through [`Pim::drain`] and the `done` callbacks, so nothing on the UI thread waits on the
 //! network.
@@ -783,7 +784,7 @@ impl Pim {
         }
     }
 
-    fn handle_canvas_notice(&mut self, notice: CanvasNotice, tx: &mut Tx) {
+    pub(crate) fn handle_canvas_notice(&mut self, notice: CanvasNotice, tx: &mut Tx) {
         match notice {
             CanvasNotice::OpenFile { session, path, .. } => {
                 let for_active = session.is_none() || session.as_deref() == self.active_chat_id();

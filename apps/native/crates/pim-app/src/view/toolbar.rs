@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Active Tab Icon-Only Unified Toolbar (directly under the tab bar on all non-New-Tab screens).
 //! ZERO text labels in the toolbar — pure crisp icon buttons that open clean popovers on click, plus the circular
 //! User Avatar (`A`) pinned on the far right edge.

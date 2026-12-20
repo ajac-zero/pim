@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Balanced 50/50 Reply Mode right-hand Prompt Composer:
 //! - Quiet header (`Replying to <Agent> · Turn N` + `×` close)
 //! - Generous full-height multi-paragraph draft area from below the toolbar to the bottom edge

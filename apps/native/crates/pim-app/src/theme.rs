@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Pim v2's Apple macOS Sequoia visual language: Apple Daylight (default, warm ceramic-white) and Warm Tinted Dark
 //! (midnight-indigo slate), plus Global and Per-Agent Customize overrides (accent color, font family/size, New Tab
 //! wallpaper). No flat monochrome greyscale and no cyberpunk neon glow.

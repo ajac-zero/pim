@@ -41,11 +41,89 @@ static void pim_wv_log(NSString *msg) {
 @end
 
 @interface PimWebPanel : NSPanel
+@property (nonatomic, assign) BOOL hasCutout;
+@property (nonatomic, assign) NSRect cutoutRect; // panel contentView coords (bottom-up)
+@property (nonatomic, assign) BOOL draggingInCutout;
 @end
 
 @implementation PimWebPanel
+
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return NO; }
+
+- (void)pimForwardMouseEvent:(NSEvent *)event toParent:(NSWindow *)parent {
+    NSPoint screenPt = [self convertPointToScreen:event.locationInWindow];
+    NSPoint parentPt = [parent convertPointFromScreen:screenPt];
+
+    if (event.type == NSEventTypeScrollWheel) {
+        NSEvent *moveEv = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                             location:parentPt
+                                        modifierFlags:event.modifierFlags
+                                            timestamp:event.timestamp
+                                         windowNumber:parent.windowNumber
+                                              context:nil
+                                          eventNumber:0
+                                           clickCount:0
+                                             pressure:0.0];
+        if (moveEv) {
+            [parent sendEvent:moveEv];
+        }
+        [parent.contentView scrollWheel:event];
+        return;
+    }
+
+    NSEvent *retargeted = [NSEvent mouseEventWithType:event.type
+                                             location:parentPt
+                                        modifierFlags:event.modifierFlags
+                                            timestamp:event.timestamp
+                                         windowNumber:parent.windowNumber
+                                              context:nil
+                                          eventNumber:event.eventNumber
+                                           clickCount:event.clickCount
+                                             pressure:event.pressure];
+    if (retargeted) {
+        [parent sendEvent:retargeted];
+    }
+}
+
+- (void)sendEvent:(NSEvent *)event {
+    NSEventType t = event.type;
+    BOOL isPointer = (
+        t == NSEventTypeLeftMouseDown ||
+        t == NSEventTypeLeftMouseDragged ||
+        t == NSEventTypeLeftMouseUp ||
+        t == NSEventTypeRightMouseDown ||
+        t == NSEventTypeRightMouseDragged ||
+        t == NSEventTypeRightMouseUp ||
+        t == NSEventTypeOtherMouseDown ||
+        t == NSEventTypeOtherMouseDragged ||
+        t == NSEventTypeOtherMouseUp ||
+        t == NSEventTypeMouseMoved ||
+        t == NSEventTypeScrollWheel
+    );
+
+    if (isPointer) {
+        BOOL inCutout = self.hasCutout && NSPointInRect(event.locationInWindow, self.cutoutRect);
+        if (self.draggingInCutout || inCutout) {
+            if (t == NSEventTypeLeftMouseDown) {
+                self.draggingInCutout = YES;
+            } else if (t == NSEventTypeLeftMouseUp) {
+                self.draggingInCutout = NO;
+            }
+            NSWindow *parent = self.parentWindow;
+            if (parent) {
+                if (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown) {
+                    [parent makeKeyWindow];
+                }
+                [self pimForwardMouseEvent:event toParent:parent];
+                return;
+            }
+        }
+    }
+
+    [super sendEvent:event];
+}
+
 @end
 
 static PimWebPanel *g_panel = nil;
@@ -59,6 +137,9 @@ static id g_demini_obs = nil;
 
 static BOOL g_visible = NO;
 static NSRect g_last_local_rect = {0}; // top-left coords inside parent window contentView
+static BOOL g_has_excl = NO;
+static NSRect g_last_excl_local = {0}; // top-left coords inside parent window contentView
+static CGFloat g_last_excl_radius = 14.0;
 static NSString *g_loaded_url = nil;
 static NSString *g_loaded_html = nil;
 static uint64_t g_loaded_seq = 0;
@@ -85,6 +166,56 @@ static NSWindow *pim_find_host_window(void) {
     return nil;
 }
 
+static void pim_update_cutout_mask(void) {
+    if (!g_panel || !g_panel.contentView || !g_panel.contentView.layer) return;
+    NSRect bounds = g_panel.contentView.bounds;
+    CGFloat w = bounds.size.width;
+    CGFloat h = bounds.size.height;
+
+    if (!g_has_excl || g_last_excl_local.size.width < 1.0 || g_last_excl_local.size.height < 1.0) {
+        g_panel.hasCutout = NO;
+        g_panel.cutoutRect = NSZeroRect;
+        g_panel.contentView.layer.mask = nil;
+        return;
+    }
+
+    CGFloat rx = g_last_excl_local.origin.x - g_last_local_rect.origin.x;
+    CGFloat ryTop = g_last_excl_local.origin.y - g_last_local_rect.origin.y;
+    CGFloat ew = g_last_excl_local.size.width;
+    CGFloat eh = g_last_excl_local.size.height;
+    CGFloat ryBottom = h - (ryTop + eh);
+
+    NSRect cutout = NSMakeRect(rx, ryBottom, ew, eh);
+    g_panel.hasCutout = YES;
+    g_panel.cutoutRect = cutout;
+
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathAddRect(path, NULL, CGRectMake(0, 0, w, h));
+
+    CGFloat r = g_last_excl_radius;
+    CGFloat maxR = MIN(ew, eh) * 0.5;
+    if (r > maxR) r = maxR;
+    if (r < 0.0) r = 0.0;
+    if (r > 0.5) {
+        CGPathAddRoundedRect(path, NULL, NSRectToCGRect(cutout), r, r);
+    } else {
+        CGPathAddRect(path, NULL, NSRectToCGRect(cutout));
+    }
+
+    CAShapeLayer *mask = (CAShapeLayer *)g_panel.contentView.layer.mask;
+    if (![mask isKindOfClass:[CAShapeLayer class]]) {
+        mask = [CAShapeLayer layer];
+        mask.fillRule = kCAFillRuleEvenOdd;
+        g_panel.contentView.layer.mask = mask;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    mask.frame = bounds;
+    mask.path = path;
+    [CATransaction commit];
+    CGPathRelease(path);
+}
+
 static void pim_reposition_panel(void) {
     if (!g_panel || !g_parent || !g_visible) return;
     NSView *cv = g_parent.contentView;
@@ -105,6 +236,7 @@ static void pim_reposition_panel(void) {
     if (!NSEqualRects(g_webview.frame, g_panel.contentView.bounds)) {
         g_webview.frame = g_panel.contentView.bounds;
     }
+    pim_update_cutout_mask();
 }
 
 static void pim_attach_observers(NSWindow *parent) {
@@ -139,6 +271,7 @@ void pim_macos_webview_hide(int clear_content) {
     dispatch_async(dispatch_get_main_queue(), ^{
         g_visible = NO;
         if (g_panel != nil) {
+            g_panel.draggingInCutout = NO;
             [g_panel orderOut:nil];
         }
         if (clear_content && g_webview != nil) {
@@ -168,7 +301,6 @@ void pim_macos_webview_sync(
     const char *html_cstr,
     uint64_t reload_seq
 ) {
-    (void)er;
     NSString *urlStr = (url_cstr && url_cstr[0] != '\0') ? [NSString stringWithUTF8String:url_cstr] : nil;
     NSString *htmlStr = (html_cstr && html_cstr[0] != '\0') ? [NSString stringWithUTF8String:html_cstr] : nil;
 
@@ -176,6 +308,7 @@ void pim_macos_webview_sync(
         if (!visible || w < 4.0 || h < 4.0) {
             g_visible = NO;
             if (g_panel != nil) {
+                g_panel.draggingInCutout = NO;
                 [g_panel orderOut:nil];
             }
             if (urlStr == nil && htmlStr == nil && g_webview != nil && (g_loaded_url != nil || g_loaded_html != nil)) {
@@ -192,26 +325,8 @@ void pim_macos_webview_sync(
             return;
         }
 
-        // Keep the floating PiP chat popup completely unobstructed:
-        // - When PiP is tall (expanded), reserve space to the right of the WebView if PiP is on the right half.
-        // - When PiP is minimized (pill at bottom), reserve a slim bottom strip only if it overlaps.
-        double adjX = x, adjY = y, adjW = w, adjH = h;
-        if (has_excl && ew > 0.0 && eh > 0.0) {
-            if (eh > 80.0 && ex > x + w * 0.35) {
-                double maxRight = ex - 8.0;
-                if (maxRight > adjX + 200.0 && adjX + adjW > maxRight) {
-                    adjW = maxRight - adjX;
-                }
-            } else if (ey > y + h * 0.5) {
-                double maxBottom = ey - 8.0;
-                if (maxBottom > adjY + 120.0 && adjY + adjH > maxBottom) {
-                    adjH = maxBottom - adjY;
-                }
-            }
-        }
-
         if (g_panel == nil) {
-            g_panel = [[PimWebPanel alloc] initWithContentRect:NSMakeRect(0, 0, adjW, adjH)
+            g_panel = [[PimWebPanel alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
                                                      styleMask:NSWindowStyleMaskBorderless
                                                        backing:NSBackingStoreBuffered
                                                          defer:NO];
@@ -219,6 +334,7 @@ void pim_macos_webview_sync(
             g_panel.backgroundColor = [NSColor clearColor];
             g_panel.hasShadow = NO;
             g_panel.releasedWhenClosed = NO;
+            g_panel.acceptsMouseMovedEvents = YES;
             g_panel.contentView.wantsLayer = YES;
             g_panel.contentView.layer.cornerRadius = corner_r;
             g_panel.contentView.layer.masksToBounds = YES;
@@ -234,7 +350,7 @@ void pim_macos_webview_sync(
             g_nav_delegate = [[PimWebViewDelegate alloc] init];
             g_webview.navigationDelegate = g_nav_delegate;
             [g_panel.contentView addSubview:g_webview];
-            pim_wv_log(@"created PimWebPanel + WKWebView");
+            pim_wv_log(@"created PimWebPanel + WKWebView (full-canvas + PiP cutout)");
         }
 
         if (g_parent != win) {
@@ -248,7 +364,10 @@ void pim_macos_webview_sync(
         }
 
         g_visible = YES;
-        g_last_local_rect = NSMakeRect(adjX, adjY, adjW, adjH);
+        g_last_local_rect = NSMakeRect(x, y, w, h);
+        g_has_excl = (has_excl != 0 && ew > 1.0 && eh > 1.0);
+        g_last_excl_local = g_has_excl ? NSMakeRect(ex, ey, ew, eh) : NSZeroRect;
+        g_last_excl_radius = (CGFloat)er;
         pim_reposition_panel();
         if (![g_panel isVisible] && ![win isMiniaturized]) {
             [g_panel orderFront:nil];
@@ -277,4 +396,3 @@ void pim_macos_webview_sync(
         }
     });
 }
-

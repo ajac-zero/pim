@@ -194,6 +194,11 @@ impl Client {
         self.send(self.request(method, path, body, &[])).map(|_| ())
     }
 
+    /// [`Client::call_unit`] for a trigger's change, which only applies to the revision the person saw (`If-Match`).
+    fn call_revision(&self, method: Method, path: &str, revision: i64) -> Result<()> {
+        self.send(self.request(method, path, None, &[("if-match", format!("\"{revision}\""))])).map(|_| ())
+    }
+
     // ---- account ----
 
     /// Checks the token: `GET /api/account` answers 200 for any valid credential. (`/auth/session` only reports a
@@ -360,6 +365,282 @@ impl Client {
         let path = format!("/api/coding/threads{}", if archived { "?archived=1" } else { "" });
         Ok(self.call::<Body>(Method::Get, &path, None)?.threads)
     }
+
+    /// Bytes at an address on Pim (a picture's `/api/images/…`, or a file's content address).
+    pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        Ok(self.send(self.request(Method::Get, path, None, &[("accept", "*/*".into())]))?.body)
+    }
+
+    // ---- chat extras ----
+
+    /// Asks the model again in a chat held after a model error.
+    pub fn retry(&self, chat: &str) -> Result<()> {
+        self.call_unit(Method::Post, &format!("/api/sessions/{}/retry", encode(chat)), Some(&json!({})))
+    }
+
+    /// Has a message queued behind the agent's work join it after the agent's current step.
+    pub fn steer_queued(&self, chat: &str, id: i64) -> Result<()> {
+        self.call_unit(Method::Post, &format!("/api/sessions/{}/queue/{id}/steer", encode(chat)), Some(&json!({})))
+    }
+
+    /// Takes a queued message back before the agent reads it.
+    pub fn cancel_queued(&self, chat: &str, id: i64) -> Result<()> {
+        self.call_unit(Method::Delete, &format!("/api/sessions/{}/queue/{id}", encode(chat)), None)
+    }
+
+    /// Replaces the chat's tags.
+    pub fn set_tags(&self, chat: &str, tags: &[String]) -> Result<()> {
+        self.call_unit(Method::Put, &format!("/api/sessions/{}/tags", encode(chat)), Some(&json!({ "tags": tags })))
+    }
+
+    // ---- approvals and notifications ----
+
+    /// The tool calls waiting for a decision (`pending`), or the decided ones; every one with `None`.
+    pub fn approvals(&self, status: Option<&str>) -> Result<Vec<Approval>> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            approvals: Vec<Approval>,
+        }
+        let path = match status {
+            Some(status) => format!("/api/approvals?status={}", encode(status)),
+            None => "/api/approvals".to_string(),
+        };
+        Ok(self.call::<Body>(Method::Get, &path, None)?.approvals)
+    }
+
+    /// Approves or denies one call. `always` also remembers the tool; `choice` answers a connected service's own question.
+    pub fn decide_approval(&self, id: &str, approve: bool, always: bool, choice: Option<&str>) -> Result<Approval> {
+        let mut body = serde_json::Map::new();
+        if always {
+            body.insert("always".into(), json!(true));
+        }
+        if let Some(choice) = choice {
+            body.insert("choice".into(), json!(choice));
+        }
+        let verb = if approve { "approve" } else { "deny" };
+        self.call(Method::Post, &format!("/api/approvals/{}/{verb}", encode(id)), Some(&Value::Object(body))).map_err(|e| match e {
+            // A 409 here is not a file that changed: someone decided the approval first.
+            Error::Conflict { .. } => Error::Status { status: 409, message: "That approval was already decided.".into() },
+            other => other,
+        })
+    }
+
+    pub fn notifications(&self) -> Result<Vec<Notification>> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            notifications: Vec<Notification>,
+        }
+        Ok(self.call::<Body>(Method::Get, "/api/notifications", None)?.notifications)
+    }
+
+    pub fn mark_notification_read(&self, id: &str) -> Result<()> {
+        self.call_unit(Method::Post, &format!("/api/notifications/{}/read", encode(id)), Some(&json!({})))
+    }
+
+    // ---- agents ----
+
+    /// Makes an agent. Its model is chosen after, with [`Client::set_agent_model`].
+    pub fn create_agent(&self, name: &str, role: &str, description: &str, instructions: &str) -> Result<Agent> {
+        let mut body = json!({ "name": name, "description": description, "instructions": instructions, "apps": [] });
+        if !role.trim().is_empty() {
+            body["role"] = json!(role);
+        }
+        self.call(Method::Post, "/api/agents", Some(&body))
+    }
+
+    /// Changes an agent's name, role and instructions; what is not named stays as it is.
+    pub fn update_agent(&self, id: &str, name: &str, role: &str, instructions: &str) -> Result<Agent> {
+        let mut body = json!({ "name": name, "instructions": instructions });
+        if !role.trim().is_empty() {
+            body["role"] = json!(role);
+        }
+        self.call(Method::Put, &format!("/api/agents/{}", encode(id)), Some(&body))
+    }
+
+    /// Chooses the model an agent runs on; `None` follows the default model again.
+    pub fn set_agent_model(&self, id: &str, model: Option<&ModelRef>) -> Result<()> {
+        let body = match model {
+            Some(m) => json!({ "provider": m.provider, "id": m.id }),
+            None => json!({ "provider": null, "id": null }),
+        };
+        self.call_unit(Method::Put, &format!("/api/agents/{}/model", encode(id)), Some(&body))
+    }
+
+    // ---- triggers ----
+
+    /// A page of triggers, oldest first. A Pim whose triggers are off answers 404, which is an [`Error::Status`].
+    pub fn triggers(&self, cursor: Option<&str>) -> Result<TriggerPage> {
+        let mut path = "/api/triggers?limit=50".to_string();
+        if let Some(cursor) = cursor {
+            path.push_str(&format!("&cursor={}", encode(cursor)));
+        }
+        self.call(Method::Get, &path, None)
+    }
+
+    pub fn pause_trigger(&self, id: &str, revision: i64) -> Result<()> {
+        self.call_revision(Method::Post, &format!("/api/triggers/{}/pause", encode(id)), revision)
+    }
+
+    pub fn resume_trigger(&self, id: &str, revision: i64) -> Result<()> {
+        self.call_revision(Method::Post, &format!("/api/triggers/{}/resume", encode(id)), revision)
+    }
+
+    pub fn delete_trigger(&self, id: &str, revision: i64) -> Result<()> {
+        self.call_revision(Method::Delete, &format!("/api/triggers/{}", encode(id)), revision)
+    }
+
+    pub fn trigger_runs(&self, id: &str) -> Result<Vec<TriggerRun>> {
+        Ok(self.call::<TriggerRunPage>(Method::Get, &format!("/api/triggers/{}/runs?limit=10", encode(id)), None)?.runs)
+    }
+
+    // ---- memory ----
+
+    pub fn memory(&self) -> Result<MemorySummary> {
+        self.call(Method::Get, "/api/memory", None)
+    }
+
+    /// The newest memories, optionally of one scope and matching a search. Pim reads the search as a regular expression, so
+    /// what a person types is escaped to match as typed.
+    pub fn memory_log(&self, scope: Option<&str>, search: Option<&str>) -> Result<Vec<MemoryEntry>> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            entries: Vec<MemoryEntry>,
+        }
+        let mut path = "/api/memory/log?limit=100".to_string();
+        if let Some(scope) = scope.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&scope={}", encode(scope)));
+        }
+        if let Some(search) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&q={}", encode(&regex_escape(search))));
+        }
+        Ok(self.call::<Body>(Method::Get, &path, None)?.entries)
+    }
+
+    // ---- files, beyond reading and writing one ----
+
+    /// Deletes a file, or a folder with everything in it.
+    pub fn delete_file(&self, path: &str) -> Result<()> {
+        self.call_unit(Method::Delete, &format!("/api/files?path={}", encode(path)), None)
+    }
+
+    /// Makes a folder. Pim keeps files, not folders: a folder is there while a file is in it, so this writes an empty
+    /// `.keep` file for it to hold (the app hides it).
+    pub fn create_folder(&self, path: &str) -> Result<()> {
+        self.write_file(&format!("{}/{KEEP_FILE}", path.trim_end_matches('/')), "", None, true).map(|_| ())
+    }
+
+    /// Everything under `root` whose name has `query` in it, looking folder by folder, nearest first. It stops after a
+    /// bounded number of folders, so a huge tree answers with what was found so far.
+    pub fn search_files(&self, root: &str, query: &str) -> Result<Vec<FileEntry>> {
+        const MAX_FOLDERS: usize = 200;
+        const MAX_HITS: usize = 200;
+        let needle = query.trim().to_lowercase();
+        let mut found = Vec::new();
+        if needle.is_empty() {
+            return Ok(found);
+        }
+        let mut queue = std::collections::VecDeque::from([root.to_string()]);
+        let mut looked = 0;
+        while let Some(dir) = queue.pop_front() {
+            if looked >= MAX_FOLDERS || found.len() >= MAX_HITS {
+                break;
+            }
+            looked += 1;
+            for entry in self.list_files(&dir)?.entries {
+                if entry.name == KEEP_FILE {
+                    continue;
+                }
+                if entry.name.to_lowercase().contains(&needle) {
+                    found.push(entry.clone());
+                }
+                if entry.kind == FileKind::Directory {
+                    queue.push_back(entry.path);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    // ---- coding threads ----
+
+    pub fn coding_thread(&self, id: &str) -> Result<CodingDetail> {
+        self.call(Method::Get, &format!("/api/coding/threads/{}", encode(id)), None)
+    }
+
+    /// What the thread and its agent said, in the shape a chat's messages have.
+    pub fn coding_transcript(&self, id: &str) -> Result<Vec<Message>> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            messages: Vec<Message>,
+        }
+        Ok(self.call::<Body>(Method::Get, &format!("/api/coding/threads/{}/transcript", encode(id)), None)?.messages)
+    }
+
+    pub fn coding_diff(&self, id: &str) -> Result<CodingDiff> {
+        self.call(Method::Get, &format!("/api/coding/threads/{}/diff", encode(id)), None)
+    }
+
+    pub fn coding_checks(&self, id: &str) -> Result<Vec<CodingCheck>> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            runs: Vec<CodingCheck>,
+        }
+        Ok(self.call::<Body>(Method::Get, &format!("/api/coding/threads/{}/tests", encode(id)), None)?.runs)
+    }
+
+    /// Tells a thread something while it works. With `interrupt` the agent stops what it is doing to read it.
+    pub fn steer_coding(&self, id: &str, text: &str, interrupt: bool) -> Result<()> {
+        let body = json!({ "text": text, "interrupt": interrupt, "operationId": uuid::Uuid::new_v4().to_string() });
+        self.call_unit(Method::Post, &format!("/api/coding/threads/{}/steer", encode(id)), Some(&body)).map_err(not_allowed)
+    }
+
+    /// Stops the thread's current turn.
+    pub fn abort_coding(&self, id: &str) -> Result<()> {
+        self.call_unit(Method::Post, &format!("/api/coding/threads/{}/abort", encode(id)), Some(&json!({}))).map_err(not_allowed)
+    }
+
+    /// Says the person has seen the thread's latest output.
+    pub fn coding_seen(&self, id: &str) -> Result<()> {
+        self.call_unit(Method::Post, &format!("/api/coding/threads/{}/seen", encode(id)), Some(&json!({})))
+    }
+
+    /// Starts a thread. The form is checked first ([`StartCoding::problem`]); a form that cannot be sent is a [`Error::Config`].
+    pub fn start_coding(&self, form: &StartCoding) -> Result<Created> {
+        if let Some(problem) = form.problem() {
+            return Err(Error::Config(problem.to_string()));
+        }
+        let body = form.body(&uuid::Uuid::new_v4().to_string()).ok_or_else(|| Error::Config("Choose the model the thread runs on.".into()))?;
+        self.call(Method::Post, "/api/coding/threads", Some(&body)).map_err(not_allowed)
+    }
+}
+
+/// A 403 on something a person does is Pim saying they may not, not that their token is bad: it is said, and the session stays.
+fn not_allowed(error: Error) -> Error {
+    match error {
+        Error::Unauthorized { status: 403 } => Error::Status { status: 403, message: "Pim says you are not allowed to do that here.".into() },
+        other => other,
+    }
+}
+
+/// The file Pim keeps in a folder made empty, so the folder exists; lists hide it.
+pub const KEEP_FILE: &str = ".keep";
+
+/// Whether `name` can be the name of one file or folder: not empty, not `.` or `..`, no `/`, no control characters.
+pub fn valid_file_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name != "." && name != ".." && name != KEEP_FILE && !name.contains('/') && !name.chars().any(char::is_control) && name.len() <= 200
+}
+
+/// Escapes what a regular expression would read as syntax, so a search matches the text as typed.
+pub fn regex_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Percent-encodes a query value or path segment.

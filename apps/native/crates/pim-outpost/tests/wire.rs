@@ -39,7 +39,12 @@ fn it_connects_to_the_computer_endpoint_with_the_device_token_and_says_hello() {
     assert!(hello["agent"].as_str().unwrap().starts_with("pim-outpost/"));
     assert_eq!(hello["root"], rig.root.to_str().unwrap());
     assert_eq!(hello["availability"], "online");
-    assert_eq!((hello["screen"].as_bool(), hello["desktop"].as_bool(), hello["browser"].is_null()), (Some(false), Some(false), true));
+    assert_eq!((hello["screen"].as_bool(), hello["desktop"].as_bool()), (Some(false), Some(false)));
+    // The browser is whichever Chrome the host has, or null: a Mac with Google Chrome installed must pass this too.
+    match host_browser() {
+        Some(path) => assert_eq!(hello["browser"], path),
+        None => assert!(hello["browser"].is_null(), "no Chrome on this host, so none is reported: {hello}"),
+    }
     assert!(matches!(hello["platform"].as_str(), Some("linux" | "darwin")) && matches!(hello["arch"].as_str(), Some("x64" | "arm64")));
     // `parseCapabilities`: each entry is an object with a string status, and an optional string reason
     let capabilities = hello["capabilities"].as_object().unwrap();
@@ -53,6 +58,24 @@ fn it_connects_to_the_computer_endpoint_with_the_device_token_and_says_hello() {
     assert_eq!(capabilities["desktop_control"]["status"], "unsupported", "a computer with no desktop says so");
     assert_eq!(capabilities["terminal"]["status"], "unsupported");
     common::wait_until("online", || rig.outpost.snapshot().link == LinkState::Online);
+}
+
+#[test]
+fn hello_names_the_browser_the_person_pointed_the_outpost_at() {
+    use std::os::unix::fs::PermissionsExt;
+    // Whether or not the host has Chrome, a browser named with PIM_CHROME is the one reported.
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = dir.path().join("my-chrome");
+    std::fs::write(&chrome, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pim = MockPim::start();
+    let named = chrome.to_string_lossy().into_owned();
+    let rig = rig(Some(&pim.url()), |config| {
+        config.env.insert("PIM_CHROME".into(), named.clone());
+    });
+    rig.outpost.connect().unwrap();
+    let conn = pim.accept();
+    assert_eq!(conn.next_json()["browser"], named);
 }
 
 #[test]

@@ -7,6 +7,7 @@ pub mod engine;
 pub mod error;
 pub mod live;
 pub mod model;
+pub mod pages;
 pub mod store;
 pub mod transcript;
 pub mod view;

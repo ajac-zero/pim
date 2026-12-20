@@ -278,6 +278,21 @@ pub fn all_granted() -> PermissionState {
 
 /// An Outpost wired to `server` (a base address) with a credential already stored, a root and a data folder of its own,
 /// a fast backoff, and an environment whose PATH finds no Chrome.
+/// The environment every rig's Outpost runs with: the host's, with a fixed PATH and no `PIM_CHROME`.
+pub fn rig_env() -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    env.insert("PATH".into(), "/usr/bin:/bin".into());
+    env.remove("PIM_CHROME");
+    env
+}
+
+/// The browser a rig's Outpost reports in `hello`: whichever Chrome this machine has, found as the Outpost finds it. A
+/// Mac with Google Chrome in `/Applications` has one; a CI machine usually has none.
+pub fn host_browser() -> Option<String> {
+    pim_outpost::tools::browser::find_chrome(&rig_env(), &pim_outpost::shellenv::home_dir(), cfg!(target_os = "macos"))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 pub fn rig(server: Option<&str>, edit: impl FnOnce(&mut OutpostConfig)) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap().join("pim-root");
@@ -295,9 +310,7 @@ pub fn rig(server: Option<&str>, edit: impl FnOnce(&mut OutpostConfig)) -> Rig {
         .unwrap();
     }
     let platform = FakePlatform::new(false, all_granted());
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
-    env.insert("PATH".into(), "/usr/bin:/bin".into());
-    env.remove("PIM_CHROME");
+    let env = rig_env();
     let mut config = OutpostConfig {
         data_dir: data,
         store: store.clone(),

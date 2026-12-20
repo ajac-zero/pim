@@ -162,3 +162,40 @@ fn the_cache_keeps_the_most_recently_used_chats() {
     cache.put("c", chat("c2"));
     assert_eq!((cache.len(), cache.get("c").unwrap().live_cursor.as_deref()), (2, Some("c2")));
 }
+
+#[test]
+fn a_chat_waits_to_be_tried_again_only_after_a_failed_answer_and_while_nothing_runs() {
+    let failed = |busy: bool, stop: &str| {
+        let mut messages = vec![message("1", "user", "hi")];
+        messages.push(json!({ "id": "2", "role": "assistant", "parts": [], "timestamp": 2, "stopReason": stop, "error": "overloaded" }));
+        ChatView::from_page("c", &page(messages), busy)
+    };
+    assert!(failed(false, "error").can_retry());
+    assert!(!failed(true, "error").can_retry(), "not while the agent is already trying");
+    assert!(!failed(false, "stop").can_retry(), "an answer that finished needs no retry");
+    assert!(!ChatView::from_page("c", &page(vec![message("1", "user", "hi")]), false).can_retry(), "a question nobody answered is not a failed answer");
+    assert!(!ChatView::from_page("c", &page(vec![]), false).can_retry());
+}
+
+#[test]
+fn a_message_carries_its_pictures_and_its_text_for_the_transcript() {
+    use pim_client::transcript::{ImageSource, Item, build_transcript};
+    let page = page(vec![
+        json!({ "id": "1", "role": "user", "timestamp": 1, "parts": [
+            { "type": "text", "text": "look" },
+            { "type": "image", "mimeType": "image/png", "url": "/api/images/abc" },
+            { "type": "image", "mimeType": "image/jpeg", "data": "AAAA" },
+            { "type": "image" } ] }),
+        message("2", "assistant", "Here **it** is."),
+    ]);
+    let items = build_transcript(&page.messages, None, &[], false);
+    let Item::User { images, sources, .. } = &items[0] else { panic!("{items:?}") };
+    assert_eq!(*images, 3, "every picture is counted");
+    assert_eq!(
+        sources,
+        &vec![ImageSource::Url("/api/images/abc".into()), ImageSource::Inline { mime: "image/jpeg".into(), data: "AAAA".into() }],
+        "the ones that can be drawn are kept"
+    );
+    let Item::Assistant { text, .. } = &items[1] else { panic!("{items:?}") };
+    assert_eq!(text, "Here **it** is.", "the reply as it was written, for Copy");
+}

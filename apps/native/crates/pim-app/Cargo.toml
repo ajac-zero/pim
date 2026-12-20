@@ -21,6 +21,9 @@ openui-lang = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
+base64 = "0.22"
+# The pictures a chat and the Files page draw: decoded here, drawn by Rune.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [dev-dependencies]
 tempfile = "3"

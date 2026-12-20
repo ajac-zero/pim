@@ -3,9 +3,12 @@
 mod auth;
 mod canvas;
 mod chat;
+mod coding;
 mod composer;
+mod lists;
 pub mod outpost;
 mod pages;
+mod palette;
 pub mod sidebar;
 
 use rune::{Cx, El, col, row, text};
@@ -28,6 +31,10 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
         Some(line) => body.child(notice(line, &t)),
         None => body,
     };
+    let body = match palette::palette(s, &t).filter(|_| s.phase == Phase::Ready) {
+        Some(overlay) => body.child(overlay),
+        None => body,
+    };
     rune_kit::root(body, layer)
 }
 
@@ -41,8 +48,12 @@ fn notice(line: &str, t: &Tokens) -> El {
 fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, cx: &mut Cx<Pim>, layer: &mut Vec<El>) -> El {
     let main = match s.nav {
         Nav::Chats => chat::chat_pane(s, t, k, layer),
+        Nav::Agents => lists::agents(s, t, k, layer),
+        Nav::Triggers => lists::triggers(s, t),
+        Nav::Memory => lists::memory(s, t),
+        Nav::Notifications => lists::notifications(s, t),
         Nav::Outpost => pages::outposts(s, t),
-        Nav::Coding => pages::coding(s, t),
+        Nav::Coding => coding::coding(s, t, k, layer),
         Nav::Files => pages::files(s, t),
         Nav::Settings => pages::settings(s, t),
     };

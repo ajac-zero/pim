@@ -1,8 +1,9 @@
 # Pim for the desktop
 
 The native Pim app, drawn on the GPU by [Rune](https://github.com/anomalyco/rune) and written in Rust. It signs in to a Pim with an API
-token and does what the web app does for chats: the sidebar, live streaming chats, the canvas beside them, and ` ```ui ` blocks drawn
-natively by [openui-rune](https://github.com/ajac-zero/openui-rune). It is a Cargo workspace of its own, apart from the pnpm
+token and does what the web app does: the sidebar, live streaming chats, the canvas beside them, ` ```ui ` blocks drawn natively by
+[openui-rune](https://github.com/ajac-zero/openui-rune), approvals, coding threads, agents, triggers, memory, notifications and files.
+On a Mac it replaces both the web app and the older `PimOutpost.app`: it is its own Outpost. It is a Cargo workspace of its own, apart from the pnpm
 workspace: nothing here is built or tested by the Node tooling.
 
 | Crate | What it is |
@@ -10,7 +11,8 @@ workspace: nothing here is built or tested by the Node tooling.
 | `crates/pim-client` | A client of Pim with no UI in it: the REST API, the Live protocol, credentials, the transcript rules. |
 | `crates/pim-outpost` | The Outpost in pure Rust: what lets your agents use this computer. Connects out to Pim, answers its calls, no Node and no Swift. |
 | `crates/pim-app` | The window: Tokyo Night themes, sidebar, chat, canvas, settings, and this computer's Outpost. Binary `pim`. |
-| `scripts/build-macos-app.sh` | Builds `dist/Pim.app`. |
+| `assets/` | The app icon (`pim-icon.svg`, and its 1024-point `pim-icon.png`, which the build turns into `Pim.icns`). |
+| `scripts/build-macos-app.sh` | Builds `dist/Pim.app`, with its icon. |
 | `scripts/check-macos-ffi.sh` | Type-checks and lints pim-outpost's macOS code for `aarch64-apple-darwin` from any machine. |
 
 ## Run it
@@ -29,7 +31,11 @@ shown once). The token is kept in the macOS Keychain (service `dev.pim.native`),
 (`~/.config/pim`, `PIM_CONFIG_DIR` to change it) elsewhere. The app checks a token with `GET /api/account` before keeping it:
 `/auth/session` only describes a browser's cookie session, so it says "signed out" for a token.
 
-Shortcuts: ⌘N (Ctrl+N) new chat, ⌘K search, ⌘, settings, ⌘B sidebar.
+Shortcuts: ⌘N (Ctrl+N) new chat, ⌘K the command palette, ⌘F search chats, ⌘, settings, ⌘B sidebar.
+
+**The command palette** (⌘K) searches chats, agents, pages, and the Outpost's actions (Pause or Resume, Stop Active Task, Reconnect, Open) as
+you type, by what you typed or by its letters in order. Up and Down move, Enter runs, Escape closes. It also starts a new chat and
+switches the theme.
 
 ## Checks
 
@@ -117,8 +123,39 @@ running; a force-quit cannot, and each command then ends at its own timeout.
 On Linux the desktop capabilities are `unsupported` (there is no per-app permission to ask for and no desktop this Outpost drives), and
 everything else works. `terminal` and `apps` are `unsupported` on every platform for now.
 
+## What each page does
+
+| Page | What it does |
+| --- | --- |
+| Chats | Streaming replies with their work folded, ` ```ui ` blocks, ` ```cards ` and ` ```gallery ` blocks (a title, meta, text, a picture, and an Open button for an `https` link), pictures sent with a message, Copy on every reply and code block, **Try again** after a failed answer, queued messages with **Send now** and **Cancel**, and each chat's tags in its row, with tag chips above the list that filter it. A tool call waiting for a decision is a card in its chat with **Approve**, **Deny** and **Always approve** (a connected service's own choices are buttons), and the sidebar says how many wait. |
+| Agents | The agents, to edit (name, role, instructions, model) or make. |
+| Triggers | Triggers and schedules with their state, health and next run; Pause, Resume and Delete (each change names the revision you saw, as the web app does); the recent runs of one, each opening its chat. Where a Pim has triggers off the page says so. |
+| Memory | The memories, by scope, with a search that asks Pim once typing pauses. The search is sent as the text typed, not as a pattern. |
+| Notifications | What Pim told you, with an unread count in the sidebar, **Mark read** and **Mark all read**; a press opens the chat. |
+| Outpost | This computer as an Outpost (below), and your other computers. |
+| Coding | The threads; open one for its state, branch and pull request, what it changed (files, lines added and removed), its checks and what it said; steer it (optionally interrupting first), stop it, or start a new one (repository, harness, model, task). |
+| Files | Browse, search by name, make a file or a folder, delete (asked first); a picture (PNG, JPEG, WebP, GIF) is drawn, other files open as text. Pim keeps files, not folders, so a new folder holds an empty `.keep` file, which the lists hide. |
+| Settings | Theme, **Keep Outpost running when window closes**, **Desktop notifications**, the account and the shortcuts. |
+
+Pictures are fetched and decoded off the UI thread, scaled down to 2048 points on the long side, and only from this Pim: an address in a reply that is
+elsewhere is never loaded.
+
+## On a Mac
+
+Closing the window **leaves a connected Outpost running** (the app hides, and the Dock icon brings the window back) while **Keep Outpost running when
+window closes** is on, which it is by default. It quits when the Outpost is not connected, is paused or not paired, or that setting is off. **Quit** (⌘Q) always
+quits, and the Outpost disconnects from Pim first.
+
+While the window is not in front the app posts a desktop notification for a new reply ("Ada has a new reply") and for an approval that waits
+("An agent needs your approval"). The text is only ever who and what kind, never what was said or what the tool call is for; **Desktop
+notifications** in Settings mutes them. They are posted by `osascript` (`notify-send` on Linux) with the text passed as arguments, never inside a script, and
+nothing waits for it.
+
+`scripts/build-macos-app.sh` makes `Pim.icns` from `assets/pim-icon.png` with `sips` and `iconutil` and names it in `Info.plist`; on a machine without them
+it says so and builds the bundle without an icon.
+
 ## Not yet
 
-Images and attachments in replies and the composer, approvals, message times and hover actions, chat tabs and folders, and the app's icon.
+Attaching images in the composer, message times and hover actions, chat tabs and folders, editing a trigger, and adding or forgetting memories.
 In the Outpost: streaming the desktop (`screen_*`), interactive terminals (`pty_*`), supervised app backends (`app_*`), syncing Pim's
 built-in skills, a managed launcher for `process` triggers, and a list of folders to share beyond the one root.

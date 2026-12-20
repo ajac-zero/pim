@@ -6,6 +6,9 @@
 #   scripts/build-macos-app.sh --binary PATH    use a binary already built, instead of running cargo
 #   scripts/build-macos-app.sh --out DIR        put Pim.app in DIR (default: dist)
 #
+# The icon is assets/pim-icon.png (drawn from assets/pim-icon.svg). On a Mac it becomes Pim.icns with sips and iconutil; where
+# those are missing (any other machine) the bundle is built with no icon and the script says so.
+#
 # Open the result with `open dist/Pim.app`. An ad-hoc signature lets it run on the Mac that built it; Gatekeeper asks
 # first on another Mac (right-click, Open). Signing with a Developer ID and notarizing are separate steps.
 set -euo pipefail
@@ -47,6 +50,28 @@ cp "$binary" "$app/Contents/MacOS/pim"
 chmod 755 "$app/Contents/MacOS/pim"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 
+# Pim.icns: every size macOS asks for, scaled from the 1024-point picture with sips, packed by iconutil.
+icon_key=""
+make_icon() {
+  local source="$root/assets/pim-icon.png" set
+  [[ -f "$source" ]] || { echo "no icon: $source is missing" >&2; return 0; }
+  if ! command -v sips >/dev/null || ! command -v iconutil >/dev/null; then
+    echo "skipping the icon: sips and iconutil exist only on macOS" >&2
+    return 0
+  fi
+  set="$(mktemp -d)/Pim.iconset"
+  mkdir -p "$set"
+  local size
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$source" --out "$set/icon_${size}x${size}.png" >/dev/null
+    sips -z "$((size * 2))" "$((size * 2))" "$source" --out "$set/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$set" -o "$app/Contents/Resources/Pim.icns"
+  rm -rf "$(dirname "$set")"
+  icon_key="  <key>CFBundleIconFile</key><string>Pim</string>"
+}
+make_icon
+
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -54,6 +79,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>pim</string>
+${icon_key}
   <key>CFBundleIdentifier</key><string>dev.pim.native</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Pim</string>
@@ -85,4 +111,4 @@ if [[ "$sign" == 1 ]]; then
 fi
 command -v plutil >/dev/null && plutil -lint "$app/Contents/Info.plist" >/dev/null
 
-echo "Built $app (version $version, build $build$([[ "$sign" == 1 ]] && echo ', ad-hoc signed'))"
+echo "Built $app (version $version, build $build$([[ -n "$icon_key" ]] && echo ', with its icon')$([[ "$sign" == 1 ]] && echo ', ad-hoc signed'))"

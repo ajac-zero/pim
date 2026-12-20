@@ -15,7 +15,11 @@ use pim_client::view::{ChatView, SidebarState};
 use pim_client::{Client, Engine, Error, Event};
 use rune::{AppHandle, TextEdit, Tx};
 
+use crate::hub::{AgentsPage, CodingPage, FilesUi, MemoryPage, TriggersPage};
+use crate::images::ImageCache;
+use crate::notify::Notifier;
 use crate::outpost::OutpostPanel;
+use crate::palette::Palette;
 use crate::prefs::Prefs;
 use crate::theme::{Appearance, Tokens};
 use crate::ui_host::{UiAction, UiHost};
@@ -31,6 +35,10 @@ pub enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
     Chats,
+    Agents,
+    Triggers,
+    Memory,
+    Notifications,
     Outpost,
     Coding,
     Files,
@@ -38,11 +46,15 @@ pub enum Nav {
 }
 
 impl Nav {
-    pub const ALL: [Nav; 5] = [Nav::Chats, Nav::Outpost, Nav::Coding, Nav::Files, Nav::Settings];
+    pub const ALL: [Nav; 9] = [Nav::Chats, Nav::Agents, Nav::Triggers, Nav::Memory, Nav::Notifications, Nav::Outpost, Nav::Coding, Nav::Files, Nav::Settings];
 
     pub fn label(self) -> &'static str {
         match self {
             Nav::Chats => "Chats",
+            Nav::Agents => "Agents",
+            Nav::Triggers => "Triggers",
+            Nav::Memory => "Memory",
+            Nav::Notifications => "Notifications",
             Nav::Outpost => "Outpost",
             Nav::Coding => "Coding",
             Nav::Files => "Files",
@@ -66,6 +78,11 @@ pub enum Menu {
     Model,
     Thinking,
     Agent,
+    /// The harness a new coding thread runs on, and the model of a Pi thread.
+    Harness,
+    CodingModel,
+    /// The model of the agent being edited.
+    AgentModel,
 }
 
 /// Something loaded from Pim for a page: not yet, on its way, or here (with the last answer kept while it loads again).
@@ -105,6 +122,8 @@ pub enum FileKind2 {
     Markdown,
     OpenUi,
     Text,
+    /// PNG, JPEG, WebP or GIF: drawn, not read as text.
+    Image,
 }
 
 pub struct OpenFile {
@@ -161,6 +180,8 @@ pub struct Pim {
     pub new_chat_agent: Option<String>,
     pub search: TextEdit,
     pub done_open: bool,
+    /// The sidebar's list of agents to start a chat with is open.
+    pub agents_open: bool,
     pub composer: TextEdit,
     /// Chosen in the composer, applied to the chat with the next message.
     pub pending_model: Option<ModelRef>,
@@ -188,6 +209,28 @@ pub struct Pim {
     pub pending_open: Option<String>,
     /// Settings asked whether to really disconnect.
     pub confirm_sign_out: bool,
+
+    /// Tool calls waiting for a decision, and the ones whose answer is on its way.
+    pub approvals: Loadable<Vec<Approval>>,
+    pub deciding: std::collections::HashSet<String>,
+    /// Every approval seen so far, so a desktop notification is made once for each.
+    pub seen_approvals: std::collections::HashSet<String>,
+    pub notifications: Loadable<Vec<Notification>>,
+    pub agents_page: AgentsPage,
+    pub triggers: TriggersPage,
+    pub memory: MemoryPage,
+    pub coding_ui: CodingPage,
+    pub files_ui: FilesUi,
+    pub images: ImageCache,
+    /// The chat or file whose pictures were last asked for, so frames that change nothing ask for nothing.
+    pub image_scan: (usize, String),
+    pub palette: Option<Palette>,
+    pub tag_filter: Option<String>,
+    /// Whether the window is the one the person is looking at.
+    pub focused: bool,
+    pub notifier: Notifier,
+    /// Text a Copy button asked for, taken by the next frame (which has the `Tx` to copy with).
+    pub pending_copy: Option<String>,
 }
 
 impl HostState for Pim {
@@ -228,6 +271,7 @@ impl Pim {
             new_chat_agent: None,
             search: line(""),
             done_open: false,
+            agents_open: false,
             composer: TextEdit::new(""),
             pending_model: None,
             pending_thinking: None,
@@ -245,6 +289,22 @@ impl Pim {
             now_ms: None,
             pending_open: None,
             confirm_sign_out: false,
+            approvals: Loadable::default(),
+            deciding: Default::default(),
+            seen_approvals: Default::default(),
+            notifications: Loadable::default(),
+            agents_page: AgentsPage::default(),
+            triggers: TriggersPage::default(),
+            memory: MemoryPage::default(),
+            coding_ui: CodingPage::default(),
+            files_ui: FilesUi::default(),
+            images: ImageCache::default(),
+            image_scan: (0, String::new()),
+            palette: None,
+            tag_filter: None,
+            focused: true,
+            notifier: std::sync::Arc::new(|_, _| {}),
+            pending_copy: None,
         }
     }
 
@@ -295,6 +355,8 @@ impl Pim {
             self.refresh_account();
         }
         self.refresh_agents_and_models();
+        self.load_approvals();
+        self.load_notifications();
     }
 
     /// Starts following Pim with this client.
@@ -354,7 +416,7 @@ impl Pim {
         self.run(|c| c.account(), |s, account, _| s.account = Some(account));
     }
 
-    fn refresh_agents_and_models(&self) {
+    pub fn refresh_agents_and_models(&self) {
         self.run(
             |c| c.agents(),
             |s, agents, _| {
@@ -432,6 +494,18 @@ impl Pim {
         self.models.clear();
         self.outposts = Loadable::default();
         self.coding = Loadable::default();
+        self.approvals = Loadable::default();
+        self.seen_approvals.clear();
+        self.deciding.clear();
+        self.notifications = Loadable::default();
+        self.triggers = TriggersPage::default();
+        self.memory = MemoryPage::default();
+        self.coding_ui = CodingPage::default();
+        self.files_ui = FilesUi::default();
+        self.agents_page = AgentsPage::default();
+        self.images = ImageCache::default();
+        self.palette = None;
+        self.tag_filter = None;
         self.canvas.file = None;
         self.canvas.entries = Loadable::default();
         self.ui = UiHost::new();
@@ -450,16 +524,28 @@ impl Pim {
             match event {
                 Event::Status(s) => self.status = s,
                 Event::Connection(up) => self.socket_up = up,
-                Event::Sidebar(s) => self.sidebar = s,
+                Event::Sidebar(s) => {
+                    self.alert_new_replies(&s);
+                    self.sidebar = s;
+                }
                 Event::Chat(c) => {
                     if matches!(&self.target, Target::Chat(id) if *id == c.id) {
                         self.chat = Some(c);
                         self.sync_ui_blocks();
                     }
                 }
-                Event::Notice { kind, .. } => {
+                Event::Notice { kind, data } => {
                     if kind == "coding" && self.nav == Nav::Coding {
                         self.load_coding();
+                        if self.coding_ui.selected.is_some() {
+                            self.reload_thread();
+                        }
+                    }
+                    if kind == "approval" {
+                        self.approval_arrived(&data);
+                    }
+                    if kind == "notification" {
+                        self.load_notifications();
                     }
                     if kind == "file_changed" || kind == "file_resync" {
                         self.load_files();
@@ -519,6 +605,10 @@ impl Pim {
         self.nav = nav;
         self.menu = None;
         match nav {
+            Nav::Agents => self.refresh_agents_and_models(),
+            Nav::Triggers => self.load_triggers(),
+            Nav::Memory => self.load_memory(),
+            Nav::Notifications => self.load_notifications(),
             Nav::Outpost => self.load_outposts(),
             Nav::Coding => self.load_coding(),
             Nav::Files => {
@@ -733,7 +823,9 @@ impl Pim {
     }
 
     pub fn open_file(&mut self, path: &str) {
-        let kind = if path.ends_with(".openui") {
+        let kind = if crate::images::is_image_path(path) {
+            FileKind2::Image
+        } else if path.ends_with(".openui") {
             FileKind2::OpenUi
         } else if path.ends_with(".md") || path.ends_with(".markdown") {
             FileKind2::Markdown
@@ -752,6 +844,14 @@ impl Pim {
             editing: false,
             error: None,
         });
+        if kind == FileKind2::Image {
+            // A picture is drawn, not read as text.
+            if let Some(file) = self.canvas.file.as_mut() {
+                file.loading = false;
+            }
+            self.request_image(path);
+            return;
+        }
         let target = path.to_string();
         self.run_with(
             {
@@ -860,6 +960,73 @@ impl Pim {
                 }
             },
         );
+    }
+
+    // ---- desktop notifications ----
+
+    /// A notification, when the person wants them and is not looking at the window.
+    pub fn alert(&self, title: &str, body: &str) {
+        if self.prefs.notifications && !self.focused {
+            (self.notifier)(title, body);
+        }
+    }
+
+    /// A chat that has a new answer for the person: one that was read before, or that is new to the list.
+    pub(crate) fn alert_new_replies(&self, new: &SidebarState) {
+        if self.sidebar.sessions.is_empty() {
+            return;
+        }
+        for chat in new.sessions.iter().filter(|c| c.unread && !c.done) {
+            if self.sidebar.session(&chat.id).is_some_and(|before| before.unread) {
+                continue;
+            }
+            let who = chat.agent.as_ref().map(|a| a.name.as_str()).unwrap_or("Pim");
+            self.alert(who, "has a new reply");
+        }
+    }
+
+    /// An approval Live announced: the list is read again, and a new one that waits is told about once.
+    pub(crate) fn approval_arrived(&mut self, data: &serde_json::Value) {
+        self.load_approvals();
+        let Some(approval) = data.get("approval").or(Some(data)).and_then(|v| serde_json::from_value::<Approval>(v.clone()).ok()) else { return };
+        if approval.is_pending() && self.seen_approvals.insert(approval.id.clone()) {
+            self.alert("Pim", "An agent needs your approval");
+        }
+    }
+
+    /// Whether closing the window leaves the app running: on a Mac, while this computer is connected as an Outpost and the
+    /// person did not turn that off. Elsewhere closing the window ends the app.
+    pub fn keeps_running(&self, macos: bool) -> bool {
+        use pim_outpost::outpost::LinkState;
+        macos
+            && self.prefs.keep_outpost_running
+            && self.outpost.snap.as_ref().is_some_and(|snap| {
+                snap.paired.is_some() && !snap.paused && matches!(snap.link, LinkState::Online | LinkState::Connecting | LinkState::Reconnecting { .. })
+            })
+    }
+
+    /// The window was closed: end the app unless it keeps this computer's Outpost up.
+    pub fn window_closed(&mut self, tx: &mut Tx) {
+        if !self.keeps_running(cfg!(target_os = "macos")) {
+            tx.quit();
+        }
+    }
+
+    /// The app is quitting for good: the Outpost says goodbye to Pim first.
+    pub fn shutdown_outpost(&mut self) {
+        if let Some(engine) = self.outpost.engine.take() {
+            engine.shutdown();
+        }
+    }
+
+    pub fn set_keep_outpost_running(&mut self, on: bool) {
+        self.prefs.keep_outpost_running = on;
+        self.save_prefs();
+    }
+
+    pub fn set_notifications(&mut self, on: bool) {
+        self.prefs.notifications = on;
+        self.save_prefs();
     }
 
     // ---- window ----

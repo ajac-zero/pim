@@ -15,6 +15,7 @@ use crate::state::{Nav, Phase, Pim, Target};
 use crate::theme::Appearance;
 
 mod outpost;
+mod pages;
 
 const TOKEN: &str = "pim_good";
 const SERVER: &str = "https://pim.test";
@@ -24,15 +25,21 @@ struct Fake {
     log: Mutex<Vec<HttpRequest>>,
     /// Paths whose answer is replaced, newest first: (method, path prefix, status, body).
     overrides: Mutex<Vec<(&'static str, String, u16, Value)>>,
+    /// Paths answered with raw bytes (a picture), newest first.
+    bytes: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl Fake {
     fn new() -> Arc<Fake> {
-        Arc::new(Fake { log: Mutex::default(), overrides: Mutex::default() })
+        Arc::new(Fake { log: Mutex::default(), overrides: Mutex::default(), bytes: Mutex::default() })
     }
 
     fn answer(&self, method: &'static str, prefix: &str, status: u16, body: Value) {
         self.overrides.lock().unwrap().insert(0, (method, prefix.to_string(), status, body));
+    }
+
+    fn answer_bytes(&self, prefix: &str, bytes: Vec<u8>) {
+        self.bytes.lock().unwrap().insert(0, (prefix.to_string(), bytes));
     }
 
     fn requests(&self) -> Vec<(String, String, Option<Value>)> {
@@ -61,11 +68,19 @@ impl Transport for Fake {
         if request.header("authorization") != Some(&format!("Bearer {TOKEN}")) {
             return Ok(HttpResponse::json(401, &json!({ "error": "unauthorized" })));
         }
+        if let Some((_, bytes)) = self.bytes.lock().unwrap().iter().find(|(p, _)| path.starts_with(p.as_str())) {
+            return Ok(HttpResponse { status: 200, headers: vec![("content-type".into(), "image/png".into())], body: bytes.clone() });
+        }
         if let Some((_, _, status, body)) = self.overrides.lock().unwrap().iter().find(|(m, p, _, _)| *m == method && path.starts_with(p.as_str())) {
             return Ok(HttpResponse::json(*status, body));
         }
         let ok = |v: Value| Ok(HttpResponse::json(200, &v));
         match (method, path.split('?').next().unwrap_or("")) {
+            ("GET", "/api/approvals") => ok(json!({ "approvals": [] })),
+            ("GET", "/api/notifications") => ok(json!({ "notifications": [] })),
+            ("GET", "/api/triggers") => ok(json!({ "triggers": [], "nextCursor": null })),
+            ("GET", "/api/memory") => ok(json!({ "count": 0, "scopes": [] })),
+            ("GET", "/api/memory/log") => ok(json!({ "entries": [] })),
             ("GET", "/api/account") => ok(json!({ "username": "ada", "ownerId": "o_1", "role": "admin" })),
             ("GET", "/api/agents") => ok(json!({ "agents": [
                 { "id": "ag1", "name": "Ada", "role": "Researcher", "default": true, "color": "teal", "model": null },
@@ -285,7 +300,12 @@ fn a_saved_token_signs_in_at_launch_and_a_refused_one_returns_to_the_screen() {
 #[test]
 fn the_sidebar_lists_agents_active_chats_and_a_done_section_that_opens() {
     let mut h = Harness::boot(scenes::signed_in);
-    assert!(h.has("nav-Chats") && h.has("nav-Outpost") && h.has("nav-Coding") && h.has("nav-Files") && h.has("nav-Settings"));
+    for page in ["Chats", "Agents", "Triggers", "Memory", "Notifications", "Outpost", "Coding", "Files"] {
+        assert!(h.has(&format!("nav-{page}")), "no {page}");
+    }
+    assert!(!h.has("nav-Settings") && h.has("footer-settings"), "Settings is the gear in the footer");
+    assert!(!h.has("agent-ag1"), "the agents to start a chat with are folded away");
+    h.click("agents-section");
     assert!(h.has("agent-ag1") && h.has("agent-ag2") && h.has("agent-ag3"));
     assert!(h.has("chat-c1") && h.has("chat-c4"), "an untitled chat is listed too");
     assert!(!h.has("chat-c5"), "a Done chat is folded away");
@@ -432,8 +452,8 @@ fn shortcuts_start_a_chat_search_open_settings_and_fold_the_sidebar() {
     h.chord('b');
     assert!(!h.rt.state.sidebar_open && !h.has("sidebar"));
     assert!(h.has("show-sidebar"), "a button at the top brings it back");
-    // Search shows a hidden sidebar and focuses the field.
-    h.chord('k');
+    // Chat search shows a hidden sidebar and focuses the field.
+    h.chord('f');
     assert!(h.rt.state.sidebar_open && h.has("search"));
     assert_eq!(h.rt.presented_focus_key(), Some("search"));
     h.chord('b');

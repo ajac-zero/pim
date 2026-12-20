@@ -1,9 +1,10 @@
 //! The full-pane pages: Outpost, Coding, Files and Settings.
 
 use pim_client::live::LiveStatus;
-use pim_client::model::{CodingThread, FileKind, Outpost};
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
+use pim_client::model::{FileKind, Outpost};
+use rune::{El, ScrollSpec, col, el, row, spacer, text, text_input};
 
+use crate::hub::Creating;
 use crate::state::{Loadable, Pim};
 use crate::theme::{Appearance, Tokens};
 use crate::view::outpost;
@@ -11,7 +12,7 @@ use crate::view::sidebar::shortcut;
 use crate::widgets::*;
 
 /// A page's frame: a thin header, then content in a readable column.
-fn page(s: &Pim, t: &Tokens, title: &str, trailing: Option<El>, body: El) -> El {
+pub(super) fn page(s: &Pim, t: &Tokens, title: &str, trailing: Option<El>, body: El) -> El {
     let mut bar = row().w_full().h(52.0).px(20.0).gap(10.0).center_y();
     if !s.sidebar_open {
         bar = bar.child(icon_button("show-sidebar", &SIDEBAR, "Show sidebar", t, |s| s.toggle_sidebar()));
@@ -31,11 +32,11 @@ fn page(s: &Pim, t: &Tokens, title: &str, trailing: Option<El>, body: El) -> El 
     )
 }
 
-fn row_card(t: &Tokens) -> El {
+pub(super) fn row_card(t: &Tokens) -> El {
     row().w_full().px(16.0).py(12.0).radius(12.0).gap(12.0).center_y().fill(t.muted)
 }
 
-fn note(loadable_error: &Option<String>, t: &Tokens) -> El {
+pub(super) fn note(loadable_error: &Option<String>, t: &Tokens) -> El {
     match loadable_error {
         Some(e) => text(e.clone()).font(font(META, 400.0)).color(t.destructive).wrap(),
         None => el().size(0.0, 0.0),
@@ -89,93 +90,138 @@ fn outpost_row(o: &Outpost, now: i64, t: &Tokens) -> El {
     )
 }
 
-pub fn coding(s: &Pim, t: &Tokens) -> El {
-    let refresh = ghost("coding-refresh", "Refresh", t, |s| s.load_coding());
-    let mut body = col().w_full().gap(10.0).child(note(&s.coding.error, t));
-    match &s.coding {
-        Loadable { data: None, loading: true, .. } => body = body.child(meta("Loading…", t.muted_foreground)),
-        Loadable { data: Some(list), .. } if list.is_empty() => body = body.child(meta("No coding threads yet", t.muted_foreground)),
-        Loadable { data: Some(list), .. } => {
-            for thread in list {
-                body = body.child(thread_row(thread, t));
-            }
-        }
-        _ => {}
-    }
-    page(s, t, "Coding", Some(refresh), body)
-}
-
-fn thread_row(c: &CodingThread, t: &Tokens) -> El {
-    let working = matches!(c.state.as_str(), "running" | "starting" | "queued");
-    row_card(t)
-        .key(format!("thread-{}", c.id))
-        .child(dot(
-            8.0,
-            if c.unread {
-                t.link
-            } else if working {
-                t.success
-            } else {
-                t.muted_foreground
-            },
-        ))
-        .child(
-            col().grow(1.0).min_w(0.0).gap(2.0).child(text(c.task.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink()).child(
-                meta(&format!("{} · {} · {}", c.repo_name(), if c.branch.is_empty() { "no branch" } else { &c.branch }, c.state), t.muted_foreground)
-                    .truncate()
-                    .shrink(),
-            ),
-        )
-        .child(match &c.harness {
-            Some(h) => tag(h, t),
-            None => el().size(0.0, 0.0),
-        })
-}
-
-/// The folder being browsed: its path, its entries, and what to do on a press.
+/// The folder being browsed: what to do with it (search, make a file or a folder), its path, its entries, and what to do
+/// on a press. With a search typed it lists what the search found instead.
 pub fn file_list(s: &Pim, t: &Tokens) -> El {
     let dir = &s.canvas.dir;
-    let mut list = col().w_full().gap(2.0);
+    let searching = !s.files_ui.search.text.trim().is_empty();
+    let mut list = col().w_full().gap(2.0).child(file_tools(s, t));
     let mut crumbs = row().w_full().h(30.0).gap(4.0).center_y().child(text(dir.clone()).font(font(META, 400.0)).color(t.muted_foreground).truncate().shrink());
     if dir != pim_client::model::FILES_ROOT {
         let parent =
             dir.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/workspace".to_string() } else { p.to_string() }).unwrap_or_else(|| "/workspace".into());
         crumbs = crumbs.child(spacer()).child(ghost("files-up", "Up", t, move |s| s.open_dir(&parent)));
     }
-    list = list.child(crumbs).child(note(&s.canvas.entries.error, t));
+    list = list.child(crumbs);
+    if searching {
+        let results = &s.files_ui.results;
+        list = list.child(note(&results.error, t));
+        match results {
+            Loadable { data: None, error: None, .. } => list = list.child(meta("Searching…", t.muted_foreground)),
+            Loadable { data: Some(found), .. } if found.is_empty() => list = list.child(meta("Nothing found", t.muted_foreground)),
+            Loadable { data: Some(found), .. } => {
+                for entry in found {
+                    list = list.child(file_row(s, entry, t, true));
+                }
+            }
+            _ => {}
+        }
+        return list;
+    }
+    list = list.child(note(&s.canvas.entries.error, t));
     match &s.canvas.entries {
         Loadable { data: None, loading: true, .. } => list = list.child(meta("Loading…", t.muted_foreground)),
-        Loadable { data: Some(entries), .. } if entries.is_empty() => list = list.child(meta("No files here", t.muted_foreground)),
+        Loadable { data: Some(entries), .. } if entries.iter().all(|e| e.name == pim_client::api::KEEP_FILE) => {
+            list = list.child(meta("No files here", t.muted_foreground))
+        }
         Loadable { data: Some(entries), .. } => {
-            let mut sorted: Vec<_> = entries.iter().collect();
+            let mut sorted: Vec<_> = entries.iter().filter(|e| e.name != pim_client::api::KEEP_FILE).collect();
             sorted.sort_by(|a, b| (a.kind == FileKind::File).cmp(&(b.kind == FileKind::File)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
             for entry in sorted {
-                let path = entry.path.clone();
-                let is_dir = entry.kind == FileKind::Directory;
-                list = list.child(
-                    row()
-                        .key(format!("file-{}", entry.path))
-                        .w_full()
-                        .h(36.0)
-                        .px(10.0)
-                        .radius(12.0)
-                        .gap(10.0)
-                        .center_y()
-                        .role("button")
-                        .label(entry.name.clone())
-                        .focusable(true)
-                        .hover_fill(t.muted)
-                        .child(icon_el(if is_dir { &FOLDER } else { &FILE }, 16.0, t.muted_foreground))
-                        .child(text(entry.name.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink())
-                        .child(spacer())
-                        .child(if is_dir { el().size(0.0, 0.0) } else { meta(&human_size(entry.size), t.muted_foreground) })
-                        .on_press(move |s: &mut Pim| if is_dir { s.open_dir(&path) } else { s.open_file(&path) }),
-                );
+                list = list.child(file_row(s, entry, t, false));
             }
         }
         _ => {}
     }
     list
+}
+
+/// Search, and the two ways to make something new; a name field while one is being made.
+fn file_tools(s: &Pim, t: &Tokens) -> El {
+    let search = text_input(&s.files_ui.search, font(BODY, 400.0))
+        .key("files-search")
+        .label("Search files")
+        .placeholder("Search files", t.muted_foreground)
+        .color(t.foreground)
+        .grow(1.0)
+        .on_edit(|s: &mut Pim| &mut s.files_ui.search);
+    let mut tools =
+        col().w_full().gap(6.0).pb(4.0).child(
+            row().w_full().h(34.0).px(10.0).radius(12.0).gap(8.0).center_y().fill(t.muted).child(icon_el(&SEARCH, 14.0, t.muted_foreground)).child(search),
+        );
+    match s.files_ui.creating {
+        None => {
+            tools = tools.child(row().w_full().gap(6.0).child(pill("files-new-file", "New file", t, |s| s.begin_create(Creating::File))).child(pill(
+                "files-new-folder",
+                "New folder",
+                t,
+                |s| s.begin_create(Creating::Folder),
+            )))
+        }
+        Some(what) => {
+            let name = text_input(&s.files_ui.name, font(BODY, 400.0))
+                .key("files-name")
+                .label(if what == Creating::File { "File name" } else { "Folder name" })
+                .placeholder(if what == Creating::File { "notes.md" } else { "Folder name" }, t.muted_foreground)
+                .color(t.foreground)
+                .grow(1.0)
+                .on_edit(|s: &mut Pim| &mut s.files_ui.name)
+                .on_submit(|s: &mut Pim, _| s.finish_create());
+            tools = tools.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(row().grow(1.0).h(34.0).px(10.0).radius(12.0).center_y().border(1.0, t.input).child(name))
+                    .child(pill("files-create", "Create", t, |s| s.finish_create()))
+                    .child(pill("files-create-cancel", "Cancel", t, |s| s.files_ui.creating = None)),
+            );
+        }
+    }
+    tools
+}
+
+fn file_row(s: &Pim, entry: &pim_client::model::FileEntry, t: &Tokens, show_path: bool) -> El {
+    let path = entry.path.clone();
+    let is_dir = entry.kind == FileKind::Directory;
+    let confirming = s.files_ui.confirm_delete.as_deref() == Some(entry.path.as_str());
+    let mut sub = col().grow(1.0).min_w(0.0).child(text(entry.name.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink());
+    if show_path {
+        sub = sub.child(meta(&entry.path, t.muted_foreground).truncate().shrink());
+    }
+    let open = row()
+        .key(format!("file-{}", entry.path))
+        .grow(1.0)
+        .min_w(0.0)
+        .h(if show_path { 44.0 } else { 36.0 })
+        .px(10.0)
+        .radius(12.0)
+        .gap(10.0)
+        .center_y()
+        .role("button")
+        .label(entry.name.clone())
+        .focusable(true)
+        .hover_fill(t.muted)
+        .child(icon_el(if is_dir { &FOLDER } else { &FILE }, 16.0, t.muted_foreground))
+        .child(sub)
+        .child(if is_dir { el().size(0.0, 0.0) } else { meta(&human_size(entry.size), t.muted_foreground) })
+        .on_press({
+            let path = path.clone();
+            move |s: &mut Pim| if is_dir { s.open_dir(&path) } else { s.open_file(&path) }
+        });
+    let actions: El = if confirming {
+        let delete = path.clone();
+        row().gap(4.0).child(ghost(&format!("file-delete-cancel-{path}"), "Keep", t, |s| s.files_ui.confirm_delete = None)).child(ghost(
+            &format!("file-delete-confirm-{path}"),
+            "Delete",
+            t,
+            move |s| s.delete_path(&delete),
+        ))
+    } else {
+        let ask = path.clone();
+        icon_button(&format!("file-delete-{path}"), &CLOSE, &format!("Delete {}", entry.name), t, move |s| s.files_ui.confirm_delete = Some(ask.clone()))
+    };
+    row().w_full().gap(4.0).center_y().child(open).child(actions)
 }
 
 fn human_size(bytes: u64) -> String {
@@ -277,13 +323,48 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
             setting_row("Disconnect this Mac", signout, t),
         ],
     );
+    let toggle = |key: &str, label: &str, on: bool, f: fn(&mut Pim)| {
+        row()
+            .key(key.to_string())
+            .h(32.0)
+            .px(14.0)
+            .radius(16.0)
+            .center()
+            .role("switch")
+            .label(label.to_string())
+            .checked(on)
+            .focusable(true)
+            .fill(if on { t.secondary } else { rune::Color::TRANSPARENT })
+            .border(1.0, if on { t.input } else { t.border })
+            .hover_fill(t.muted)
+            .child(text(crate::hub::on_off(on).to_string()).font(font(META, 500.0)).color(if on { t.foreground } else { t.muted_foreground }))
+            .on_press(move |s: &mut Pim| f(s))
+    };
+    let desktop = card(
+        "Desktop",
+        t,
+        vec![
+            setting_row(
+                "Keep Outpost running when window closes",
+                toggle("setting-keep-outpost", "Keep Outpost running when window closes", s.prefs.keep_outpost_running, |s| {
+                    s.set_keep_outpost_running(!s.prefs.keep_outpost_running)
+                }),
+                t,
+            ),
+            setting_row(
+                "Desktop notifications",
+                toggle("setting-notifications", "Desktop notifications", s.prefs.notifications, |s| s.set_notifications(!s.prefs.notifications)),
+                t,
+            ),
+        ],
+    );
     let keys = card(
         "Keyboard shortcuts",
         t,
-        [("New chat", "N"), ("Search chats", "K"), ("Settings", ","), ("Hide or show the sidebar", "B")]
+        [("New chat", "N"), ("Command palette", "K"), ("Search chats", "F"), ("Settings", ","), ("Hide or show the sidebar", "B")]
             .iter()
             .map(|(what, key)| setting_row(what, meta(&shortcut(key), t.muted_foreground), t))
             .collect(),
     );
-    page(s, t, "Settings", None, col().w_full().gap(16.0).child(appearance).child(account).child(keys))
+    page(s, t, "Settings", None, col().w_full().gap(16.0).child(appearance).child(desktop).child(account).child(keys))
 }

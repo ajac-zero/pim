@@ -1,9 +1,11 @@
 //! The center pane for chats: a thin header, the transcript, and the composer.
 
-use pim_client::transcript::{Block, FenceKind, Item, Step, StepStatus, build_transcript, reply_items, ui_block_ids};
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
+use pim_client::model::Approval;
+use pim_client::transcript::{Block, FenceKind, ImageSource, Item, Step, StepStatus, build_transcript, reply_items, ui_block_ids};
+use rune::{El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle, Spinner};
 
+use crate::images::{Slot, fit, inline_key};
 use crate::state::{Menu, Pim, Target, ui_key};
 use crate::theme::Tokens;
 use crate::view::composer;
@@ -57,6 +59,13 @@ fn header(s: &Pim, t: &Tokens) -> El {
         .child(agent_tile(&agent_name, color, 26.0, t))
         .child(text(title).font(font(BODY, 500.0)).color(t.foreground).truncate().shrink())
         .child(tag(&agent_name, t));
+    if let Target::Chat(id) = &s.target
+        && let Some(chat) = s.session(id)
+    {
+        for name in chat.tags.iter().take(3) {
+            bar = bar.child(tag(&format!("#{name}"), t));
+        }
+    }
     bar = bar.child(spacer());
     // With the canvas beside it the pane is narrow: the composer's pickers say the same.
     if !summary.is_empty() && !s.canvas_open {
@@ -107,6 +116,19 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     for item in &items {
         column = column.child(item_el(s, item, t, k, &style, layer));
     }
+    if let Target::Chat(id) = &s.target {
+        for approval in s.approvals_for(id) {
+            column = column.child(approval_card(s, approval, t));
+        }
+    }
+    if chat.can_retry() {
+        column = column.child(row().w_full().gap(8.0).center_y().child(meta("The model could not answer this time.", t.muted_foreground)).child(pill(
+            "retry",
+            "Try again",
+            t,
+            |s| s.retry_chat(),
+        )));
+    }
     if chat.running()
         && !matches!(items.last(), Some(Item::Activity { running: true, .. }))
         && !matches!(items.last(), Some(Item::Assistant { streaming: true, .. }))
@@ -133,22 +155,40 @@ pub fn markdown_style(t: &Tokens, k: &Kit) -> MarkdownStyle {
 
 fn item_el(s: &Pim, item: &Item, t: &Tokens, k: &Kit, style: &MarkdownStyle, layer: &mut Vec<El>) -> El {
     match item {
-        Item::User { id, text: body, images, .. } => {
+        Item::User { id, text: body, images, sources, .. } => {
             let mut bubble = col().key(format!("user-{id}")).max_w(520.0).px(16.0).py(10.0).radius(18.0).gap(6.0).fill(t.bubble);
-            bubble = bubble.child(text(body.clone()).font(font(BODY, 400.0)).color(t.bubble_foreground).wrap().selectable(true));
-            if *images > 0 {
-                bubble = bubble.child(meta(&format!("{images} image{}", if *images == 1 { "" } else { "s" }), t.muted_foreground));
+            if !body.trim().is_empty() {
+                bubble = bubble.child(text(body.clone()).font(font(BODY, 400.0)).color(t.bubble_foreground).wrap().selectable(true));
+            }
+            for (n, source) in sources.iter().enumerate() {
+                let key = match source {
+                    ImageSource::Url(url) => url.clone(),
+                    ImageSource::Inline { .. } => inline_key(id, n),
+                };
+                bubble = bubble.child(image_el(s, &key, format!("user-image-{id}-{n}"), 360.0, 280.0, t));
+            }
+            // A picture the message names but does not carry is only counted.
+            if *images > sources.len() {
+                let hidden = *images - sources.len();
+                bubble = bubble.child(meta(&format!("{hidden} image{}", if hidden == 1 { "" } else { "s" }), t.muted_foreground));
             }
             row().w_full().justify_end().child(bubble)
         }
         Item::System { id, text: line } => row().key(format!("system-{id}")).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
-        Item::Queued { id, text: line } => row()
-            .key(format!("queued-{id}"))
-            .w_full()
-            .justify_end()
-            .child(meta(&format!("Queued: {}", pim_client::transcript::truncate(line, 80)), t.muted_foreground)),
+        Item::Queued { id, text: line } => {
+            let (steer, cancel) = (*id, *id);
+            row()
+                .key(format!("queued-{id}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_end()
+                .child(meta(&format!("Queued: {}", pim_client::transcript::truncate(line, 80)), t.muted_foreground))
+                .child(ghost(&format!("queued-steer-{id}"), "Send now", t, move |s| s.steer_queued(steer)))
+                .child(ghost(&format!("queued-cancel-{id}"), "Cancel", t, move |s| s.cancel_queued(cancel)))
+        }
         Item::Activity { id, steps, running, seconds } => activity(s, id, steps, *running, *seconds, t, k),
-        Item::Assistant { id, blocks, error, streaming, .. } => {
+        Item::Assistant { id, text: whole, blocks, error, streaming, .. } => {
             let message_id = id.clone();
             let sources: Vec<&str> = blocks
                 .iter()
@@ -167,13 +207,30 @@ fn item_el(s: &Pim, item: &Item, t: &Tokens, k: &Kit, style: &MarkdownStyle, lay
                         ui_block(s, &ui_key(&message_id, &block_id), source, *open, t, k, layer)
                     }
                     Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Gallery | FenceKind::Videos), source, open, .. } => {
-                        cards(source, *open, *kind, n, t)
+                        cards(s, source, *open, *kind, n, t)
                     }
-                    Block::Fence { language, source, .. } => markdown(&format!("```{language}\n{source}\n```"), format!("code-{id}-{n}"), false, t, style),
+                    Block::Fence { language, source, .. } => {
+                        let copied = source.clone();
+                        col()
+                            .key(format!("code-{id}-{n}"))
+                            .w_full()
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_end()
+                                    .child(ghost(&format!("copy-code-{id}-{n}"), "Copy", t, move |s| s.pending_copy = Some(copied.clone()))),
+                            )
+                            .child(markdown(&format!("```{language}\n{source}\n```"), format!("md-code-{id}-{n}"), false, t, style))
+                    }
                 });
             }
             if let Some(error) = error {
                 column = column.child(text(error.clone()).font(font(META, 400.0)).color(t.destructive).wrap());
+            }
+            if !*streaming && !whole.trim().is_empty() {
+                let copied = whole.clone();
+                column = column.child(row().w_full().child(ghost(&format!("copy-msg-{id}"), "Copy", t, move |s| s.pending_copy = Some(copied.clone()))));
             }
             column
         }
@@ -238,31 +295,136 @@ fn activity(s: &Pim, id: &str, steps: &[Step], running: bool, seconds: Option<i6
     column
 }
 
-fn cards(source: &str, open: bool, kind: FenceKind, n: usize, t: &Tokens) -> El {
+/// A picture of the app's own cache: drawn once it is decoded, a quiet box while it loads.
+pub(super) fn image_el(s: &Pim, key: &str, element_key: String, max_w: f32, max_h: f32, t: &Tokens) -> El {
+    match s.images.get(key) {
+        Some(Slot::Ready { pixels, size }) => {
+            let (w, h) = fit(*size, max_w, max_h);
+            el().key(element_key).w(w).h(h).radius(12.0).pixels_fit(pixels, SurfaceFit::Fit)
+        }
+        Some(Slot::Failed) => row().key(element_key).h(28.0).center_y().child(meta("Could not load this image", t.muted_foreground)),
+        _ => row().key(element_key).w(160.0).h(96.0).radius(12.0).fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
+    }
+}
+
+/// A ```cards, ```gallery or ```videos block: a title, a line of meta, some text, a picture, and a button for a link that is safe to open.
+fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, t: &Tokens) -> El {
     let Some(items) = reply_items(source) else {
         // Half an array is not yet cards.
         return row().h(24.0).center_y().child(meta(if open { "Loading…" } else { "Could not read these cards" }, t.muted_foreground));
     };
     let mut list = col().key(format!("cards-{n}")).w_full().gap(8.0);
     for (i, item) in items.iter().enumerate() {
-        let title = item.title.clone().or_else(|| item.caption.clone()).or_else(|| item.image.clone()).or_else(|| item.url.clone()).unwrap_or_default();
-        let detail = item.meta.clone().or_else(|| item.text.clone());
-        let mut card = row().key(format!("card-{n}-{i}")).w_full().px(14.0).py(12.0).radius(18.0).gap(12.0).center_y().fill(t.muted);
-        card = card.child(icon_el(if kind == FenceKind::Cards { &FILE } else { &FOLDER }, 16.0, t.muted_foreground));
-        card = card.child(col().grow(1.0).min_w(0.0).gap(2.0).child(text(title).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink()).child(
-            match detail {
-                Some(d) => meta(&d, t.muted_foreground).truncate().shrink(),
-                None => el().size(0.0, 0.0),
-            },
-        ));
-        if let Some(url) = item.url.clone() {
-            card = card.help(url.clone()).role("link").focusable(true).hover_fill(t.secondary).on_press(move |s: &mut Pim| {
-                s.pending_open = Some(url.clone());
-            });
+        let title = item.title.clone().or_else(|| item.caption.clone());
+        let mut card = col().key(format!("card-{n}-{i}")).w_full().px(14.0).py(12.0).radius(18.0).gap(6.0).fill(t.muted);
+        if let Some(image) = &item.image {
+            card = card.child(image_el(s, image, format!("card-image-{n}-{i}"), 420.0, 300.0, t));
+        }
+        let heading = title.clone().or_else(|| item.url.clone()).or_else(|| item.image.clone()).unwrap_or_default();
+        if !heading.is_empty() {
+            card = card.child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon_el(if kind == FenceKind::Cards { &FILE } else { &FOLDER }, 16.0, t.muted_foreground))
+                    .child(text(heading).key(format!("card-title-{n}-{i}")).font(font(BODY, 500.0)).color(t.foreground).wrap().selectable(true).shrink()),
+            );
+        }
+        if let Some(line) = &item.meta {
+            card = card.child(meta(line, t.muted_foreground).wrap().key(format!("card-meta-{n}-{i}")));
+        }
+        if let Some(body) = &item.text {
+            card = card.child(text(body.clone()).key(format!("card-text-{n}-{i}")).font(font(META, 400.0)).color(t.foreground).wrap().selectable(true));
+        }
+        if let Some(url) = item.url.as_ref().and_then(|u| crate::ui_host::safe_https_url(u)) {
+            let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "link".into());
+            card = card.child(
+                row().child(
+                    row()
+                        .key(format!("card-link-{n}-{i}"))
+                        .h(30.0)
+                        .px(12.0)
+                        .radius(15.0)
+                        .center()
+                        .role("link")
+                        .label(format!("Open {host}"))
+                        .help(url.clone())
+                        .focusable(true)
+                        .fill(t.secondary)
+                        .hover_fill(t.muted)
+                        .child(text(format!("Open {host}")).font(font(META, 500.0)).color(t.link))
+                        .on_press(move |s: &mut Pim| s.pending_open = Some(url.clone())),
+                ),
+            );
         }
         list = list.child(card);
     }
     list
+}
+
+/// A tool call waiting for the person: what it is, who asked, and the buttons that answer it.
+fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
+    let deciding = s.deciding.contains(&a.id);
+    let mut card = col()
+        .key(format!("approval-{}", a.id))
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(8.0)
+        .radius(18.0)
+        .border(1.0, t.agent(Some("amber")).alpha(0.6))
+        .fill(t.muted)
+        .child(row().gap(8.0).center_y().child(icon_el(&WRENCH, 16.0, t.agent(Some("amber")))).child(
+            text(format!("Approve {}?", a.title())).key(format!("approval-title-{}", a.id)).font(font(BODY, 500.0)).color(t.foreground).wrap().shrink(),
+        ));
+    if let Some(who) = a.requester() {
+        card = card.child(meta(&format!("Asked by {who}"), t.muted_foreground));
+    }
+    match &a.elicitation {
+        Some(ask) => card = card.child(text(ask.message.clone()).font(font(META, 400.0)).color(t.foreground).wrap().selectable(true)),
+        None => {
+            let detail = a.detail();
+            if !detail.is_empty() {
+                card = card.child(
+                    text(detail).key(format!("approval-detail-{}", a.id)).font(font(META, 400.0).mono()).color(t.muted_foreground).wrap().selectable(true),
+                );
+            }
+        }
+    }
+    if let Some(reason) = &a.reason {
+        card = card.child(meta(reason, t.muted_foreground).wrap());
+    }
+    let mut buttons = row().w_full().gap(8.0).center_y();
+    match &a.elicitation {
+        Some(ask) if !ask.choices.is_empty() => {
+            for (n, choice) in ask.choices.iter().enumerate() {
+                let (id, value) = (a.id.clone(), choice.value.clone());
+                buttons =
+                    buttons.child(pill(&format!("choice-{}-{n}", a.id), &choice.label, t, move |s| s.decide_approval(&id, true, false, Some(value.clone()))));
+            }
+            let id = a.id.clone();
+            buttons = buttons.child(pill(&format!("deny-{}", a.id), "Deny", t, move |s| s.decide_approval(&id, false, false, None)));
+        }
+        _ => {
+            let (yes, no) = (a.id.clone(), a.id.clone());
+            buttons = buttons
+                .child(
+                    primary(&format!("approve-{}", a.id), if deciding { "Sending…" } else { "Approve" }, t, !deciding, move |s| {
+                        s.decide_approval(&yes, true, false, None)
+                    })
+                    .h(32.0)
+                    .px(16.0),
+                )
+                .child(pill(&format!("deny-{}", a.id), "Deny", t, move |s| s.decide_approval(&no, false, false, None)));
+            if a.tool.is_some() {
+                let id = a.id.clone();
+                buttons = buttons
+                    .child(spacer())
+                    .child(ghost(&format!("approve-always-{}", a.id), "Always approve", t, move |s| s.decide_approval(&id, true, true, None)));
+            }
+        }
+    }
+    card.child(buttons)
 }
 
 /// A ```ui block: live when it is the one in focus, else a card that brings it into focus.

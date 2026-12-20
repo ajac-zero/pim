@@ -53,7 +53,7 @@ fn agent_row(s: &Pim, agent: &Agent, t: &Tokens) -> El {
         .checked(editing)
         .focusable(true)
         .hover_fill(t.secondary)
-        .child(agent_tile(&agent.name, t.agent(agent.color.as_deref()), 30.0, t))
+        .child(agent_avatar(s, Some(agent), &agent.name, 30.0, t))
         .child(
             col()
                 .grow(1.0)
@@ -193,7 +193,7 @@ fn trigger_card(s: &Pim, trigger: &Trigger, t: &Tokens) -> El {
         .checked(selected)
         .focusable(true)
         .hover_fill(t.secondary)
-        .child(icon_el(&CLOCK, 16.0, color))
+        .child(icon_el(LucideIcon::Clock, 16.0, color))
         .child(
             col()
                 .grow(1.0)
@@ -265,10 +265,18 @@ pub fn memory(s: &Pim, t: &Tokens) -> El {
         .grow(1.0)
         .on_edit(|s: &mut Pim| &mut s.memory.search)
         .on_submit(|s: &mut Pim, _| s.load_memory_entries());
-    let mut body = col()
-        .w_full()
-        .gap(10.0)
-        .child(row().w_full().h(40.0).px(12.0).radius(12.0).gap(8.0).center_y().fill(t.muted).child(icon_el(&SEARCH, 14.0, t.muted_foreground)).child(search));
+    let mut body = col().w_full().gap(10.0).child(
+        row()
+            .w_full()
+            .h(40.0)
+            .px(12.0)
+            .radius(12.0)
+            .gap(8.0)
+            .center_y()
+            .fill(t.muted)
+            .child(icon_el(LucideIcon::Search, 14.5, t.muted_foreground))
+            .child(search),
+    );
     if let Some(summary) = &page_state.summary.data {
         let mut chips = row().w_full().gap(6.0);
         for scope in &summary.scopes {
@@ -315,7 +323,7 @@ pub fn memory(s: &Pim, t: &Tokens) -> El {
 }
 
 fn memory_row(entry: &MemoryEntry, t: &Tokens) -> El {
-    row_card(t).key(format!("memory-entry-{}", entry.id_text())).child(icon_el(&BOOK, 16.0, t.muted_foreground)).child(
+    row_card(t).key(format!("memory-entry-{}", entry.id_text())).child(icon_el(LucideIcon::BookOpen, 16.0, t.muted_foreground)).child(
         col()
             .grow(1.0)
             .min_w(0.0)

@@ -58,7 +58,7 @@ pub fn palette(s: &Pim, t: &Tokens) -> Option<El> {
         .key("palette")
         .w(WIDTH)
         .max_w(WIDTH)
-        .child(row().w_full().h(52.0).px(16.0).gap(10.0).center_y().child(icon_el(&SEARCH, 16.0, t.muted_foreground)).child(input))
+        .child(row().w_full().h(52.0).px(16.0).gap(10.0).center_y().child(icon_el(LucideIcon::Search, 16.0, t.muted_foreground)).child(input))
         .child(hairline_h(t))
         .child(col().w_full().pt(6.0).child(list))
         // A press inside the panel is not a press on the scrim.

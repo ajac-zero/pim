@@ -509,7 +509,13 @@ impl Pim {
     }
 
     pub fn refresh_agents_and_models(&self) {
-        self.run(|c| c.agents(), |s, agents, _| s.agents = agents);
+        self.run(
+            |c| c.agents(),
+            |s, agents, _| {
+                s.agents = agents;
+                s.request_agent_icons();
+            },
+        );
         self.run(
             |c| c.models(),
             |s, models, _| {

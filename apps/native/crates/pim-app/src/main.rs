@@ -3,6 +3,7 @@
 
 mod app;
 mod hub;
+mod icons;
 mod images;
 mod keys;
 mod notify;
@@ -49,7 +50,7 @@ fn main() {
         // Quitting says goodbye to Pim first, so agents are not left calling a computer that is gone.
         .on_quit(|s, _| s.shutdown_outpost());
     if cfg!(target_os = "macos") {
-        app = app.keep_running();
+        app = app.keep_running().titlebar(rune::Titlebar::new(view::tab_bar::TAB_BAR_HEIGHT).traffic_lights(12.0, 12.0));
     }
     let handle = app.handle();
     app.init(move || {

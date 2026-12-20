@@ -60,7 +60,7 @@ fn new_chat_body(s: &Pim, t: &Tokens) -> El {
         .center()
         .gap(12.0)
         .px(28.0)
-        .child(agent_tile(&name, color, 56.0, t).shadow(6.0, 18.0, color.alpha(0.24)))
+        .child(agent_avatar(s, agent, &name, 56.0, t).shadow(6.0, 18.0, color.alpha(0.24)))
         .child(text(format!("Chat with {name}")).font(t.title_font(600.0)).color(t.foreground));
     if !role.is_empty() {
         inner = inner.child(meta(role, t.muted_foreground));
@@ -186,12 +186,12 @@ fn tree_node_el(
         .justify_center()
         .center_y()
         .gap(8.0)
-        .child(icon_button(&format!("fork-prev-{}", node.id), &CHEVRON_LEFT, "Previous fork", t, move |s| {
+        .child(icon_button(&format!("fork-prev-{}", node.id), LucideIcon::ChevronLeft, "Previous fork", t, move |s| {
             s.switch_fork_sibling(&prev_id, -1);
         }))
         .child(branch_connector_el(peeks_right, t.muted_foreground.alpha(0.55)))
         .child(meta(&format!("{}/{}", sib_idx + 1, siblings.len()), t.muted_foreground))
-        .child(icon_button(&format!("fork-next-{}", node.id), &CHEVRON_RIGHT, "Next fork", t, move |s| {
+        .child(icon_button(&format!("fork-next-{}", node.id), LucideIcon::ChevronRight, "Next fork", t, move |s| {
             s.switch_fork_sibling(&next_id, 1);
         }));
 
@@ -261,7 +261,7 @@ fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens,
             let reply_id = node.id.clone();
             let turn = node.turn_index;
             let status_note = if *server_synced { "Synced" } else { "Branch" };
-            let reply_btn = action_chip(&format!("reply-msg-{}", node.id), &REPLY, "Reply", is_reply_target, t, move |s| {
+            let reply_btn = action_chip(&format!("reply-msg-{}", node.id), LucideIcon::Reply, "Reply", is_reply_target, t, move |s| {
                 s.enter_reply_mode(Some(reply_id.clone()), Some(turn))
             });
             row()
@@ -278,7 +278,7 @@ fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens,
                         .gap(8.0)
                         .center_y()
                         .fill(t.warning.alpha(if t.dark { 0.16 } else { 0.12 }))
-                        .child(icon_el(&COMPACT, 13.5, t.warning))
+                        .child(icon_el(LucideIcon::FoldVertical, 13.5, t.warning))
                         .child(text(format!("{summary} · {compacted_turns}t · {status_note}")).font(font(12.0, 500.0)).color(t.foreground))
                         .child(reply_btn),
                 )
@@ -287,7 +287,6 @@ fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens,
         NodeKind::Assistant { text: whole, blocks, error, streaming, cost_usd, activity: act } => {
             let agent = s.current_agent();
             let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
-            let agent_color = t.agent_for(agent_name, agent.and_then(|a| a.color.as_deref()));
 
             let message_id = node.id.clone();
             let sources: Vec<&str> = blocks
@@ -345,18 +344,18 @@ fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens,
                     .pt(2.0)
                     .gap(6.0)
                     .center_y()
-                    .child(action_chip(&format!("reply-msg-{}", node.id), &REPLY, "Reply", is_reply_target, t, move |s| {
+                    .child(action_chip(&format!("reply-msg-{}", node.id), LucideIcon::Reply, "Reply", is_reply_target, t, move |s| {
                         s.enter_reply_mode(Some(id_reply.clone()), Some(turn));
                     }))
-                    .child(action_chip(&format!("retry-msg-{}", node.id), &RETRY, "Retry", false, t, move |s| {
+                    .child(action_chip(&format!("retry-msg-{}", node.id), LucideIcon::RotateCcw, "Retry", false, t, move |s| {
                         s.retry_message(&id_retry);
                     }))
-                    .child(action_chip(&format!("compact-msg-{}", node.id), &COMPACT, "Compact", false, t, move |s| {
+                    .child(action_chip(&format!("compact-msg-{}", node.id), LucideIcon::FoldVertical, "Compact", false, t, move |s| {
                         s.compact_at(&id_compact);
                     }));
                 if !whole.trim().is_empty() {
                     let copied = whole.clone();
-                    actions = actions.child(action_chip(&format!("copy-msg-{}", node.id), &COPY, "Copy", false, t, move |s| {
+                    actions = actions.child(action_chip(&format!("copy-msg-{}", node.id), LucideIcon::Copy, "Copy", false, t, move |s| {
                         s.pending_copy = Some(copied.clone());
                     }));
                 }
@@ -376,13 +375,13 @@ fn render_node_body(s: &Pim, node: &TreeNode, is_reply_target: bool, t: &Tokens,
             }
 
             // Full-width unbubbled editorial assistant layout with circular agent badge on the left.
-            row().w_full().items_start().gap(12.0).child(col().pt(2.0).child(agent_tile(agent_name, agent_color, 28.0, t))).child(content)
+            row().w_full().items_start().gap(12.0).child(col().pt(2.0).child(agent_avatar(s, agent, agent_name, 28.0, t))).child(content)
         }
     }
 }
 
 /// Subtle per-message action pill (`Reply`, `Retry`, `Compact`, `Copy`); highlights in Apple cobalt when active.
-fn action_chip(key: &str, ic: &'static rune::Icon, label: &str, active: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
+fn action_chip(key: &str, ic: LucideIcon, label: &str, active: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
     let fg = if active { t.primary_foreground } else { t.muted_foreground };
     let bg = if active { t.primary } else { Color::TRANSPARENT };
     let hover = if active { t.primary } else { t.secondary };
@@ -399,7 +398,7 @@ fn action_chip(key: &str, ic: &'static rune::Icon, label: &str, active: bool, t:
         .focusable(true)
         .fill(bg)
         .hover_fill(hover)
-        .child(icon_el(ic, 12.5, fg))
+        .child(icon_el(ic, 13.0, fg))
         .child(text(label.to_string()).font(font(12.0, 500.0)).color(fg))
         .on_press(move |s: &mut Pim| on_press(s))
 }
@@ -441,7 +440,7 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
     if act.running {
         head = head.child(Spinner::new().size(14.0).color(t.muted_foreground).essential(true).build(k));
     } else {
-        head = head.child(icon_el(if open { &CHEVRON_DOWN } else { &CHEVRON_RIGHT }, 12.0, t.muted_foreground));
+        head = head.child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 13.0, t.muted_foreground));
     }
     head = head.child(meta(&label, t.muted_foreground));
     if !act.running {
@@ -456,9 +455,9 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
         let mut list = col().w_full().pl(18.0).gap(3.0).border_sides([1.0, 0.0, 0.0, 0.0], t.border);
         for step in &act.steps {
             let (mark, ink) = match step {
-                Step::Thinking { .. } => (&SPARK, t.muted_foreground),
-                Step::Tool { status: StepStatus::Failed, .. } => (&WRENCH, t.destructive),
-                Step::Tool { .. } => (&WRENCH, t.muted_foreground),
+                Step::Thinking { .. } => (LucideIcon::Sparkles, t.muted_foreground),
+                Step::Tool { status: StepStatus::Failed, .. } => (LucideIcon::Wrench, t.destructive),
+                Step::Tool { .. } => (LucideIcon::Wrench, t.muted_foreground),
             };
             let running_step = matches!(step, Step::Tool { status: StepStatus::Running, .. });
             list =
@@ -502,7 +501,7 @@ fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, t: &Token
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(icon_el(if kind == FenceKind::Cards { &FILE } else { &FOLDER }, 15.0, t.muted_foreground))
+                    .child(icon_el(if kind == FenceKind::Cards { LucideIcon::FileText } else { LucideIcon::Folder }, 15.0, t.muted_foreground))
                     .child(text(heading).key(format!("card-title-{n}-{i}")).font(t.body_font(500.0)).color(t.foreground).wrap().selectable(true).shrink()),
             );
         }
@@ -551,7 +550,7 @@ pub fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
         .continuous_corners()
         .border(1.0, t.warning.alpha(0.45))
         .fill(t.surface)
-        .child(row().gap(8.0).center_y().child(icon_el(&WRENCH, 15.0, t.warning)).child(
+        .child(row().gap(8.0).center_y().child(icon_el(LucideIcon::Wrench, 15.0, t.warning)).child(
             text(format!("Approve {}?", a.title())).key(format!("approval-title-{}", a.id)).font(t.body_font(500.0)).color(t.foreground).wrap().shrink(),
         ));
     if let Some(who) = a.requester() {
@@ -631,7 +630,7 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
                 row()
                     .w_full()
                     .center_y()
-                    .child(row().gap(6.0).center_y().child(icon_el(&SPARK, 13.5, t.primary)).child(meta("Interactive App", t.muted_foreground)))
+                    .child(row().gap(6.0).center_y().child(icon_el(LucideIcon::Sparkles, 14.0, t.primary)).child(meta("Interactive App", t.muted_foreground)))
                     .child(spacer())
                     .child(ghost(&format!("open-canvas-ui-{key}"), "Open full-bleed", t, move |s| {
                         s.open_ui_in_canvas(&owned_canvas, "Interactive App");
@@ -656,7 +655,7 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
         .label("Open interactive view")
         .focusable(true)
         .hover_fill(t.muted)
-        .child(icon_el(&SPARK, 15.0, t.primary))
+        .child(icon_el(LucideIcon::Sparkles, 15.5, t.primary))
         .child(
             col()
                 .grow(1.0)

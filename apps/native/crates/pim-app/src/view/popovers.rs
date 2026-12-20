@@ -369,7 +369,7 @@ fn session_info_popover(s: &Pim, t: &Tokens) -> El {
                     .child(meta("Session ID", t.muted_foreground))
                     .child(spacer())
                     .child(text(pim_client::transcript::truncate(&chat_id, 18)).font(font(12.0, 400.0).mono()).color(t.foreground))
-                    .child(icon_button("pop-copy-session-id", &COPY, "Copy session ID", t, move |s| {
+                    .child(icon_button("pop-copy-session-id", LucideIcon::Copy, "Copy session ID", t, move |s| {
                         s.pending_copy = Some(copy_id.clone());
                     })),
             )
@@ -430,7 +430,7 @@ fn session_info_popover(s: &Pim, t: &Tokens) -> El {
             .label("Detach tab to new window")
             .focusable(true)
             .hover_fill(t.secondary)
-            .child(icon_el(&DETACH, 14.0, t.muted_foreground))
+            .child(icon_el(LucideIcon::ExternalLink, 14.5, t.muted_foreground))
             .child(text("Detach tab to new window").font(t.meta_font(500.0)).color(t.foreground))
             .on_press(move |s: &mut Pim| {
                 s.close_popover();
@@ -483,10 +483,14 @@ fn minimap_popover(s: &Pim, t: &Tokens) -> El {
                         Color::TRANSPARENT
                     })
                     .hover_fill(t.secondary)
-                    .child(if r.role == MinimapRole::Compaction {
-                        icon_el(&COMPACT, 12.0, marker_color)
-                    } else {
-                        dot(7.0, if r.active { marker_color } else { marker_color.alpha(0.45) })
+                    .child(match r.role {
+                        MinimapRole::Compaction => icon_el(LucideIcon::FoldVertical, 12.5, marker_color),
+                        MinimapRole::Assistant => {
+                            let ag = s.current_agent();
+                            let name = ag.map(|a| a.name.as_str()).unwrap_or("Pim");
+                            agent_avatar(s, ag, name, 14.0, t).opacity(if r.active { 1.0 } else { 0.5 })
+                        }
+                        _ => dot(7.0, if r.active { marker_color } else { marker_color.alpha(0.45) }),
                     })
                     .child(
                         text(r.label)
@@ -541,12 +545,38 @@ fn customize_popover(s: &Pim, t: &Tokens) -> El {
     if let Some(agent) = &active_agent {
         let ag_id = agent.id.clone();
         let is_global = s.customize_scope == CustomizeScope::Global;
+        let agent_seg = row()
+            .key("cust-scope-agent")
+            .grow(1.0)
+            .h(28.0)
+            .px(8.0)
+            .gap(6.0)
+            .radius(8.0)
+            .continuous_corners()
+            .center()
+            .role("radio")
+            .label(agent.name.clone())
+            .checked(!is_global)
+            .focusable(true)
+            .fill(if !is_global { t.primary.alpha(if t.dark { 0.24 } else { 0.14 }) } else { t.muted })
+            .border(1.0, if !is_global { t.primary } else { t.border })
+            .child(agent_avatar(s, Some(agent), &agent.name, 16.0, t))
+            .child(
+                text(agent.name.clone())
+                    .font(font(12.0, if !is_global { 600.0 } else { 400.0 }))
+                    .color(if !is_global { t.primary } else { t.foreground })
+                    .truncate()
+                    .shrink(),
+            )
+            .on_press(move |s: &mut Pim| {
+                s.customize_scope = CustomizeScope::Agent(ag_id.clone());
+            });
         body = body.child(
-            row().w_full().gap(6.0).child(segment_btn("cust-scope-global", "Global", is_global, t, |s| s.customize_scope = CustomizeScope::Global)).child(
-                segment_btn("cust-scope-agent", &agent.name, !is_global, t, move |s| {
-                    s.customize_scope = CustomizeScope::Agent(ag_id.clone());
-                }),
-            ),
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(segment_btn("cust-scope-global", "Global", is_global, t, |s| s.customize_scope = CustomizeScope::Global))
+                .child(agent_seg),
         );
     }
 
@@ -743,6 +773,7 @@ fn user_menu_popover(s: &Pim, t: &Tokens) -> El {
             .w_full()
             .h(32.0)
             .px(10.0)
+            .gap(10.0)
             .radius(8.0)
             .continuous_corners()
             .center_y()
@@ -750,6 +781,7 @@ fn user_menu_popover(s: &Pim, t: &Tokens) -> El {
             .label("Sign out")
             .focusable(true)
             .hover_fill(t.destructive.alpha(0.12))
+            .child(icon_el(LucideIcon::LogOut, 15.0, t.destructive))
             .child(text("Sign out".to_string()).font(t.meta_font(500.0)).color(t.destructive))
             .on_press(|s: &mut Pim| s.confirm_sign_out = true)
     };

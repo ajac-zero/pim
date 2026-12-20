@@ -35,30 +35,32 @@ pub fn toolbar(s: &Pim, t: &Tokens) -> El {
         .focusable(true)
         .fill(if outposts_active { t.primary.alpha(if t.dark { 0.18 } else { 0.12 }) } else { Color::TRANSPARENT })
         .hover_fill(t.secondary)
-        .child(icon_el(&OUTPOST, 15.5, if outposts_active { t.primary } else { t.muted_foreground }))
+        .child(icon_el(LucideIcon::Monitor, 16.0, if outposts_active { t.primary } else { t.muted_foreground }))
         .child(el().absolute(21.0, 5.0).size(7.0, 7.0).radius(3.5).fill(dot_color).border(1.0, t.surface))
         .on_press(|s: &mut Pim| s.toggle_popover(Popover::Outposts));
 
     // 2. Search icon -> opens Command Palette / Cmd+K jump.
-    let search_btn = toolbar_icon_button("tb-search", &SEARCH, "Search and jump", s.palette.is_some(), t, |s| {
+    let search_btn = toolbar_icon_button("tb-search", LucideIcon::Search, "Search and jump", s.palette.is_some(), t, |s| {
         s.close_popover();
         s.open_palette();
     });
 
     // 3. Terminal icon (`>_`) -> toggles quick Outpost shell / Coding drawer.
-    let terminal_btn = toolbar_icon_button("tb-terminal", &TERMINAL, "Outpost terminal and coding", s.popover == Some(Popover::Terminal), t, |s| {
+    let terminal_btn = toolbar_icon_button("tb-terminal", LucideIcon::Terminal, "Outpost terminal and coding", s.popover == Some(Popover::Terminal), t, |s| {
         s.toggle_popover(Popover::Terminal);
     });
 
-    // 4. Context Ring icon (circular progress ring reflecting context window usage).
+    // 4. Context Gauge icon (tinted by active state / context fullness threshold).
     let ctx_fraction = context_usage_fraction(s);
     let ctx_active = s.popover == Some(Popover::Context);
-    let ring_color = if ctx_fraction > 0.90 {
+    let gauge_color = if ctx_fraction > 0.90 {
         t.destructive
     } else if ctx_fraction > 0.72 {
         t.warning
-    } else {
+    } else if ctx_active {
         t.primary
+    } else {
+        t.muted_foreground
     };
     let context_btn = row()
         .key("tb-context")
@@ -73,21 +75,21 @@ pub fn toolbar(s: &Pim, t: &Tokens) -> El {
         .focusable(true)
         .fill(if ctx_active { t.primary.alpha(if t.dark { 0.18 } else { 0.12 }) } else { Color::TRANSPARENT })
         .hover_fill(t.secondary)
-        .child(context_ring_el(ctx_fraction, 18.0, ring_color, t.border))
+        .child(icon_el(LucideIcon::Gauge, 16.0, gauge_color))
         .on_press(|s: &mut Pim| s.toggle_popover(Popover::Context));
 
     // 5. Session Info icon (`i`).
-    let info_btn = toolbar_icon_button("tb-info", &INFO, "Session info", s.popover == Some(Popover::SessionInfo), t, |s| {
+    let info_btn = toolbar_icon_button("tb-info", LucideIcon::Info, "Session info", s.popover == Some(Popover::SessionInfo), t, |s| {
         s.toggle_popover(Popover::SessionInfo);
     });
 
-    // 6. Session Minimap icon (branching tree).
-    let minimap_btn = toolbar_icon_button("tb-minimap", &MINIMAP, "Session minimap", s.popover == Some(Popover::Minimap), t, |s| {
+    // 6. Session Minimap icon (git-branch tree).
+    let minimap_btn = toolbar_icon_button("tb-minimap", LucideIcon::GitBranch, "Session minimap", s.popover == Some(Popover::Minimap), t, |s| {
         s.toggle_popover(Popover::Minimap);
     });
 
     // 7. Customize icon (pencil).
-    let customize_btn = toolbar_icon_button("tb-customize", &PENCIL, "Customize appearance", s.popover == Some(Popover::Customize), t, |s| {
+    let customize_btn = toolbar_icon_button("tb-customize", LucideIcon::Pencil, "Customize appearance", s.popover == Some(Popover::Customize), t, |s| {
         s.toggle_popover(Popover::Customize);
     });
 

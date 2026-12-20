@@ -23,7 +23,7 @@ pub mod toolbar;
 use rune::{Cx, El, col, row, text};
 
 use crate::state::{Phase, Pim};
-use crate::tabs::{PageKind, TabKind};
+use crate::tabs::{PageKind, TabKind, effective_tab_bar_leading_inset};
 use crate::theme::Tokens;
 use crate::widgets::*;
 
@@ -73,7 +73,8 @@ fn notice(line: &str, t: &Tokens) -> El {
 
 fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut Cx<Pim>, layer: &mut Vec<El>) -> El {
     let active = s.tabs.active_tab();
-    let mut frame = col().w_full().h_full().min_h(0.0).fill(t.background).child(tab_bar::tab_bar(s, t, viewport.0));
+    let leading_inset = effective_tab_bar_leading_inset(cfg!(target_os = "macos"), cx.titlebar_inset(), cx.is_full_screen());
+    let mut frame = col().w_full().h_full().min_h(0.0).fill(t.background).child(tab_bar::tab_bar(s, t, viewport.0, leading_inset));
 
     if active.kind.is_new_tab() {
         // New Tab Start Page: no unified toolbar, corner circles sit inside new_tab().

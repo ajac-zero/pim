@@ -7,6 +7,7 @@
 use rune::{El, col, row, spacer, text, text_input};
 use rune_kit::{ControlSize, Kit, Select, SelectOption};
 
+use crate::images::is_image_path;
 use crate::state::{Menu, Pim};
 use crate::tabs::TabKind;
 use crate::theme::Tokens;
@@ -38,7 +39,7 @@ pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     if is_fork {
         header = header.child(tag("New branch", t));
     }
-    header = header.child(spacer()).child(icon_button("reply-close", &CLOSE, "Close Reply Mode", t, |s| s.exit_reply_mode()));
+    header = header.child(spacer()).child(icon_button("reply-close", LucideIcon::X, "Close Reply Mode", t, |s| s.exit_reply_mode()));
 
     // Generous full-height multi-paragraph draft area.
     let input = text_input(&s.composer, t.body_font(400.0))
@@ -68,7 +69,7 @@ pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                     .gap(6.0)
                     .center_y()
                     .fill(t.secondary)
-                    .child(icon_el(&ATTACH, 12.0, t.muted_foreground))
+                    .child(icon_el(if is_image_path(path) { LucideIcon::Image } else { LucideIcon::Paperclip }, 12.5, t.muted_foreground))
                     .child(text(short.to_string()).font(font(12.0, 500.0)).color(t.foreground))
                     .child(
                         row()
@@ -79,7 +80,7 @@ pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
                             .role("button")
                             .label("Remove attachment")
                             .focusable(true)
-                            .child(icon_el(&CLOSE, 10.0, t.muted_foreground))
+                            .child(icon_el(LucideIcon::X, 10.5, t.muted_foreground))
                             .on_press(move |s: &mut Pim| s.remove_reply_attachment(idx)),
                     ),
             );
@@ -119,13 +120,28 @@ pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
 
-    // Compact bottom control bar: attach file/image, agent (on new chat), model & thinking picker, cobalt send button.
-    let mut controls =
-        row().w_full().h(52.0).px(18.0).gap(8.0).center_y().fill(t.surface).child(icon_button("reply-attach", &ATTACH, "Attach file or image", t, |s| {
+    // Compact bottom control bar: attach file, attach image, agent (on new chat), model & thinking picker, cobalt send button.
+    let mut controls = row()
+        .w_full()
+        .h(52.0)
+        .px(18.0)
+        .gap(6.0)
+        .center_y()
+        .fill(t.surface)
+        .child(icon_button("reply-attach", LucideIcon::Paperclip, "Attach file", t, |s| {
             if let Some(rm) = s.reply_mode.as_mut() {
                 rm.attaching = !rm.attaching;
                 if rm.attaching {
                     rm.attach_input.focused = true;
+                }
+            }
+        }))
+        .child(icon_button("reply-attach-image", LucideIcon::Image, "Attach image", t, |s| {
+            if let Some(rm) = s.reply_mode.as_mut() {
+                rm.attaching = true;
+                rm.attach_input.focused = true;
+                if rm.attach_input.text.trim().is_empty() {
+                    rm.attach_input.replace_text("/workspace/");
                 }
             }
         }));
@@ -197,11 +213,11 @@ pub fn reply_composer(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let stop = running && !has_text;
     let (ic, fill, ink, label) = if stop {
-        (&STOP, t.primary, t.primary_foreground, "Stop")
+        (LucideIcon::Square, t.primary, t.primary_foreground, "Stop")
     } else if has_text {
-        (&SEND, t.primary, t.primary_foreground, if running { "Queue" } else { "Send" })
+        (LucideIcon::ArrowUp, t.primary, t.primary_foreground, if running { "Queue" } else { "Send" })
     } else {
-        (&SEND, t.secondary, t.muted_foreground, "Send")
+        (LucideIcon::ArrowUp, t.secondary, t.muted_foreground, "Send")
     };
 
     let mut send = row()

@@ -34,7 +34,7 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, cx: &mut Cx<Pim
 
     let mut bar = row().w_full().h(42.0).px(16.0).gap(8.0).center_y().fill(t.background);
     if s.canvas.file.is_some() {
-        bar = bar.child(icon_button("canvas-back", &CHEVRON_LEFT, "Back to files", t, |s| s.close_file()));
+        bar = bar.child(icon_button("canvas-back", LucideIcon::ChevronLeft, "Back to files", t, |s| s.close_file()));
     }
     bar = bar.child(text(title).font(t.meta_font(600.0)).color(t.foreground).truncate().shrink());
     if s.canvas.file.as_ref().is_some_and(|f| f.dirty()) {
@@ -61,7 +61,7 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, cx: &mut Cx<Pim
             bar = bar.child(primary("canvas-save", if file.saving { "Saving…" } else { "Save" }, t, !file.saving, |s| s.save_file()).h(28.0).px(14.0));
         }
     }
-    bar = bar.child(icon_button("canvas-close", &CLOSE, "Close canvas", t, |s| s.close_canvas()));
+    bar = bar.child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()));
 
     col().key("canvas").w_full().grow(1.0).min_h(0.0).fill(t.background).child(bar).child(hairline_h(t)).child(body)
 }
@@ -95,7 +95,7 @@ fn inline_openui(s: &Pim, key: &str, max_w: f32, t: &Tokens, k: &Kit, layer: &mu
             .role("button")
             .label("Make this view live")
             .focusable(true)
-            .child(icon_el(&SPARK, 16.0, t.primary))
+            .child(icon_el(LucideIcon::Sparkles, 16.0, t.primary))
             .child(text("Focus this interactive view".to_string()).font(t.body_font(500.0)).color(t.foreground))
             .on_press(move |s: &mut Pim| s.ui.focus(&owned))
     };
@@ -167,7 +167,7 @@ fn openui(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &mut
         .label("Make this view live")
         .focusable(true)
         .hover_fill(t.muted)
-        .child(icon_el(&SPARK, 16.0, t.primary))
+        .child(icon_el(LucideIcon::Sparkles, 16.0, t.primary))
         .child(
             col()
                 .grow(1.0)

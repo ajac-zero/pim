@@ -301,3 +301,73 @@ fn full_bleed_open_canvas_shows_draggable_clamped_minimizable_pip_chat() {
     h.click("canvas-close");
     assert!(!h.has("pip-chat") && h.has("transcript"));
 }
+
+#[test]
+fn tab_bar_reserves_leading_safe_area_and_trailing_window_drag_spacer() {
+    let mut h = Harness::boot(scenes::signed_in);
+    h.frames(3);
+    let leading = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tab-bar-leading-spacer")).expect("leading safe-area spacer");
+    let first_tab_id = h.rt.state.tabs.tabs[0].id;
+    let first_tab = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&format!("tab-{first_tab_id}"))).expect("first tab");
+    let drag_spacer = h.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tab-bar-drag-spacer")).expect("trailing drag spacer");
+
+    let expected_inset = crate::tabs::platform_tab_bar_leading_inset();
+    assert!((leading.rect[2] - expected_inset).abs() < 0.5, "leading spacer width should match platform inset: {leading:?}");
+    assert!(first_tab.rect[0] >= expected_inset - 0.5, "first tab x={} must clear leading inset {expected_inset}", first_tab.rect[0]);
+    assert!(drag_spacer.rect[2] >= 10.0, "trailing drag area stays wide enough to grab: {drag_spacer:?}");
+}
+
+#[test]
+fn agent_icons_fetch_asynchronously_with_auth_for_pim_and_without_token_for_external_urls() {
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 122, 255, 255])).write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
+    let png = png_bytes.into_inner();
+
+    let fake = Fake::new();
+    fake.answer(
+        "GET",
+        "/api/agents",
+        200,
+        json!({
+            "agents": [
+                { "id": "ag1", "name": "Ada", "role": "Researcher", "default": true, "color": "teal", "icon": 42, "symbol": "🦊" },
+                { "id": "ag2", "name": "Bo", "role": "Analyst", "default": false, "color": "orange", "icon": "https://cdn.example.com/bo.png" },
+                { "id": "ag3", "name": "Cy", "role": "Writer", "default": false, "color": "violet", "icon": null, "symbol": "✨" }
+            ]
+        }),
+    );
+    fake.answer_bytes("/api/agents/ag1/icon", png.clone());
+    fake.answer_bytes("https://cdn.example.com/bo.png", png);
+
+    let mut h = Harness::boot_with(fake, Arc::new(MemoryStore::new()), scenes::signed_in, true);
+    h.rt.update(|s, _| s.refresh_agents_and_models());
+
+    // `GET /api/agents` triggers async agent icon fetches without blocking the UI thread.
+    h.until("ag1 & ag2 icons decoded", |s| {
+        let Some(k1) = s.agents.first().and_then(crate::images::agent_icon_cache_key) else { return false };
+        let Some(k2) = s.agents.get(1).and_then(crate::images::agent_icon_cache_key) else { return false };
+        matches!(s.images.get(&k1), Some(crate::images::Slot::Ready { .. })) && matches!(s.images.get(&k2), Some(crate::images::Slot::Ready { .. }))
+    });
+
+    // Verify Pim server icon request carried Bearer auth and external URL request did NOT leak the Bearer token.
+    let log = h.fake.log.lock().unwrap();
+    let pim_req = log.iter().find(|r| r.url.contains("/api/agents/ag1/icon?v=42")).expect("fetched Pim agent icon");
+    assert_eq!(pim_req.header("authorization"), Some(format!("Bearer {TOKEN}").as_str()));
+    let ext_req = log.iter().find(|r| r.url == "https://cdn.example.com/bo.png").expect("fetched external agent icon");
+    assert_eq!(ext_req.header("authorization"), None, "must never send Pim Bearer token to external hosts");
+    drop(log);
+
+    // Fallback chain resolves: ag1 -> decoded image, ag2 -> decoded image, ag3 -> emoji.
+    assert!(matches!(
+        crate::widgets::resolve_agent_avatar(&h.rt.state.images, Some(&h.rt.state.agents[0]), "Pim"),
+        crate::widgets::AgentAvatarKind::Image { .. }
+    ));
+    assert!(matches!(
+        crate::widgets::resolve_agent_avatar(&h.rt.state.images, Some(&h.rt.state.agents[1]), "Pim"),
+        crate::widgets::AgentAvatarKind::Image { .. }
+    ));
+    assert_eq!(
+        crate::widgets::resolve_agent_avatar(&h.rt.state.images, Some(&h.rt.state.agents[2]), "Pim"),
+        crate::widgets::AgentAvatarKind::Emoji("✨".into())
+    );
+}

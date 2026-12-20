@@ -346,6 +346,54 @@ impl ModelInfo {
     }
 }
 
+/// What an agent's `icon` field carries in Pim's API: a numeric version timestamp (from
+/// `GET /api/agents`), a boolean flag, or a direct path/URL/object-key string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentIcon {
+    /// Uploaded icon version timestamp (`GET /api/agents` sends `ms(updatedAt)`).
+    Version(i64),
+    /// Direct API path, `/workspace/...` path, object key, or external HTTP(S) URL.
+    Ref(String),
+}
+
+/// Resolved fetch target for an agent's image icon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentIconSource {
+    /// Relative path on this Pim server, fetched with Bearer authentication.
+    PimApi(String),
+    /// External HTTP(S) image URL, fetched without the Pim Bearer token.
+    ExternalUrl(String),
+}
+
+fn deserialize_agent_icon<'de, D>(deserializer: D) -> std::result::Result<Option<AgentIcon>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<Value> = Option::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(true) => Ok(Some(AgentIcon::Version(1))),
+        Value::Bool(false) => Ok(None),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Some(AgentIcon::Version(i)))
+            } else if let Some(u) = n.as_u64() {
+                Ok(Some(AgentIcon::Version(u.min(i64::MAX as u64) as i64)))
+            } else {
+                Ok(None)
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() { Ok(None) } else { Ok(Some(AgentIcon::Ref(trimmed.to_string()))) }
+        }
+        _ => Ok(None),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Agent {
@@ -359,12 +407,57 @@ pub struct Agent {
     pub instructions: String,
     #[serde(default)]
     pub model: Option<ModelRef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_agent_icon")]
+    pub icon: Option<AgentIcon>,
+    #[serde(default, alias = "emoji")]
     pub symbol: Option<String>,
     #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
     pub default: bool,
+}
+
+impl Agent {
+    /// Resolves how to fetch this agent's real image icon, if it has one.
+    ///
+    /// Pim's `GET /api/agents` returns `icon: <updatedAtMs>` when an uploaded image exists and
+    /// serves it at `/api/agents/<id>/icon?v=<updatedAtMs>` (requiring Bearer auth). Direct
+    /// `/api/...` paths, `/workspace/...` files, object keys, and external `https://` URLs are
+    /// also resolved cleanly; unsafe schemes or traversal paths are refused.
+    pub fn icon_source(&self) -> Option<AgentIconSource> {
+        let icon = self.icon.as_ref()?;
+        match icon {
+            AgentIcon::Version(v) => Some(AgentIconSource::PimApi(format!("/api/agents/{}/icon?v={v}", crate::api::encode(&self.id)))),
+            AgentIcon::Ref(raw) => {
+                let s = raw.trim();
+                if s.is_empty() || s.chars().any(char::is_control) {
+                    return None;
+                }
+                if s.starts_with("https://") || s.starts_with("http://") {
+                    if s.chars().any(char::is_whitespace) {
+                        return None;
+                    }
+                    return Some(AgentIconSource::ExternalUrl(s.to_string()));
+                }
+                if s.starts_with("/api/") && !s.contains("..") && !s.starts_with("//") {
+                    return Some(AgentIconSource::PimApi(s.to_string()));
+                }
+                if s.starts_with("/workspace/") && !s.split('/').any(|part| part == "..") {
+                    return Some(AgentIconSource::PimApi(format!("/api/files/content?path={}", crate::api::encode(s))));
+                }
+                if s.contains("..") || s.starts_with('/') || s.contains("://") || s.starts_with("data:") || s.starts_with("javascript:") {
+                    return None;
+                }
+                Some(AgentIconSource::PimApi(format!("/api/agents/{}/icon?v={}", crate::api::encode(&self.id), crate::api::encode(s))))
+            }
+        }
+    }
+
+    /// Returns this agent's emoji badge when `symbol`/`emoji` holds a real Unicode emoji rather
+    /// than an ASCII named-icon slug (such as `"rocket"` or `"bot"`).
+    pub fn emoji(&self) -> Option<&str> {
+        self.symbol.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.is_ascii())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -645,4 +738,73 @@ pub struct ConnectedMcp {
     pub status: Option<String>,
     #[serde(default)]
     pub tool_count: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn agent_from(val: Value) -> Agent {
+        serde_json::from_value(val).expect("valid agent json")
+    }
+
+    #[test]
+    fn agent_icon_resolves_pim_versions_paths_external_urls_and_refuses_unsafe_inputs() {
+        // Pim v2 `GET /api/agents` sends a numeric millisecond timestamp when an icon was uploaded.
+        let ts = agent_from(json!({ "id": "ag1", "name": "Ada", "icon": 1712345678000i64 }));
+        assert_eq!(ts.icon_source(), Some(AgentIconSource::PimApi("/api/agents/ag1/icon?v=1712345678000".into())));
+
+        // Boolean true resolves to the agent icon endpoint; false / null resolve to None.
+        assert_eq!(
+            agent_from(json!({ "id": "ag1", "name": "Ada", "icon": true })).icon_source(),
+            Some(AgentIconSource::PimApi("/api/agents/ag1/icon?v=1".into()))
+        );
+        assert_eq!(agent_from(json!({ "id": "ag1", "name": "Ada", "icon": false })).icon_source(), None);
+        assert_eq!(agent_from(json!({ "id": "ag1", "name": "Ada", "icon": null })).icon_source(), None);
+
+        // Direct `/api/...` paths (agent icon, raw files, images) stay on Pim with Bearer auth.
+        assert_eq!(
+            agent_from(json!({ "id": "ag1", "name": "Ada", "icon": "/api/files/raw?path=/workspace/ada.png" })).icon_source(),
+            Some(AgentIconSource::PimApi("/api/files/raw?path=/workspace/ada.png".into()))
+        );
+        // `/workspace/...` paths resolve to `/api/files/content?path=...`.
+        assert_eq!(
+            agent_from(json!({ "id": "ag1", "name": "Ada", "icon": "/workspace/avatars/ada icon.png" })).icon_source(),
+            Some(AgentIconSource::PimApi("/api/files/content?path=%2Fworkspace%2Favatars%2Fada%20icon.png".into()))
+        );
+        // Uploaded S3 object keys resolve to the agent's icon endpoint with cache-busting version.
+        assert_eq!(
+            agent_from(json!({ "id": "ag1", "name": "Ada", "icon": "owner_1/avatar.png" })).icon_source(),
+            Some(AgentIconSource::PimApi("/api/agents/ag1/icon?v=owner_1%2Favatar.png".into()))
+        );
+        // External HTTPS URLs resolve as ExternalUrl so the client never sends the Pim Bearer token.
+        assert_eq!(
+            agent_from(json!({ "id": "ag1", "name": "Ada", "icon": "https://cdn.example.com/ada.png" })).icon_source(),
+            Some(AgentIconSource::ExternalUrl("https://cdn.example.com/ada.png".into()))
+        );
+
+        // Traversal paths and unsafe schemes are refused.
+        for bad in [
+            "",
+            "   ",
+            "/workspace/../etc/passwd",
+            "/api/../secret",
+            "//evil.test/x.png",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:image/png;base64,AA",
+        ] {
+            assert_eq!(agent_from(json!({ "id": "ag1", "name": "Ada", "icon": bad })).icon_source(), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn agent_emoji_accepts_symbol_and_emoji_fields_and_ignores_ascii_slugs() {
+        assert_eq!(agent_from(json!({ "id": "ag1", "name": "Ada", "symbol": "🦊" })).emoji(), Some("🦊"));
+        assert_eq!(agent_from(json!({ "id": "ag1", "name": "Ada", "emoji": "🤖" })).emoji(), Some("🤖"));
+        assert_eq!(agent_from(json!({ "id": "ag1", "name": "Ada", "symbol": "rocket" })).emoji(), None);
+        assert_eq!(agent_from(json!({ "id": "ag1", "name": "Ada", "symbol": "" })).emoji(), None);
+    }
 }

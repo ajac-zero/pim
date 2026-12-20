@@ -1,33 +1,41 @@
 //! Top Chrome/Safari rounded-top tab bar: `agent icon + title`, graceful collapse to icon-only when narrow, close `×`
 //! button, `+` New Tab button, and drag-to-reorder.
 
-use rune::{Color, Drag, El, Icon, Phase as DragPhase, col, row, spacer, text};
+use rune::{Color, Drag, El, Phase as DragPhase, col, el, row, text};
 
 use crate::state::Pim;
-use crate::tabs::{PageKind, Tab, TabKind, compute_tab_layout};
+use crate::tabs::{PageKind, TAB_GAP, Tab, TabKind, compute_tab_layout_with_inset};
 use crate::theme::Tokens;
 use crate::widgets::*;
 
 pub const TAB_BAR_HEIGHT: f32 = 38.0;
 
-pub fn tab_bar(s: &Pim, t: &Tokens, window_width: f32) -> El {
-    let layout = compute_tab_layout(window_width, s.tabs.len());
+pub fn tab_bar(s: &Pim, t: &Tokens, window_width: f32, leading_inset: f32) -> El {
+    let layout = compute_tab_layout_with_inset(window_width, s.tabs.len(), leading_inset);
     let active_idx = s.tabs.active;
 
-    let mut strip = row().key("tab-bar").w_full().h(TAB_BAR_HEIGHT).px(10.0).pt(6.0).gap(4.0).items_end().fill(t.chrome);
-
+    let mut tabs_row = row().key("tab-bar-tabs").h(32.0).gap(TAB_GAP).items_end();
     for (idx, tab) in s.tabs.tabs.iter().enumerate() {
         let is_active = idx == active_idx;
-        strip = strip.child(tab_el(s, tab, idx, is_active, layout.tab_width, layout.icon_only, layout.show_close_on_inactive, t));
+        tabs_row = tabs_row.child(tab_el(s, tab, idx, is_active, layout.tab_width, layout.icon_only, layout.show_close_on_inactive, t));
     }
 
-    strip = strip
+    let strip = row()
+        .key("tab-bar")
+        .w_full()
+        .h(TAB_BAR_HEIGHT)
+        .pr(10.0)
+        .items_end()
+        .fill(t.chrome)
+        .window_drag()
+        .child(el().key("tab-bar-leading-spacer").w(leading_inset).h_full().window_drag())
+        .child(tabs_row)
         .child(
             row()
                 .key("tab-new")
                 .size(26.0, 26.0)
                 .mb(3.0)
-                .ml(2.0)
+                .ml(6.0)
                 .radius(13.0)
                 .center()
                 .role("button")
@@ -35,10 +43,10 @@ pub fn tab_bar(s: &Pim, t: &Tokens, window_width: f32) -> El {
                 .help(format!("New tab ({})", shortcut("T")))
                 .focusable(true)
                 .hover_fill(t.tab_inactive)
-                .child(icon_el(&PLUS, 14.0, t.muted_foreground))
+                .child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground))
                 .on_press(|s: &mut Pim| s.open_new_tab()),
         )
-        .child(spacer());
+        .child(el().key("tab-bar-drag-spacer").grow(1.0).min_w(10.0).h_full().window_drag());
 
     col().w_full().child(strip)
 }
@@ -95,7 +103,7 @@ fn tab_el(s: &Pim, tab: &Tab, idx: usize, active: bool, width: f32, icon_only: b
                 .help(format!("Close tab ({})", shortcut("W")))
                 .focusable(true)
                 .hover_fill(t.secondary)
-                .child(icon_el(&CLOSE, 10.5, t.muted_foreground))
+                .child(icon_el(LucideIcon::X, 11.5, t.muted_foreground))
                 .on_press(move |s: &mut Pim| s.close_tab(id)),
         );
     }
@@ -139,39 +147,37 @@ pub fn tab_title(s: &Pim, tab: &Tab) -> String {
 
 fn tab_icon(s: &Pim, tab: &Tab, active: bool, t: &Tokens) -> El {
     match &tab.kind {
-        TabKind::NewTab => icon_el(&SPARK, 14.0, if active { t.primary } else { t.muted_foreground }),
+        TabKind::NewTab => icon_el(LucideIcon::Sparkles, 14.5, if active { t.primary } else { t.muted_foreground }),
         TabKind::NewChat { agent_id } => {
             let agent = agent_id.as_deref().and_then(|id| s.agents.iter().find(|a| a.id == id)).or_else(|| s.agents.iter().find(|a| a.default));
             let name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
-            let color = t.agent_for(name, agent.and_then(|a| a.color.as_deref()));
-            agent_tile(name, color, 18.0, t)
+            agent_avatar(s, agent, name, 18.0, t)
         }
         TabKind::Chat { chat_id } => {
             let agent = s.agent_of(chat_id);
             let name = agent.map(|a| a.name.as_str()).or_else(|| s.session(chat_id).and_then(|c| c.agent.as_ref()).map(|a| a.name.as_str())).unwrap_or("Pim");
-            let color = t.agent_for(name, agent.and_then(|a| a.color.as_deref()));
             let waiting = s.approvals_for(chat_id).count() > 0;
-            let badge = agent_tile(name, color, 18.0, t);
+            let badge = agent_avatar(s, agent, name, 18.0, t);
             if waiting { row().gap(2.0).center_y().child(badge).child(dot(6.0, t.warning)) } else { badge }
         }
         TabKind::Page(page) => {
             let ic = page_icon(*page);
             let col_ink = if active { t.primary } else { t.muted_foreground };
-            row().size(18.0, 18.0).center().child(icon_el(ic, 14.5, col_ink))
+            row().size(18.0, 18.0).center().child(icon_el(ic, 15.0, col_ink))
         }
     }
 }
 
-pub fn page_icon(page: PageKind) -> &'static Icon {
+pub fn page_icon(page: PageKind) -> LucideIcon {
     match page {
-        PageKind::Agents => &PERSON,
-        PageKind::Files => &FOLDER,
-        PageKind::Coding => &CODE,
-        PageKind::Outpost => &OUTPOST,
-        PageKind::Approvals => &SHIELD,
-        PageKind::Triggers => &CLOCK,
-        PageKind::Memory => &BOOK,
-        PageKind::Notifications => &BELL,
-        PageKind::Settings => &SLIDERS,
+        PageKind::Agents => LucideIcon::Bot,
+        PageKind::Files => LucideIcon::Folder,
+        PageKind::Coding => LucideIcon::Code2,
+        PageKind::Outpost => LucideIcon::Monitor,
+        PageKind::Approvals => LucideIcon::ShieldCheck,
+        PageKind::Triggers => LucideIcon::Clock,
+        PageKind::Memory => LucideIcon::BookOpen,
+        PageKind::Notifications => LucideIcon::Bell,
+        PageKind::Settings => LucideIcon::Settings,
     }
 }

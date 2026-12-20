@@ -13,7 +13,6 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
     let (w, h) = s.pip.size();
     let agent = s.current_agent();
     let agent_name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
-    let agent_color = t.agent_for(&agent_name, agent.and_then(|a| a.color.as_deref()));
     let chat_title = s.active_chat_id().and_then(|id| s.session(id)).map(|c| c.display_title().to_string()).unwrap_or_else(|| agent_name.clone());
 
     let vp = viewport;
@@ -24,7 +23,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         .px(12.0)
         .gap(8.0)
         .center_y()
-        .child(agent_tile(&agent_name, agent_color, 22.0, t))
+        .child(agent_avatar(s, agent, &agent_name, 22.0, t))
         .child(
             col()
                 .grow(1.0)
@@ -36,12 +35,12 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         )
         .child(icon_button(
             "pip-minimize",
-            if s.pip.minimized { &CHEVRON_UP } else { &CHEVRON_DOWN },
+            if s.pip.minimized { LucideIcon::Maximize2 } else { LucideIcon::Minimize2 },
             if s.pip.minimized { "Expand chat popup" } else { "Minimize chat popup" },
             t,
             move |s| s.pip.toggle_minimized(vp),
         ))
-        .child(icon_button("pip-close-canvas", &CLOSE, "Return to full chat", t, |s| s.close_canvas()))
+        .child(icon_button("pip-close-canvas", LucideIcon::X, "Return to full chat", t, |s| s.close_canvas()))
         .on_drag(move |s: &mut Pim, d: &mut Drag, _| match d.phase {
             DragPhase::Down => s.pip.begin_drag(vp),
             DragPhase::Move => s.pip.drag_by(d.dx, d.dy, vp),
@@ -80,7 +79,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
                             .w_full()
                             .items_start()
                             .gap(6.0)
-                            .child(agent_tile(&agent_name, agent_color, 18.0, t))
+                            .child(agent_avatar(s, agent, &agent_name, 18.0, t))
                             .child(text(pim_client::transcript::truncate(body, 200)).font(font(12.5, 400.0)).color(t.foreground).wrap().shrink()),
                     );
                 }
@@ -112,7 +111,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         .role("button")
         .label("Send")
         .fill(if has_text { t.primary } else { t.secondary })
-        .child(icon_el(&SEND, 13.0, if has_text { t.primary_foreground } else { t.muted_foreground }));
+        .child(icon_el(LucideIcon::ArrowUp, 13.5, if has_text { t.primary_foreground } else { t.muted_foreground }));
     if has_text {
         send_btn = send_btn.focusable(true).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send_pip(tx));
     }

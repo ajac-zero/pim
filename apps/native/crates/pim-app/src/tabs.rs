@@ -166,18 +166,61 @@ pub struct TabLayout {
 pub const TAB_MAX_WIDTH: f32 = 216.0;
 pub const TAB_ICON_ONLY_THRESHOLD: f32 = 104.0;
 pub const TAB_MIN_ICON_WIDTH: f32 = 44.0;
-/// Reserved width for the `+` new-tab button and horizontal chrome margins.
-const TAB_BAR_RESERVED: f32 = 88.0;
+/// Horizontal gap between adjacent tabs in the top strip.
+pub const TAB_GAP: f32 = 4.0;
+/// Leading safe-area inset on macOS to clear the top-left traffic-light window controls.
+pub const TAB_BAR_MACOS_LEADING_INSET: f32 = 78.0;
+/// Leading padding on Linux and Windows (where native window controls sit outside the tab strip).
+pub const TAB_BAR_DEFAULT_LEADING_INSET: f32 = 8.0;
+/// Trailing width reserved for the `+` new-tab button, margins, and trailing window-drag region.
+pub const TAB_BAR_TRAILING_RESERVED: f32 = 52.0;
 
-/// Computes how wide each tab should be and whether tabs collapse to icon-only mode.
-pub fn compute_tab_layout(window_width: f32, tab_count: usize) -> TabLayout {
+/// Platform default leading inset before the first tab.
+#[cfg(test)]
+pub const fn platform_tab_bar_leading_inset() -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        TAB_BAR_MACOS_LEADING_INSET
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        TAB_BAR_DEFAULT_LEADING_INSET
+    }
+}
+
+/// Computes the effective leading safe-area inset before the first tab.
+///
+/// On macOS windowed mode, reserves at least [`TAB_BAR_MACOS_LEADING_INSET`] (or the OS-reported
+/// `titlebar_inset` plus breathing room when wider) so traffic lights sit cleanly to the left of
+/// the first tab. In macOS full-screen mode (where traffic lights hide) and on Linux/Windows,
+/// returns [`TAB_BAR_DEFAULT_LEADING_INSET`].
+pub fn effective_tab_bar_leading_inset(is_macos: bool, reported_titlebar_inset: f32, is_full_screen: bool) -> f32 {
+    if !is_macos || is_full_screen {
+        return TAB_BAR_DEFAULT_LEADING_INSET;
+    }
+    let from_os = if reported_titlebar_inset > 0.0 { reported_titlebar_inset + 6.0 } else { 0.0 };
+    from_os.max(TAB_BAR_MACOS_LEADING_INSET)
+}
+
+/// Computes how wide each tab should be and whether tabs collapse to icon-only mode for a given
+/// leading safe-area inset.
+pub fn compute_tab_layout_with_inset(window_width: f32, tab_count: usize, leading_inset: f32) -> TabLayout {
     let count = tab_count.max(1) as f32;
-    let usable = (window_width - TAB_BAR_RESERVED).max(TAB_MIN_ICON_WIDTH);
+    let gaps = TAB_GAP * (tab_count.saturating_sub(1) as f32);
+    let reserved = leading_inset.max(0.0) + TAB_BAR_TRAILING_RESERVED + gaps;
+    let usable = (window_width - reserved).max(TAB_MIN_ICON_WIDTH);
     let raw = usable / count;
     let tab_width = raw.clamp(TAB_MIN_ICON_WIDTH, TAB_MAX_WIDTH);
     let icon_only = tab_width < TAB_ICON_ONLY_THRESHOLD;
     let show_close_on_inactive = tab_width >= 132.0;
     TabLayout { tab_width, icon_only, show_close_on_inactive }
+}
+
+/// Computes how wide each tab should be and whether tabs collapse to icon-only mode using the
+/// current platform's default leading inset.
+#[cfg(test)]
+pub fn compute_tab_layout(window_width: f32, tab_count: usize) -> TabLayout {
+    compute_tab_layout_with_inset(window_width, tab_count, platform_tab_bar_leading_inset())
 }
 
 /// Ordered collection of open tabs and the active tab index. Always holds at least one tab.
@@ -457,6 +500,28 @@ mod tests {
         let tiny = compute_tab_layout(400.0, 20);
         assert!(tiny.icon_only);
         assert_eq!(tiny.tab_width, TAB_MIN_ICON_WIDTH);
+    }
+
+    #[test]
+    fn macos_leading_safe_area_inset_is_reserved_and_subtracted_from_tab_widths() {
+        // Windowed macOS reserves >= 78px for the traffic lights; larger OS-reported insets get breathing room.
+        assert_eq!(effective_tab_bar_leading_inset(true, 0.0, false), TAB_BAR_MACOS_LEADING_INSET);
+        assert_eq!(effective_tab_bar_leading_inset(true, 67.0, false), TAB_BAR_MACOS_LEADING_INSET);
+        assert_eq!(effective_tab_bar_leading_inset(true, 76.0, false), 82.0);
+        // Full-screen macOS (traffic lights hidden) and Linux/Windows use the compact 8px leading padding.
+        assert_eq!(effective_tab_bar_leading_inset(true, 76.0, true), TAB_BAR_DEFAULT_LEADING_INSET);
+        assert_eq!(effective_tab_bar_leading_inset(false, 76.0, false), TAB_BAR_DEFAULT_LEADING_INSET);
+
+        // Subtracting the macOS leading inset narrows tabs and triggers icon-only collapse sooner without clipping.
+        let mac = compute_tab_layout_with_inset(920.0, 8, TAB_BAR_MACOS_LEADING_INSET);
+        let non_mac = compute_tab_layout_with_inset(920.0, 8, TAB_BAR_DEFAULT_LEADING_INSET);
+        assert!(mac.tab_width < non_mac.tab_width, "macOS leading inset must reduce per-tab width: mac={mac:?} non_mac={non_mac:?}");
+        assert!(mac.icon_only, "8 tabs at 920px with 78px macOS inset should collapse to icon-only");
+        assert!(!non_mac.icon_only, "8 tabs at 920px with 8px inset still fit titles");
+
+        // Total strip footprint fits cleanly inside the window width with room for the trailing drag area.
+        let occupied = TAB_BAR_MACOS_LEADING_INSET + 8.0 * mac.tab_width + 7.0 * TAB_GAP + TAB_BAR_TRAILING_RESERVED;
+        assert!(occupied <= 920.0 + 0.01, "occupied width {occupied} must fit inside 920px");
     }
 
     #[test]

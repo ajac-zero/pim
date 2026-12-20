@@ -1,7 +1,7 @@
 //! The sign-in screen in Apple macOS Sequoia styling: calm ceramic-white / warm-dark canvas, elevated frosted form,
 //! server + API token fields, and one Apple cobalt Connect button.
 
-use rune::{El, col, row, text, text_input};
+use rune::{El, col, el, row, text, text_input};
 
 use crate::state::Pim;
 use crate::theme::Tokens;
@@ -51,5 +51,11 @@ pub fn auth(s: &Pim, t: &Tokens) -> El {
         )
         .wrap(),
     );
-    col().w_full().h_full().fill(t.background).center().child(form)
+    col()
+        .w_full()
+        .h_full()
+        .fill(t.background)
+        .center()
+        .child(el().absolute(0.0, 0.0).w_full().h(crate::view::tab_bar::TAB_BAR_HEIGHT).window_drag())
+        .child(form)
 }

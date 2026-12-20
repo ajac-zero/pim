@@ -207,9 +207,11 @@ impl Platform for MacPlatform {
     }
 
     fn open_settings(&self, pane: Pane) -> Result<(), PlatformError> {
-        Command::new("/usr/bin/open").arg(settings_url(pane)).status().map_err(|e| PlatformError::Failed(e.to_string())).and_then(|s| {
-            if s.success() { Ok(()) } else { Err(PlatformError::Failed("System Settings did not open.".into())) }
-        })
+        Command::new("/usr/bin/open")
+            .arg(settings_url(pane))
+            .status()
+            .map_err(|e| PlatformError::Failed(e.to_string()))
+            .and_then(|s| if s.success() { Ok(()) } else { Err(PlatformError::Failed("System Settings did not open.".into())) })
     }
 
     fn screenshot_png(&self) -> Result<Vec<u8>, PlatformError> {
@@ -249,7 +251,11 @@ impl Platform for MacPlatform {
             let Some(dict) = item.downcast::<CFDictionary>() else { continue };
             // SAFETY: the dictionary of a window's info has string keys and CF values.
             let dict: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(dict.as_concrete_TypeRef() as CFDictionaryRef) };
-            let (Some(id), Some(pid)) = (dict_value(&dict, "kCGWindowNumber").as_ref().and_then(as_i64), dict_value(&dict, "kCGWindowOwnerPID").as_ref().and_then(as_i64)) else { continue };
+            let (Some(id), Some(pid)) =
+                (dict_value(&dict, "kCGWindowNumber").as_ref().and_then(as_i64), dict_value(&dict, "kCGWindowOwnerPID").as_ref().and_then(as_i64))
+            else {
+                continue;
+            };
             let bounds = dict_value(&dict, "kCGWindowBounds").and_then(|b| b.downcast::<CFDictionary>()).map(|b| {
                 // SAFETY: the bounds are a dictionary of string keys and numbers.
                 let b: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(b.as_concrete_TypeRef() as CFDictionaryRef) };
@@ -411,14 +417,22 @@ fn ax_point(element: AXUIElementRef, name: &str) -> Option<(f64, f64)> {
     let value = ax_attribute(element, name)?;
     let mut point = CGPoint { x: 0.0, y: 0.0 };
     // SAFETY: `value` is an AXValue; the type is checked before it is read into a point.
-    unsafe { (AXValueGetType(value.as_CFTypeRef()) == AX_VALUE_CG_POINT && AXValueGetValue(value.as_CFTypeRef(), AX_VALUE_CG_POINT, &mut point as *mut CGPoint as *mut c_void)).then_some((point.x, point.y)) }
+    unsafe {
+        (AXValueGetType(value.as_CFTypeRef()) == AX_VALUE_CG_POINT
+            && AXValueGetValue(value.as_CFTypeRef(), AX_VALUE_CG_POINT, &mut point as *mut CGPoint as *mut c_void))
+        .then_some((point.x, point.y))
+    }
 }
 
 fn ax_size(element: AXUIElementRef, name: &str) -> Option<(f64, f64)> {
     let value = ax_attribute(element, name)?;
     let mut size = CGSize { width: 0.0, height: 0.0 };
     // SAFETY: as in `ax_point`.
-    unsafe { (AXValueGetType(value.as_CFTypeRef()) == AX_VALUE_CG_SIZE && AXValueGetValue(value.as_CFTypeRef(), AX_VALUE_CG_SIZE, &mut size as *mut CGSize as *mut c_void)).then_some((size.width, size.height)) }
+    unsafe {
+        (AXValueGetType(value.as_CFTypeRef()) == AX_VALUE_CG_SIZE
+            && AXValueGetValue(value.as_CFTypeRef(), AX_VALUE_CG_SIZE, &mut size as *mut CGSize as *mut c_void))
+        .then_some((size.width, size.height))
+    }
 }
 
 const MAX_DEPTH: usize = 12;

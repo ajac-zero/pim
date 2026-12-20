@@ -90,7 +90,8 @@ impl Spool {
     pub fn open(dir: &Path, limits: SpoolLimits) -> std::io::Result<Spool> {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        let mut spool = Spool { path: dir.join("spool.jsonl"), limits, epoch: None, next_seq: 1, entries: BTreeMap::new(), bytes: 0, ended: BTreeMap::new(), log_lines: 0 };
+        let mut spool =
+            Spool { path: dir.join("spool.jsonl"), limits, epoch: None, next_seq: 1, entries: BTreeMap::new(), bytes: 0, ended: BTreeMap::new(), log_lines: 0 };
         if let Ok(text) = std::fs::read_to_string(&spool.path) {
             for line in text.lines() {
                 // A line cut short by a crash is the end of what was written; everything before it stands.

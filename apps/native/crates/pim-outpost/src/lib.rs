@@ -4,14 +4,19 @@ pub mod browser;
 pub mod coding;
 pub mod control;
 pub mod credentials;
+pub mod engine;
 pub mod error;
+pub mod events;
 pub mod exec;
 pub mod files;
 pub mod journal;
+pub mod outpost;
 pub mod pairing;
 pub mod platform;
 pub mod protocol;
+pub mod session;
 pub mod triggers;
+pub mod watch;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
@@ -29,7 +34,11 @@ pub(crate) mod testutil {
             // SAFETY: signal 0 only asks whether the process exists.
             let exists = unsafe { libc::kill(pid, 0) } == 0;
             // A zombie only waits to be reaped: `ps` says `Z` for its state (macOS has no /proc).
-            let zombie = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim_start().starts_with('Z')).unwrap_or(false);
+            let zombie = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim_start().starts_with('Z'))
+                .unwrap_or(false);
             if !exists || zombie {
                 return true;
             }

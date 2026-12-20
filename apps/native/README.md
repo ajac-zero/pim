@@ -8,6 +8,7 @@ workspace: nothing here is built or tested by the Node tooling.
 | Crate | What it is |
 | --- | --- |
 | `crates/pim-client` | A client of Pim with no UI in it: the REST API, the Live protocol, credentials, the transcript rules. |
+| `crates/pim-outpost` | The Outpost engine: pairs this computer with a Pim and answers its calls (files, commands, browser, coding workspaces, triggers). Pure Rust, no UI. |
 | `crates/pim-app` | The window: Tokyo Night themes, sidebar, chat, canvas, settings. Binary `pim`. |
 | `scripts/build-macos-app.sh` | Builds `dist/Pim.app`. |
 
@@ -82,3 +83,19 @@ to a custom `@OpenLink(url)` action (`ui_host.rs`, `through_open_link`); the fil
 The Outpost screen lists paired computers (`GET /api/outposts`) and `pim-client` can pair and revoke them, but the Outpost itself is
 Milestone 2. Also not done: images and attachments in replies and the composer, approvals, message times and hover actions, chat tabs
 and folders, and the app's icon.
+
+## The Outpost engine
+
+`crates/pim-outpost` is `services/computer/pim-computer.ts` and its macOS Outpost in Rust, with the same wire protocol (`packages/app/src/relay.ts` reads it): it connects out to `<Pim>/api/computer/connect` with a device token (`pimc_…`), says `hello` with what it can truthfully do, and answers calls. `pim-app` does not use it yet.
+
+- `session.rs` is the WebSocket: header auth, `ping`, a doubling wait between tries, close code 4409 (another computer took the token) stops it for good.
+- `engine.rs` routes calls. Each connection is a `Link` that owns what it started; when it closes, its commands, browser channels, watches and observers end, and nothing answers later on another connection.
+- `control.rs` holds the six states of each capability, Pause, local revocation, the session epoch (a call naming an older `expectedEpoch` is refused) and the tasks Stop may end, each by its own process group (`killpg`) and nothing else.
+- `journal.rs` is the `0600` receipt journal in a `0700` folder, with secrets scrubbed; an operation left `started` by a restart is `unknown` and is not run again.
+- `files.rs` resolves paths under `/workspace`, then opens every component with `O_NOFOLLOW` (`openat`), so a link swapped in after the check is an error. Writes take `expectedHash` and answer a typed conflict.
+- `exec.rs` runs a login shell with `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin` on `PATH`, in its own process group.
+- `browser/` starts Chrome with its own profile (`--use-mock-keychain` on macOS) and relays the space's DevTools messages; `browser/cdp.rs` is a small DevTools client.
+- `coding.rs` and `triggers/` are the coding workspaces and the `triggers.v1` runtime (poll and stream; a `process` watch is reported `process_unsupported`).
+- `platform/` is the part that differs by OS: on macOS the Keychain, `CGPreflightScreenCaptureAccess` and `AXIsProcessTrusted`, `CGWindowListCreateImage`, `AXUIElement` and `CGEvent`; on Linux every desktop call says it is unsupported. The checks that make input safe (the target window is still there, in front and under the point; modifiers are released when work stops) are in `platform/mod.rs` and tested with a fake desktop.
+
+The macOS code only compiles on macOS; its logic was checked from Linux with `cargo check --target aarch64-apple-darwin` on the modules that need no C toolchain. The browser test needs Chrome (`PIM_TEST_CHROME=/path/to/chrome`) and skips itself without one.

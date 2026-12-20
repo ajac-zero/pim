@@ -55,7 +55,11 @@ impl CdpClient {
         match self.socket.read() {
             Ok(Message::Text(text)) => {
                 let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else { return Ok(()) };
-                if message.get("id").is_some() { answers.push(message) } else { self.events.push_back(message) }
+                if message.get("id").is_some() {
+                    answers.push(message)
+                } else {
+                    self.events.push_back(message)
+                }
                 Ok(())
             }
             Ok(Message::Close(_)) => Err(failure("The browser closed the connection.")),
@@ -95,7 +99,9 @@ impl CdpClient {
     pub fn wait_event(&mut self, method: &str, session: Option<&str>, timeout: Duration) -> Option<Value> {
         let deadline = Instant::now() + timeout;
         loop {
-            let found = self.events.iter().position(|e| e.get("method").and_then(Value::as_str) == Some(method) && (session.is_none() || e.get("sessionId").and_then(Value::as_str) == session));
+            let found = self.events.iter().position(|e| {
+                e.get("method").and_then(Value::as_str) == Some(method) && (session.is_none() || e.get("sessionId").and_then(Value::as_str) == session)
+            });
             if let Some(index) = found {
                 return self.events.remove(index);
             }
@@ -151,14 +157,18 @@ impl Tab {
             return Err(failure(format!("The page did not open: {text}")));
         }
         let session = self.session.clone();
-        self.client.wait_event("Page.loadEventFired", Some(&session), Duration::from_secs(20)).map(|_| ()).ok_or_else(|| failure("The page did not finish loading in 20 seconds."))
+        self.client
+            .wait_event("Page.loadEventFired", Some(&session), Duration::from_secs(20))
+            .map(|_| ())
+            .ok_or_else(|| failure("The page did not finish loading in 20 seconds."))
     }
 
     /// Evaluates a JavaScript expression in the page and gives its value.
     pub fn eval(&mut self, expression: &str) -> Result<Value, CallError> {
         let answer = self.call("Runtime.evaluate", json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }))?;
         if let Some(exception) = answer.get("exceptionDetails") {
-            let text = exception.pointer("/exception/description").or_else(|| exception.get("text")).and_then(Value::as_str).unwrap_or("the page's script failed");
+            let text =
+                exception.pointer("/exception/description").or_else(|| exception.get("text")).and_then(Value::as_str).unwrap_or("the page's script failed");
             return Err(failure(text.to_string()));
         }
         Ok(answer.pointer("/result/value").cloned().unwrap_or(Value::Null))
@@ -209,7 +219,10 @@ impl Tab {
         for ch in text.chars() {
             let key = ch.to_string();
             let (down, up) = if ch == '\n' {
-                (json!({ "type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r" }), json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }))
+                (
+                    json!({ "type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r" }),
+                    json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
+                )
             } else {
                 (json!({ "type": "keyDown", "key": key, "text": key }), json!({ "type": "keyUp", "key": key }))
             };
@@ -243,7 +256,8 @@ impl Tab {
         let document = self.call("DOM.getDocument", json!({ "depth": 0 }))?;
         let root = document.pointer("/root/nodeId").and_then(Value::as_u64).ok_or_else(|| failure("The page has no document."))?;
         let found = self.call("DOM.querySelector", json!({ "nodeId": root, "selector": selector }))?;
-        let node = found.get("nodeId").and_then(Value::as_u64).filter(|n| *n != 0).ok_or_else(|| failure(format!("Nothing on the page matches {selector}.")))?;
+        let node =
+            found.get("nodeId").and_then(Value::as_u64).filter(|n| *n != 0).ok_or_else(|| failure(format!("Nothing on the page matches {selector}.")))?;
         let paths: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
         self.call("DOM.setFileInputFiles", json!({ "files": paths, "nodeId": node })).map(|_| ())
     }
@@ -314,7 +328,7 @@ mod tests {
         assert_eq!(client.call("Target.getTargets", json!({ "x": 1 }), None).unwrap(), json!({ "echo": "Target.getTargets" }));
         assert_eq!(seen.lock().unwrap().iter().map(|r| r["id"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(client.wait_event("Target.targetCreated", None, Duration::from_millis(200)).unwrap()["params"]["n"], 1);
-        assert_eq!(client.wait_event("Target.targetCreated", None, Duration::from_millis(200)).is_some(), true, "the second call's event is still waiting");
+        assert!(client.wait_event("Target.targetCreated", None, Duration::from_millis(200)).is_some(), "the second call's event is still waiting");
         assert!(client.wait_event("Nothing.happens", None, Duration::from_millis(150)).is_none());
     }
 
@@ -412,7 +426,10 @@ mod tests {
         assert_eq!(kinds, ["mouseMoved", "mousePressed", "mouseReleased"]);
         let pressed = sent.iter().find(|r| r["params"]["type"] == "mousePressed").unwrap();
         assert_eq!(pressed["params"], json!({ "type": "mousePressed", "x": 100.5, "y": 40.0, "button": "left", "clickCount": 1 }));
-        assert!(sent[0]["params"]["expression"].as_str().unwrap().contains("document.querySelector(\"#go\")"), "the selector is quoted as JSON, so it cannot break out of the script");
+        assert!(
+            sent[0]["params"]["expression"].as_str().unwrap().contains("document.querySelector(\"#go\")"),
+            "the selector is quoted as JSON, so it cannot break out of the script"
+        );
         let hover_before = seen.lock().unwrap().len();
         tab.hover("#go").unwrap();
         let hovered: Vec<String> = seen.lock().unwrap()[hover_before..].iter().filter_map(|r| r["params"]["type"].as_str().map(str::to_string)).collect();

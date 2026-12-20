@@ -428,7 +428,10 @@ impl Control {
             let wants_screen = s.enabled.contains(&Capability::DesktopRead) || s.enabled.contains(&Capability::DesktopStream);
             let wants_control = s.enabled.contains(&Capability::DesktopControl);
             let wants_apps = s.enabled.contains(&Capability::Apps);
-            if (wants_screen && !s.permissions.screen_recording) || (wants_control && !s.permissions.accessibility) || (wants_apps && !s.permissions.app_management) {
+            if (wants_screen && !s.permissions.screen_recording)
+                || (wants_control && !s.permissions.accessibility)
+                || (wants_apps && !s.permissions.app_management)
+            {
                 return Availability::PermissionBlocked;
             }
         }
@@ -453,15 +456,15 @@ impl Control {
     /// another Outpost's id and a stale epoch all refuse. A capability this build does not have falls through to the router's own `ENOSYS`.
     pub fn check_call(&self, op: &str, args: &Value) -> Option<Refusal> {
         let s = self.lock();
-        if let Some(id) = args.get("outpostId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
-            if id != s.outpost_id {
-                return Some(Refusal { code: "EACCES", message: format!("Call is bound to outpost {id}, not {}", s.outpost_id) });
-            }
+        if let Some(id) = args.get("outpostId").and_then(Value::as_str).filter(|id| !id.is_empty())
+            && id != s.outpost_id
+        {
+            return Some(Refusal { code: "EACCES", message: format!("Call is bound to outpost {id}, not {}", s.outpost_id) });
         }
-        if let Some(expected) = args.get("expectedEpoch").and_then(Value::as_u64) {
-            if expected != s.epoch {
-                return Some(Refusal { code: "ESTALE", message: format!("Stale session epoch {expected}; current epoch is {}", s.epoch) });
-            }
+        if let Some(expected) = args.get("expectedEpoch").and_then(Value::as_u64)
+            && expected != s.epoch
+        {
+            return Some(Refusal { code: "ESTALE", message: format!("Stale session epoch {expected}; current epoch is {}", s.epoch) });
         }
         let capability = capability_for_op(op, args)?;
         if s.paused {
@@ -518,10 +521,10 @@ impl Control {
         let mut pgids = Vec::new();
         for task in &tasks {
             task.cancel.cancel();
-            if let Some(pgid) = task.pgid {
-                if signal_group(pgid, libc::SIGTERM) {
-                    pgids.push(pgid);
-                }
+            if let Some(pgid) = task.pgid
+                && signal_group(pgid, libc::SIGTERM)
+            {
+                pgids.push(pgid);
             }
         }
         kill_groups_later(pgids, grace);
@@ -550,7 +553,9 @@ fn evaluate(s: &State, capability: Capability) -> CapabilityState {
         Apps if !s.apps_supported => Some("App supervision is not enabled on this Outpost"),
         Triggers if !s.triggers_supported => Some("Trigger observers are not enabled on this Outpost"),
         CodingWs if !s.coding_supported => Some("Coding workspaces are not enabled on this Outpost"),
-        DesktopRead | DesktopControl | DesktopStream if s.headless || !s.desktop_supported => Some(if s.headless { "Headless Outpost mode" } else { "No desktop available" }),
+        DesktopRead | DesktopControl | DesktopStream if s.headless || !s.desktop_supported => {
+            Some(if s.headless { "Headless Outpost mode" } else { "No desktop available" })
+        }
         _ => None,
     };
     if let Some(reason) = unsupported {
@@ -578,7 +583,9 @@ fn evaluate(s: &State, capability: Capability) -> CapabilityState {
         DesktopControl if s.platform_is_macos && !s.permissions.accessibility => {
             CapabilityState::because(Status::PermissionBlocked, "Accessibility permission required in System Settings")
         }
-        Apps if s.platform_is_macos && !s.permissions.app_management => CapabilityState::because(Status::PermissionBlocked, "App Management permission required in System Settings"),
+        Apps if s.platform_is_macos && !s.permissions.app_management => {
+            CapabilityState::because(Status::PermissionBlocked, "App Management permission required in System Settings")
+        }
         _ => CapabilityState::of(Status::Enabled),
     }
 }
@@ -608,7 +615,16 @@ pub fn capability_for_op(op: &str, args: &Value) -> Option<Capability> {
 /// Whether an op changes something outside the conversation: it leaves a receipt.
 pub fn is_mutating(op: &str) -> bool {
     matches!(op, "write" | "mkdir" | "rm" | "rename" | "exec" | "static_write" | "static_mkdir")
-        || matches!(op, "coding_ws_create" | "coding_ws_write" | "coding_ws_remove" | "coding_ws_destroy" | "coding_ws_exec_open" | "coding_ws_quiesce" | "coding_ws_unfreeze")
+        || matches!(
+            op,
+            "coding_ws_create"
+                | "coding_ws_write"
+                | "coding_ws_remove"
+                | "coding_ws_destroy"
+                | "coding_ws_exec_open"
+                | "coding_ws_quiesce"
+                | "coding_ws_unfreeze"
+        )
         || op.starts_with("pty_")
         || op.starts_with("app_")
         || matches!(op, "browser_connect" | "browser_stop")

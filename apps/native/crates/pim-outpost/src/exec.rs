@@ -102,12 +102,8 @@ pub fn path_prelude(home: Option<&Path>) -> String {
 
 /// The environment a command starts with, from `source`, with the credential's variables gone and the PATH augmented.
 pub fn child_env(source: &[(String, String)], extra: &[(String, String)], unset: &[String], root: &Path, macos: bool) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = source
-        .iter()
-        .filter(|(k, _)| !INTERNAL_ENV.contains(&k.as_str()))
-        .filter(|(k, _)| !macos || DARWIN_ALLOWLIST.contains(&k.as_str()))
-        .cloned()
-        .collect();
+    let mut env: Vec<(String, String)> =
+        source.iter().filter(|(k, _)| !INTERNAL_ENV.contains(&k.as_str())).filter(|(k, _)| !macos || DARWIN_ALLOWLIST.contains(&k.as_str())).cloned().collect();
     let set = |env: &mut Vec<(String, String)>, key: &str, value: String| {
         env.retain(|(k, _)| k != key);
         env.push((key.to_string(), value));
@@ -163,6 +159,9 @@ impl Bounded {
     }
 }
 
+/// Something that hears a command's output as it comes.
+pub type OutputListener = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct ExecRequest {
     pub command: String,
     pub cwd: PathBuf,
@@ -180,7 +179,7 @@ pub struct ExecRequest {
     pub login: bool,
     pub macos: bool,
     /// Hears the output as it comes, stdout and stderr together.
-    pub on_output: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub on_output: Option<OutputListener>,
 }
 
 impl ExecRequest {
@@ -247,7 +246,9 @@ pub fn run_command(request: ExecRequest, control: Option<&Control>) -> ExecOutpu
 
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => return ExecOutput { exit_code: None, signal: None, stdout: String::new(), stderr: error.to_string(), timed_out: false, truncated: false },
+        Err(error) => {
+            return ExecOutput { exit_code: None, signal: None, stdout: String::new(), stderr: error.to_string(), timed_out: false, truncated: false };
+        }
     };
     let pgid = child.id() as i32;
 
@@ -277,7 +278,10 @@ pub fn run_command(request: ExecRequest, control: Option<&Control>) -> ExecOutpu
     let stderr = Arc::new(Mutex::new(Bounded::new(request.max_bytes)));
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let mut readers = Vec::new();
-    for (stream, sink) in [(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), stdout.clone()), (child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>), stderr.clone())] {
+    for (stream, sink) in [
+        (child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), stdout.clone()),
+        (child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>), stderr.clone()),
+    ] {
         let Some(mut stream) = stream else { continue };
         let hear = request.on_output.clone();
         let done = done_tx.clone();
@@ -304,10 +308,10 @@ pub fn run_command(request: ExecRequest, control: Option<&Control>) -> ExecOutpu
                     }
                 }
             }
-            if let Some(hear) = &hear {
-                if !pending.is_empty() {
-                    hear(&String::from_utf8_lossy(&pending));
-                }
+            if let Some(hear) = &hear
+                && !pending.is_empty()
+            {
+                hear(&String::from_utf8_lossy(&pending));
             }
             let _ = done.send(());
         }));
@@ -333,11 +337,12 @@ pub fn run_command(request: ExecRequest, control: Option<&Control>) -> ExecOutpu
             terminating_since = Some(Instant::now());
             signal_group(pgid, libc::SIGTERM);
         }
-        if let Some(since) = terminating_since {
-            if !killed_hard && since.elapsed() >= request.kill_grace {
-                signal_group(pgid, libc::SIGKILL);
-                killed_hard = true;
-            }
+        if let Some(since) = terminating_since
+            && !killed_hard
+            && since.elapsed() >= request.kill_grace
+        {
+            signal_group(pgid, libc::SIGKILL);
+            killed_hard = true;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -400,7 +405,8 @@ mod tests {
             ("PATH".to_string(), "/usr/bin".to_string()),
             ("KEEP".to_string(), "1".to_string()),
         ];
-        let env = child_env(&source, &[("PIM_COMPUTER_TOKEN".into(), "evil".into()), ("EXTRA".into(), "2".into())], &["KEEP".into()], Path::new("/work"), false);
+        let env =
+            child_env(&source, &[("PIM_COMPUTER_TOKEN".into(), "evil".into()), ("EXTRA".into(), "2".into())], &["KEEP".into()], Path::new("/work"), false);
         let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
         assert_eq!(get("PIM_COMPUTER_TOKEN"), None);
         assert_eq!(get("PIM_URL"), None);

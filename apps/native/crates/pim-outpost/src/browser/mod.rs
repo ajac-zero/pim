@@ -22,7 +22,11 @@ use crate::error::CallError;
 pub fn find_chrome(path_var: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "macos") {
-        for app in ["Google Chrome.app/Contents/MacOS/Google Chrome", "Chromium.app/Contents/MacOS/Chromium", "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"] {
+        for app in [
+            "Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Chromium.app/Contents/MacOS/Chromium",
+            "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        ] {
             candidates.push(Path::new("/Applications").join(app));
             if let Some(home) = home {
                 candidates.push(home.join("Applications").join(app));
@@ -89,11 +93,29 @@ fn http_get_json(port: u16, path: &str) -> Option<Value> {
     use std::io::{Read, Write};
     let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    stream.write_all(format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).ok()?;
+    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    // The body is read by its Content-Length, so a browser that keeps the connection open does not make this wait. (Chrome refuses HTTP/1.0.)
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).ok()?;
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    serde_json::from_slice(&raw[split + 4..]).ok()
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+            let length: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok())?;
+            if raw.len() >= split + 4 + length {
+                return serde_json::from_slice(&raw[split + 4..split + 4 + length]).ok();
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+                return serde_json::from_slice(&raw[split + 4..]).ok();
+            }
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+        if raw.len() > 1 << 20 {
+            return None;
+        }
+    }
 }
 
 /// A DevTools WebSocket over plain TCP, which Chrome serves on loopback only.
@@ -101,8 +123,14 @@ pub fn connect_websocket(url: &str, read_timeout: Duration) -> Result<WebSocket<
     let parsed = url::Url::parse(url).map_err(|_| CallError::new("Chrome gave an address that is not a URL.", "EBROWSER"))?;
     let host = parsed.host_str().unwrap_or("127.0.0.1").to_string();
     let port = parsed.port().unwrap_or(80);
-    let stream = TcpStream::connect_timeout(&std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)).ok().and_then(|mut a| a.next()).ok_or_else(|| CallError::new("Couldn't connect to the browser.", "EBROWSER"))?, Duration::from_secs(5))
-        .map_err(|_| CallError::new("Couldn't connect to the browser.", "EBROWSER"))?;
+    let stream = TcpStream::connect_timeout(
+        &std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+            .ok()
+            .and_then(|mut a| a.next())
+            .ok_or_else(|| CallError::new("Couldn't connect to the browser.", "EBROWSER"))?,
+        Duration::from_secs(5),
+    )
+    .map_err(|_| CallError::new("Couldn't connect to the browser.", "EBROWSER"))?;
     let _ = stream.set_nodelay(true);
     let (mut socket, _) = tungstenite::client(url, stream).map_err(|e| CallError::new(format!("Couldn't connect to the browser: {e}"), "EBROWSER"))?;
     let _ = socket.get_mut().set_read_timeout(Some(read_timeout));
@@ -168,7 +196,14 @@ pub struct BrowserHost {
 
 impl BrowserHost {
     pub fn new(executable: impl Into<PathBuf>, profile: impl Into<PathBuf>, headful: bool) -> BrowserHost {
-        BrowserHost { executable: executable.into(), profile: profile.into(), headful, macos: cfg!(target_os = "macos"), child: Mutex::new(None), start_lock: Mutex::new(()) }
+        BrowserHost {
+            executable: executable.into(),
+            profile: profile.into(),
+            headful,
+            macos: cfg!(target_os = "macos"),
+            child: Mutex::new(None),
+            start_lock: Mutex::new(()),
+        }
     }
 
     pub fn executable(&self) -> &Path {
@@ -234,7 +269,10 @@ impl BrowserHost {
                     let _ = pipe.read_to_string(&mut said);
                 }
                 let tail: String = said.chars().rev().take(2000).collect::<Vec<_>>().into_iter().rev().collect();
-                return Err(CallError::new(format!("The browser quit as it started: {}", if tail.trim().is_empty() { "it said nothing" } else { tail.trim() }), "EBROWSER"));
+                return Err(CallError::new(
+                    format!("The browser quit as it started: {}", if tail.trim().is_empty() { "it said nothing" } else { tail.trim() }),
+                    "EBROWSER",
+                ));
             }
             if Instant::now() > deadline {
                 self.kill();
@@ -254,18 +292,18 @@ impl BrowserHost {
 
     /// Asks the browser to quit, which saves its profile, and ends it if it has not after a while.
     pub fn stop(&self) {
-        if let Some(address) = self.address() {
-            if let Ok(mut socket) = connect_websocket(&address, Duration::from_millis(200)) {
-                let _ = socket.send(Message::text(json!({ "id": 1, "method": "Browser.close" }).to_string()));
-                let deadline = Instant::now() + Duration::from_secs(15);
-                while Instant::now() < deadline {
-                    let exited = self.child.lock().unwrap().as_mut().map(|c| c.try_wait().ok().flatten().is_some());
-                    if exited.unwrap_or_else(|| !self.running()) {
-                        break;
-                    }
-                    let _ = socket.read();
-                    std::thread::sleep(Duration::from_millis(100));
+        if let Some(address) = self.address()
+            && let Ok(mut socket) = connect_websocket(&address, Duration::from_millis(200))
+        {
+            let _ = socket.send(Message::text(json!({ "id": 1, "method": "Browser.close" }).to_string()));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                let exited = self.child.lock().unwrap().as_mut().map(|c| c.try_wait().ok().flatten().is_some());
+                if exited.unwrap_or_else(|| !self.running()) {
+                    break;
                 }
+                let _ = socket.read();
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
         self.kill();
@@ -289,7 +327,18 @@ impl Drop for BrowserHost {
 /// The DevTools methods that act on a page. While the person has the browser, a message with one of these is answered with an error instead of
 /// being sent to Chrome, so an agent never clicks over what they are doing.
 pub fn acts_on_page(method: &str) -> bool {
-    ["Input.", "DOM.setFileInputFiles", "Page.navigate", "Page.reload", "Page.handleJavaScriptDialog", "Target.createTarget", "Target.closeTarget", "Browser.close"].iter().any(|p| method.starts_with(p))
+    [
+        "Input.",
+        "DOM.setFileInputFiles",
+        "Page.navigate",
+        "Page.reload",
+        "Page.handleJavaScriptDialog",
+        "Target.createTarget",
+        "Target.closeTarget",
+        "Browser.close",
+    ]
+    .iter()
+    .any(|p| method.starts_with(p))
 }
 
 #[cfg(test)]
@@ -347,7 +396,15 @@ mod tests {
 
     #[test]
     fn only_page_acting_methods_are_held_back_from_an_agent() {
-        for held in ["Input.dispatchMouseEvent", "Page.navigate", "Page.reload", "Target.createTarget", "Browser.close", "DOM.setFileInputFiles", "Page.handleJavaScriptDialog"] {
+        for held in [
+            "Input.dispatchMouseEvent",
+            "Page.navigate",
+            "Page.reload",
+            "Target.createTarget",
+            "Browser.close",
+            "DOM.setFileInputFiles",
+            "Page.handleJavaScriptDialog",
+        ] {
             assert!(acts_on_page(held), "{held}");
         }
         for free in ["Page.captureScreenshot", "Runtime.evaluate", "DOM.getDocument", "Target.attachToTarget", "Page.enable"] {

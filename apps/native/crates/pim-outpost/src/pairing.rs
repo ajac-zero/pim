@@ -1,8 +1,8 @@
 //! Pairing and revoking this computer with a Pim: `POST /api/outposts` makes a new device (with its own `pimc_` token) beside any others, and
 //! `DELETE /api/outposts/:id` revokes exactly one. The person's own API token authorizes both; the device token never does.
 
-use pim_client::api::{HttpRequest, HttpResponse, Method, Transport};
 use pim_client::ServerUrl;
+use pim_client::api::{HttpRequest, HttpResponse, Method, Transport};
 use serde_json::{Value, json};
 
 use crate::credentials::{DeviceCredentials, DeviceStore};
@@ -22,7 +22,12 @@ fn refusal(status: u16, body: &[u8], requested_name: &str) -> Error {
     if status == 409 {
         let code = field("error").unwrap_or_default().to_lowercase();
         let text = message.clone().unwrap_or_default().to_lowercase();
-        if code == "conflict" || code == "outpost_name_taken" || text.contains("already paired") || text.contains("already exists") || text.contains("outpost named") {
+        if code == "conflict"
+            || code == "outpost_name_taken"
+            || text.contains("already paired")
+            || text.contains("already exists")
+            || text.contains("outpost named")
+        {
             return Error::Pairing(format!("An Outpost named “{requested_name}” already exists. Choose another name or revoke it first."));
         }
     }

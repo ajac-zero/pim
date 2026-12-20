@@ -25,13 +25,31 @@ pub const MAX_INBOUND_BYTES: usize = 8 * 1024 * 1024;
 /// What the space can say to this computer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inbound {
-    Call { id: String, op: String, args: Value },
+    Call {
+        id: String,
+        op: String,
+        args: Value,
+    },
     /// `cancel` or `abort`: one call by id, or every call when no id is named.
-    Cancel { id: Option<String> },
-    Cdp { channel: u64, data: String },
-    ExecIn { channel: u64, data: Option<String>, end: bool },
-    ExecPause { channel: u64, paused: bool },
-    ExecClose { channel: u64 },
+    Cancel {
+        id: Option<String>,
+    },
+    Cdp {
+        channel: u64,
+        data: String,
+    },
+    ExecIn {
+        channel: u64,
+        data: Option<String>,
+        end: bool,
+    },
+    ExecPause {
+        channel: u64,
+        paused: bool,
+    },
+    ExecClose {
+        channel: u64,
+    },
     /// A `triggers.v1` frame, without its envelope.
     Triggers(String),
     Pong,
@@ -182,7 +200,10 @@ mod tests {
     fn streams_and_pong() {
         assert_eq!(parse_inbound("pong"), Inbound::Pong);
         assert_eq!(parse_inbound(r#"{"type":"cdp","channel":3,"data":"{}"}"#), Inbound::Cdp { channel: 3, data: "{}".into() });
-        assert_eq!(parse_inbound(r#"{"type":"ws_exec_in","channel":9,"data":"hi","end":true}"#), Inbound::ExecIn { channel: 9, data: Some("hi".into()), end: true });
+        assert_eq!(
+            parse_inbound(r#"{"type":"ws_exec_in","channel":9,"data":"hi","end":true}"#),
+            Inbound::ExecIn { channel: 9, data: Some("hi".into()), end: true }
+        );
         assert_eq!(parse_inbound(r#"{"type":"ws_exec_pause","channel":9,"paused":true}"#), Inbound::ExecPause { channel: 9, paused: true });
         assert_eq!(parse_inbound(r#"{"type":"ws_exec_close","channel":9}"#), Inbound::ExecClose { channel: 9 });
         assert_eq!(parse_inbound(r#"{"type":"pimos_reply"}"#), Inbound::Ignored);

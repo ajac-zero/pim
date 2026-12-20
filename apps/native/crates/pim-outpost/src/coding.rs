@@ -71,6 +71,13 @@ struct SessionState {
     groups: Vec<i32>,
 }
 
+/// How a write to a session file is made.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WriteOptions {
+    pub truncate: bool,
+    pub mode: Option<u32>,
+}
+
 pub struct ExecInput {
     pub session_id: String,
     pub cmd: Vec<String>,
@@ -83,7 +90,8 @@ pub struct ExecInput {
 
 impl ExecInput {
     pub fn from_args(args: &Value) -> Result<ExecInput, CallError> {
-        let cmd: Vec<String> = args.get("cmd").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let cmd: Vec<String> =
+            args.get("cmd").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
         if cmd.is_empty() {
             return Err(CallError::invalid("cmd must be a non-empty argv"));
         }
@@ -91,7 +99,11 @@ impl ExecInput {
             session_id: args.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string(),
             cmd,
             cwd: args.get("cwd").and_then(Value::as_str).map(str::to_string),
-            env: args.get("env").and_then(Value::as_object).map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default(),
+            env: args
+                .get("env")
+                .and_then(Value::as_object)
+                .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect())
+                .unwrap_or_default(),
             stdin: args.get("stdin").and_then(Value::as_str).map(str::to_string),
             timeout: Duration::from_millis(args.get("timeoutMs").and_then(Value::as_u64).unwrap_or(120_000).max(1)),
             quiesce_token: args.get("quiesceToken").and_then(Value::as_str).map(str::to_string),
@@ -144,6 +156,10 @@ impl ExecHandle {
     pub fn pgid(&self) -> i32 {
         self.0.pgid
     }
+    /// Whether the command has ended and said so.
+    pub fn is_finished(&self) -> bool {
+        self.0.finished.load(Ordering::SeqCst)
+    }
 }
 
 pub struct CodingEngine {
@@ -169,7 +185,12 @@ fn fail<T>(code: &str, message: impl Into<String>) -> Result<T, CallError> {
 
 impl CodingEngine {
     pub fn new(base: impl Into<PathBuf>) -> CodingEngine {
-        CodingEngine { base: base.into(), instance_id: uuid::Uuid::new_v4().to_string(), sessions: Mutex::new(HashMap::new()), locks: Mutex::new(HashMap::new()) }
+        CodingEngine {
+            base: base.into(),
+            instance_id: uuid::Uuid::new_v4().to_string(),
+            sessions: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+        }
     }
 
     fn dir(&self, session: &str) -> Result<PathBuf, CallError> {
@@ -266,12 +287,18 @@ impl CodingEngine {
 
     pub fn list_sessions(&self) -> CallResult {
         std::fs::create_dir_all(&self.base).map_err(|e| CallError::from_io(&e, "sessions"))?;
-        let mut names: Vec<String> = std::fs::read_dir(&self.base).map_err(|e| CallError::from_io(&e, "sessions"))?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> = std::fs::read_dir(&self.base)
+            .map_err(|e| CallError::from_io(&e, "sessions"))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
         names.sort();
         let mut out = Vec::new();
         for name in names.into_iter().filter(|n| valid_session(n)) {
             // A half-made session directory is not a session.
-            if let Ok(meta) = std::fs::read(self.base.join(&name).join("meta.json")).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Meta>(&b).map_err(|_| ())) {
+            if let Ok(meta) =
+                std::fs::read(self.base.join(&name).join("meta.json")).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Meta>(&b).map_err(|_| ()))
+            {
                 out.push(json!({ "sessionId": name, "createdAt": meta.created_at }));
             }
         }
@@ -281,7 +308,13 @@ impl CodingEngine {
     fn stat_json(path: &Path) -> Result<Value, std::io::Error> {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path)?;
-        let kind = if meta.file_type().is_symlink() { "symlink" } else if meta.is_dir() { "dir" } else { "file" };
+        let kind = if meta.file_type().is_symlink() {
+            "symlink"
+        } else if meta.is_dir() {
+            "dir"
+        } else {
+            "file"
+        };
         Ok(json!({
             "name": path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             "type": kind,
@@ -291,7 +324,13 @@ impl CodingEngine {
         }))
     }
 
-    fn guarded<T>(&self, session: &str, token: Option<&str>, writable: bool, f: impl FnOnce(&Arc<Mutex<SessionState>>) -> Result<T, CallError>) -> Result<T, CallError> {
+    fn guarded<T>(
+        &self,
+        session: &str,
+        token: Option<&str>,
+        writable: bool,
+        f: impl FnOnce(&Arc<Mutex<SessionState>>) -> Result<T, CallError>,
+    ) -> Result<T, CallError> {
         self.with_session(session, || {
             let state = self.load(session)?;
             Self::check_frozen(&state.lock().unwrap(), token, writable)?;
@@ -334,7 +373,8 @@ impl CodingEngine {
         })
     }
 
-    pub fn write(&self, session: &str, rel: &str, offset: u64, data_b64: &str, truncate: bool, mode: Option<u32>, token: Option<&str>) -> CallResult {
+    pub fn write(&self, session: &str, rel: &str, offset: u64, data_b64: &str, options: WriteOptions, token: Option<&str>) -> CallResult {
+        let WriteOptions { truncate, mode } = options;
         self.guarded(session, token, true, |state| {
             if rel.is_empty() || rel == "/workspace" {
                 return fail("EISDIR", format!("{rel} is the workspace directory"));
@@ -344,10 +384,10 @@ impl CodingEngine {
             state.lock().unwrap().writes += 1;
             let done = (|| {
                 let comps = ws.resolve(&virtual_path, true)?;
-                if let Some((_, parents)) = comps.split_last() {
-                    if !parents.is_empty() {
-                        ws.mkdir(&ws.virtual_of(parents), true)?;
-                    }
+                if let Some((_, parents)) = comps.split_last()
+                    && !parents.is_empty()
+                {
+                    ws.mkdir(&ws.virtual_of(parents), true)?;
                 }
                 let io = |e: std::io::Error| CallError::from_io(&e, rel);
                 let mode_bits = mode.map(|m| m & 0o777);
@@ -417,7 +457,10 @@ impl CodingEngine {
             }
             let (alive, scanned) = self.scan_alive(session, &s.meta);
             if s.meta.uncertain || s.meta.ever_spawned || !scanned || alive > 0 {
-                return fail("quiesce_unverifiable", "this coding session cannot be proven free of running commands, so it is retained instead of being backed up and deleted");
+                return fail(
+                    "quiesce_unverifiable",
+                    "this coding session cannot be proven free of running commands, so it is retained instead of being backed up and deleted",
+                );
             }
             let frozen = Frozen { token: uuid::Uuid::new_v4().to_string(), instance_id: self.instance_id.clone(), at: now_ms() };
             s.meta.frozen = Some(frozen.clone());
@@ -576,14 +619,23 @@ impl CodingEngine {
                 })
                 .collect();
             let mut command = Command::new(&argv[0]);
-            command.args(&argv[1..]).current_dir(&cwd).env_clear().envs(self.child_env(&session, &input.env)?).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            command
+                .args(&argv[1..])
+                .current_dir(&cwd)
+                .env_clear()
+                .envs(self.child_env(&session, &input.env)?)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             command.process_group(0);
             let mut child = match command.spawn() {
                 Ok(child) => child,
                 Err(e) => {
                     // The command could not start: it is reported as the command's own failure, as a shell would.
                     on_event(json!({ "type": "stderr", "data": format!("failed to start {}: {e}\n", input.cmd[0]) }));
-                    on_event(json!({ "type": "exit", "code": Value::Null, "signal": if e.kind() == std::io::ErrorKind::NotFound { "ENOENT" } else { "SIGKILL" } }));
+                    on_event(
+                        json!({ "type": "exit", "code": Value::Null, "signal": if e.kind() == std::io::ErrorKind::NotFound { "ENOENT" } else { "SIGKILL" } }),
+                    );
                     return Err(CallError::new(format!("failed to start {}: {e}", input.cmd[0]), "SPAWN"));
                 }
             };
@@ -610,14 +662,17 @@ impl CodingEngine {
             Ok((running, child, state))
         })?;
 
-        if let Some(text) = &input.stdin {
-            if let Some(mut stdin) = running.stdin.lock().unwrap().take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
+        if let Some(text) = &input.stdin
+            && let Some(mut stdin) = running.stdin.lock().unwrap().take()
+        {
+            let _ = stdin.write_all(text.as_bytes());
         }
         let timed_out = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::new();
-        for (kind, stream) in [("stdout", child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>)), ("stderr", child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>))] {
+        for (kind, stream) in [
+            ("stdout", child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>)),
+            ("stderr", child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>)),
+        ] {
             let Some(mut stream) = stream else { continue };
             let (running, emit) = (running.clone(), on_event.clone());
             readers.push(std::thread::spawn(move || {
@@ -788,11 +843,11 @@ mod tests {
         let made = engine.create("s1").unwrap();
         assert_eq!(made["sessionId"], "s1");
         assert_eq!(engine.create("s1").unwrap()["createdAt"], made["createdAt"], "creating again is a no-op");
-        engine.write("s1", "src/a.txt", 0, &B64.encode("hello world"), false, None, None).unwrap();
-        engine.write("s1", "/workspace/src/a.txt", 6, &B64.encode("there"), false, None, None).unwrap();
+        engine.write("s1", "src/a.txt", 0, &B64.encode("hello world"), WriteOptions { truncate: false, mode: None }, None).unwrap();
+        engine.write("s1", "/workspace/src/a.txt", 6, &B64.encode("there"), WriteOptions { truncate: false, mode: None }, None).unwrap();
         let read = engine.read("s1", "src/a.txt", 0, 100, None).unwrap();
         assert_eq!(B64.decode(read["data"].as_str().unwrap()).unwrap(), b"hello there");
-        engine.write("s1", "src/a.txt", 0, &B64.encode("x"), true, Some(0o600), None).unwrap();
+        engine.write("s1", "src/a.txt", 0, &B64.encode("x"), WriteOptions { truncate: true, mode: Some(0o600) }, None).unwrap();
         let stat = engine.stat("s1", "src/a.txt", None).unwrap();
         assert_eq!((stat["type"].clone(), stat["size"].clone()), (json!("file"), json!(1)));
         assert_eq!(stat["mode"].as_u64().unwrap() & 0o777, 0o600);
@@ -807,9 +862,12 @@ mod tests {
         std::fs::write(dir.path().join("secret"), "s").unwrap();
         std::os::unix::fs::symlink(dir.path().join("secret"), dir.path().join("coding/s1/work/link")).unwrap();
         assert_eq!(engine.read("s1", "link", 0, 10, None).unwrap_err().code.as_deref(), Some("EACCES"));
-        assert_eq!(engine.write("s1", "link", 0, &B64.encode("pwn"), true, None, None).unwrap_err().code.as_deref(), Some("EACCES"));
+        assert_eq!(
+            engine.write("s1", "link", 0, &B64.encode("pwn"), WriteOptions { truncate: true, mode: None }, None).unwrap_err().code.as_deref(),
+            Some("EACCES")
+        );
         assert_eq!(std::fs::read_to_string(dir.path().join("secret")).unwrap(), "s");
-        assert_eq!(engine.write("s1", "", 0, "", false, None, None).unwrap_err().code.as_deref(), Some("EISDIR"));
+        assert_eq!(engine.write("s1", "", 0, "", WriteOptions { truncate: false, mode: None }, None).unwrap_err().code.as_deref(), Some("EISDIR"));
         assert_eq!(engine.remove("s1", "", None).unwrap_err().code.as_deref(), Some("EPERM"));
         engine.remove("s1", "src", None).unwrap();
         assert_eq!(engine.stat("s1", "src", None).unwrap_err().code.as_deref(), Some("ENOENT"));
@@ -821,7 +879,7 @@ mod tests {
     fn a_command_streams_its_output_and_one_exit_in_the_sessions_home() {
         let (_dir, engine) = engine();
         engine.create("s1").unwrap();
-        engine.write("s1", "marker.txt", 0, &B64.encode("m"), false, None, None).unwrap();
+        engine.write("s1", "marker.txt", 0, &B64.encode("m"), WriteOptions { truncate: false, mode: None }, None).unwrap();
         let (events, _) = run(&engine, "s1", &["/bin/sh", "-c", "echo out; echo err >&2; pwd; echo \"$HOME\"; echo \"token=[$PIM_COMPUTER_TOKEN]\""]);
         let text = |kind: &str| events.iter().filter(|e| e["type"] == kind).map(|e| e["data"].as_str().unwrap()).collect::<String>();
         let out = text("stdout");
@@ -930,7 +988,10 @@ mod tests {
         let token = frozen["token"].as_str().unwrap().to_string();
         assert_eq!(engine.quiesce("clean").unwrap()["token"], frozen["token"], "freezing again gives the same freeze");
         // While frozen: writes are refused, reads need the token.
-        assert_eq!(engine.write("clean", "a", 0, "", false, None, Some(&token)).unwrap_err().code.as_deref(), Some("session_frozen"));
+        assert_eq!(
+            engine.write("clean", "a", 0, "", WriteOptions { truncate: false, mode: None }, Some(&token)).unwrap_err().code.as_deref(),
+            Some("session_frozen")
+        );
         assert_eq!(engine.read("clean", "a", 0, 1, None).unwrap_err().code.as_deref(), Some("session_frozen"));
         assert_eq!(engine.read("clean", "a", 0, 1, Some("wrong")).unwrap_err().code.as_deref(), Some("session_frozen"));
         assert_eq!(engine.destroy("clean", true, Some("wrong"), None).unwrap_err().code.as_deref(), Some("session_freeze_mismatch"));
@@ -955,7 +1016,15 @@ mod tests {
         let token = frozen["token"].as_str().unwrap().to_string();
         assert_eq!(engine.unfreeze("s", "wrong", None).unwrap_err().code.as_deref(), Some("session_freeze_mismatch"));
         let mut input = ExecInput::from_args(&json!({ "sessionId": "s", "cmd": ["/bin/true"] })).unwrap();
-        assert_eq!(engine.open_exec(ExecInput::from_args(&json!({ "sessionId": "s", "cmd": ["/bin/true"] })).unwrap(), Arc::new(|_| {})).err().unwrap().code.as_deref(), Some("session_frozen"));
+        assert_eq!(
+            engine
+                .open_exec(ExecInput::from_args(&json!({ "sessionId": "s", "cmd": ["/bin/true"] })).unwrap(), Arc::new(|_| {}))
+                .err()
+                .unwrap()
+                .code
+                .as_deref(),
+            Some("session_frozen")
+        );
         input.quiesce_token = Some(token.clone());
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);

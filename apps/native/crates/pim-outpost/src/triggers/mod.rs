@@ -52,7 +52,8 @@ pub fn source_config_hash(source: &Value) -> String {
 /// The digest of what a grant consents to: one source of one trigger, on one computer, under one approval.
 pub fn grant_scope_hash(space: &str, runtime_id: &str, trigger_id: &str, source_id: &str, config_hash: &str, grant_ref: &str) -> String {
     // Keys in sorted order, which `json!` over a BTreeMap-backed `Map` gives.
-    let scope = json!({ "configHash": config_hash, "grantRef": grant_ref, "runtimeId": runtime_id, "sourceId": source_id, "space": space, "triggerId": trigger_id });
+    let scope =
+        json!({ "configHash": config_hash, "grantRef": grant_ref, "runtimeId": runtime_id, "sourceId": source_id, "space": space, "triggerId": trigger_id });
     sha256_text(&format!("{PROTOCOL}/grant\n{scope}"))
 }
 
@@ -179,7 +180,12 @@ fn read_source(value: &Value) -> Option<Source> {
     match kind {
         "poll" => {
             let m = fields(value, &["kind", "command", "cwd", "intervalMs", "deadlineMs"])?;
-            Some(Source::Poll { command: text(m.get("command"), 4000, true)?, cwd: cwd(&m)?, interval_ms: int(m.get("intervalMs"), 1, MAX_SAFE)?, deadline_ms: int(m.get("deadlineMs"), 1, MAX_SAFE)? })
+            Some(Source::Poll {
+                command: text(m.get("command"), 4000, true)?,
+                cwd: cwd(&m)?,
+                interval_ms: int(m.get("intervalMs"), 1, MAX_SAFE)?,
+                deadline_ms: int(m.get("deadlineMs"), 1, MAX_SAFE)?,
+            })
         }
         "stream" => {
             let m = fields(value, &["kind", "command", "cwd"])?;
@@ -504,10 +510,10 @@ impl Shared {
         }
         let unwanted: Vec<String> = state.slots.iter().filter(|(_, s)| !s.wanted).map(|(id, _)| id.clone()).collect();
         for id in unwanted {
-            if let Some(mut slot) = state.slots.remove(&id) {
-                if let Some(run) = slot.run.take() {
-                    self.stop_run_in(&mut state, run, "not_desired");
-                }
+            if let Some(mut slot) = state.slots.remove(&id)
+                && let Some(run) = slot.run.take()
+            {
+                self.stop_run_in(&mut state, run, "not_desired");
             }
         }
         self.answer(&state, &message, results);
@@ -554,7 +560,8 @@ impl Shared {
             return refuse(self, state, "config_hash_mismatch");
         }
         // The grant: this binding, this configuration, this trigger and source, under this approval.
-        let expected = grant_scope_hash(&self.binding.space, &self.binding.runtime_id, &desired.trigger_id, &desired.source_id, &desired.config_hash, &desired.grant_ref);
+        let expected =
+            grant_scope_hash(&self.binding.space, &self.binding.runtime_id, &desired.trigger_id, &desired.source_id, &desired.config_hash, &desired.grant_ref);
         if expected != desired.scope_hash {
             if let Some(run) = state.slots.get_mut(&desired.trigger_id).and_then(|s| s.run.take()) {
                 self.stop_run_in(state, run, "consent_changed");
@@ -630,17 +637,19 @@ impl Shared {
                 slot.wanted = false;
             }
         }
-        if let Some(conn) = state.conn.as_mut() {
-            if reason != "shutdown" {
-                conn.reconciled = false;
-            }
+        if let Some(conn) = state.conn.as_mut()
+            && reason != "shutdown"
+        {
+            conn.reconciled = false;
         }
     }
 
     fn ack(&self, value: &Value) {
         let Some(m) = fields(value, &["protocol", "type", "connectionId", "serverEpoch", "durable", "results"]) else { return self.reply_error("invalid") };
         let mut state = self.state.lock().unwrap();
-        if m.get("durable").and_then(Value::as_bool) != Some(true) || state.conn.as_ref().map(|c| c.id.as_str()) != m.get("connectionId").and_then(Value::as_str) {
+        if m.get("durable").and_then(Value::as_bool) != Some(true)
+            || state.conn.as_ref().map(|c| c.id.as_str()) != m.get("connectionId").and_then(Value::as_str)
+        {
             return;
         }
         if m.get("serverEpoch").and_then(Value::as_u64) != Some(self.epoch()) {
@@ -648,7 +657,11 @@ impl Shared {
         }
         let Some(results) = m.get("results").and_then(Value::as_array).filter(|r| r.len() <= 1024) else { return self.reply_error("invalid") };
         for result in results {
-            let (Some(seq), Some(event_id), Some(outcome)) = (result.get("sequence").and_then(Value::as_u64), result.get("eventId").and_then(Value::as_str), result.get("result").and_then(Value::as_str)) else { continue };
+            let (Some(seq), Some(event_id), Some(outcome)) =
+                (result.get("sequence").and_then(Value::as_u64), result.get("eventId").and_then(Value::as_str), result.get("result").and_then(Value::as_str))
+            else {
+                continue;
+            };
             let known = self.spool.lock().unwrap().get(seq).is_some_and(|e| e.event_id == event_id);
             if !known {
                 continue;
@@ -698,11 +711,12 @@ impl Shared {
 
     fn tick(&self) {
         let mut state = self.state.lock().unwrap();
-        if let Some(until) = state.lease_until {
-            if until <= Instant::now() && state.slots.values().any(|s| s.run.is_some()) {
-                self.stop_all(&mut state, "lease_expired");
-                state.lease_until = None;
-            }
+        if let Some(until) = state.lease_until
+            && until <= Instant::now()
+            && state.slots.values().any(|s| s.run.is_some())
+        {
+            self.stop_all(&mut state, "lease_expired");
+            state.lease_until = None;
         }
         self.deliver(&mut state);
     }
@@ -753,7 +767,11 @@ impl Shared {
         if !state.slots.get(&d.trigger_id).and_then(|s| s.run.as_ref()).is_some_and(|r| r.token == token) {
             return;
         }
-        let _ = self.spool.lock().unwrap().end(&d.trigger_id, Ended { generation: d.generation, source_id: d.source_id.clone(), config_hash: d.config_hash.clone(), code: code.into() });
+        let _ = self
+            .spool
+            .lock()
+            .unwrap()
+            .end(&d.trigger_id, Ended { generation: d.generation, source_id: d.source_id.clone(), config_hash: d.config_hash.clone(), code: code.into() });
         self.health(&state, d, "error", code);
         if let Some(slot) = state.slots.get_mut(&d.trigger_id) {
             slot.run = None;
@@ -799,7 +817,9 @@ fn entry_frame(epoch: u64, entry: &Entry) -> Value {
 fn observe(shared: Arc<Shared>, token: u64, desired: Desired, cancel: CancelToken) {
     shared.installed(token, &desired);
     match desired.source.clone() {
-        Source::Poll { command, cwd, interval_ms, deadline_ms } => poll(&shared, token, &desired, &cancel, &command, cwd.as_deref(), Duration::from_millis(interval_ms), Duration::from_millis(deadline_ms)),
+        Source::Poll { command, cwd, interval_ms, deadline_ms } => {
+            poll(&shared, token, &desired, &cancel, &command, cwd.as_deref(), Duration::from_millis(interval_ms), Duration::from_millis(deadline_ms))
+        }
         Source::Stream { command, cwd } => stream(&shared, token, &desired, &cancel, &command, cwd.as_deref()),
         Source::Process { .. } => shared.ended(token, &desired, "process_unsupported"),
     }
@@ -907,13 +927,11 @@ fn stream(shared: &Arc<Shared>, token: u64, d: &Desired, cancel: &CancelToken, c
     let mut position = d.checkpoint.as_ref().map(|c| c.position).unwrap_or(0);
     let mut backoff = Duration::from_millis(200);
     while !cancel.is_cancelled() {
-        let mut child = match {
-            let mut c = Command::new(crate::exec::posix_shell());
-            c.arg("-c").arg(command).current_dir(&folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-            c.env_clear().envs(crate::exec::child_env(&std::env::vars().collect::<Vec<_>>(), &[], &[], &shared.default_cwd, cfg!(target_os = "macos")));
-            c.process_group(0);
-            c.spawn()
-        } {
+        let mut launch = Command::new(crate::exec::posix_shell());
+        launch.arg("-c").arg(command).current_dir(&folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        launch.env_clear().envs(crate::exec::child_env(&std::env::vars().collect::<Vec<_>>(), &[], &[], &shared.default_cwd, cfg!(target_os = "macos")));
+        launch.process_group(0);
+        let mut child = match launch.spawn() {
             Ok(child) => child,
             Err(_) => {
                 shared.report(token, d, "error", "start_failed");
@@ -1079,14 +1097,20 @@ mod tests {
         }
 
         fn reconcile(&self, epoch: u64, revision: u64, lease_ms: u64, sources: Vec<Value>) {
-            self.rt.receive(&json!({
-                "protocol": PROTOCOL, "type": "reconcile", "binding": { "space": self.binding.space, "runtimeId": self.binding.runtime_id },
-                "connectionId": self.connection, "serverEpoch": epoch, "desiredRevision": revision, "leaseMs": lease_ms, "sources": sources,
-            }).to_string());
+            self.rt.receive(
+                &json!({
+                    "protocol": PROTOCOL, "type": "reconcile", "binding": { "space": self.binding.space, "runtimeId": self.binding.runtime_id },
+                    "connectionId": self.connection, "serverEpoch": epoch, "desiredRevision": revision, "leaseMs": lease_ms, "sources": sources,
+                })
+                .to_string(),
+            );
         }
 
         fn ack(&self, epoch: u64, results: Vec<Value>) {
-            self.rt.receive(&json!({ "protocol": PROTOCOL, "type": "ack", "connectionId": self.connection, "serverEpoch": epoch, "durable": true, "results": results }).to_string());
+            self.rt.receive(
+                &json!({ "protocol": PROTOCOL, "type": "ack", "connectionId": self.connection, "serverEpoch": epoch, "durable": true, "results": results })
+                    .to_string(),
+            );
         }
     }
 
@@ -1117,8 +1141,13 @@ mod tests {
         assert_eq!(config, "859d08a3c39300ea6958f197a31becdfb87835842f62ac8141f9dc598864db28");
         let binding = binding_of(TOKEN).unwrap();
         assert_eq!((binding.space.as_str(), binding.runtime_id.as_str()), ("o_abcdefghijklmnopqrstuvwx", "rt_a627559adcf358ff55fb13eb8231864d"));
-        assert_eq!(grant_scope_hash(&binding.space, &binding.runtime_id, "trg_1", "trg_1#5", &config, "tgr_x"), "248f0954e311e07476910ffff62f588f86015a1e86a629b5b8966747ccce50fa");
-        for bad in ["", "pimc_x", "pim_o_abcdefghijklmnopqrstuvwx_s", "pimc_o_SHORT_s", "pimc_o_abcdefghijklmnopqrstuvwx_", "pimc_o_abcdefghijklmnopqrstuvwx_a b"] {
+        assert_eq!(
+            grant_scope_hash(&binding.space, &binding.runtime_id, "trg_1", "trg_1#5", &config, "tgr_x"),
+            "248f0954e311e07476910ffff62f588f86015a1e86a629b5b8966747ccce50fa"
+        );
+        for bad in
+            ["", "pimc_x", "pim_o_abcdefghijklmnopqrstuvwx_s", "pimc_o_SHORT_s", "pimc_o_abcdefghijklmnopqrstuvwx_", "pimc_o_abcdefghijklmnopqrstuvwx_a b"]
+        {
             assert_eq!(binding_of(bad), None, "{bad}");
         }
     }
@@ -1157,8 +1186,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let again = h.rt.pending();
         assert!(again <= 1, "the acked entry is gone (the next poll may have added a new one)");
-        let renewed = h.reconcile(1, 1, 5000, vec![h.desired("trg_1", 3, poll(r#"echo '{"unread":4}'"#))]);
-        let _ = renewed;
+        h.reconcile(1, 1, 5000, vec![h.desired("trg_1", 3, poll(r#"echo '{"unread":4}'"#))]);
         let state = h.next(|f| f["type"] == "reconciled" && f["sources"][0]["state"] == "running").unwrap();
         assert_eq!(state["sources"][0]["state"], "running");
     }
@@ -1189,7 +1217,10 @@ mod tests {
         let mut h = Harness::new();
         h.reconcile(1, 1, 5000, vec![h.desired("trg_1", 1, poll(r#"echo '{"n":1}'"#))]);
         let first = h.next(|f| f["type"] == "observation").unwrap();
-        h.ack(1, vec![json!({ "sequence": first["sequence"], "eventId": first["eventId"], "result": "deferred", "reason": "backpressure", "retryAfterMs": 300 })]);
+        h.ack(
+            1,
+            vec![json!({ "sequence": first["sequence"], "eventId": first["eventId"], "result": "deferred", "reason": "backpressure", "retryAfterMs": 300 })],
+        );
         let started = Instant::now();
         let again = h.next(|f| f["type"] == "observation" && f["eventId"] == first["eventId"]).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(250), "not before the wait: {:?}", started.elapsed());
@@ -1294,12 +1325,17 @@ mod tests {
     #[test]
     fn a_poll_that_prints_the_wrong_thing_says_so_and_observes_nothing() {
         let mut h = Harness::new();
-        h.reconcile(1, 1, 5000, vec![
-            h.desired("bad_json", 1, poll("echo not-json")),
-            h.desired("array", 1, poll("echo '[1,2]'")),
-            h.desired("fails", 1, poll("echo '{}'; exit 3")),
-            h.desired("huge", 1, poll(&format!("printf '{{\"x\":\"%s\"}}' \"$(head -c 20000 /dev/zero | tr '\\0' a)\""))),
-        ]);
+        h.reconcile(
+            1,
+            1,
+            5000,
+            vec![
+                h.desired("bad_json", 1, poll("echo not-json")),
+                h.desired("array", 1, poll("echo '[1,2]'")),
+                h.desired("fails", 1, poll("echo '{}'; exit 3")),
+                h.desired("huge", 1, poll("printf '{\"x\":\"%s\"}' \"$(head -c 20000 /dev/zero | tr '\\0' a)\"")),
+            ],
+        );
         let mut codes = HashMap::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         while codes.len() < 4 && Instant::now() < deadline {
@@ -1364,7 +1400,11 @@ mod tests {
         h.next(|f| f["type"] == "observation").unwrap();
         std::thread::sleep(Duration::from_millis(350));
         h.reconcile(1, 1, 600, vec![src]);
-        h.next(|f| f["type"] == "reconciled" && f["leaseMs"] == 600 && f["sources"][0]["state"] == "running" || f["type"] == "reconciled" && f["sources"][0]["state"] == "starting").unwrap();
+        h.next(|f| {
+            f["type"] == "reconciled" && f["leaseMs"] == 600 && f["sources"][0]["state"] == "running"
+                || f["type"] == "reconciled" && f["sources"][0]["state"] == "starting"
+        })
+        .unwrap();
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(h.rt.running(), ["trg_1"], "renewed, so 750 ms after the first reconcile it still runs");
         let stopped = h.next(|f| f["type"] == "stopped").unwrap();

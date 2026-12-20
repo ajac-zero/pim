@@ -163,13 +163,79 @@ pub fn parse_modifier(name: &str) -> Option<u32> {
 pub fn keycode_for(name: &str) -> Option<u16> {
     let lower = name.to_ascii_lowercase();
     let code = match lower.as_str() {
-        "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7, "c" => 8, "v" => 9, "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15,
-        "y" => 16, "t" => 17, "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22, "5" => 23, "=" => 24, "9" => 25, "7" => 26, "-" => 27, "8" => 28, "0" => 29,
-        "]" => 30, "o" => 31, "u" => 32, "[" => 33, "i" => 34, "p" => 35, "enter" | "return" => 36, "l" => 37, "j" => 38, "'" => 39, "k" => 40, ";" => 41, "\\" => 42,
-        "," => 43, "/" => 44, "n" => 45, "m" => 46, "." => 47, "tab" => 48, "space" | " " => 49, "`" => 50, "backspace" | "delete" => 51, "esc" | "escape" => 53,
-        "forwarddelete" | "del" => 117, "home" => 115, "end" => 119, "pageup" | "page_up" => 116, "pagedown" | "page_down" => 121,
-        "left" => 123, "right" => 124, "down" => 125, "up" => 126,
-        "f1" => 122, "f2" => 120, "f3" => 99, "f4" => 118, "f5" => 96, "f6" => 97, "f7" => 98, "f8" => 100, "f9" => 101, "f10" => 109, "f11" => 103, "f12" => 111,
+        "a" => 0,
+        "s" => 1,
+        "d" => 2,
+        "f" => 3,
+        "h" => 4,
+        "g" => 5,
+        "z" => 6,
+        "x" => 7,
+        "c" => 8,
+        "v" => 9,
+        "b" => 11,
+        "q" => 12,
+        "w" => 13,
+        "e" => 14,
+        "r" => 15,
+        "y" => 16,
+        "t" => 17,
+        "1" => 18,
+        "2" => 19,
+        "3" => 20,
+        "4" => 21,
+        "6" => 22,
+        "5" => 23,
+        "=" => 24,
+        "9" => 25,
+        "7" => 26,
+        "-" => 27,
+        "8" => 28,
+        "0" => 29,
+        "]" => 30,
+        "o" => 31,
+        "u" => 32,
+        "[" => 33,
+        "i" => 34,
+        "p" => 35,
+        "enter" | "return" => 36,
+        "l" => 37,
+        "j" => 38,
+        "'" => 39,
+        "k" => 40,
+        ";" => 41,
+        "\\" => 42,
+        "," => 43,
+        "/" => 44,
+        "n" => 45,
+        "m" => 46,
+        "." => 47,
+        "tab" => 48,
+        "space" | " " => 49,
+        "`" => 50,
+        "backspace" | "delete" => 51,
+        "esc" | "escape" => 53,
+        "forwarddelete" | "del" => 117,
+        "home" => 115,
+        "end" => 119,
+        "pageup" | "page_up" => 116,
+        "pagedown" | "page_down" => 121,
+        "left" => 123,
+        "right" => 124,
+        "down" => 125,
+        "up" => 126,
+        "f1" => 122,
+        "f2" => 120,
+        "f3" => 99,
+        "f4" => 118,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f8" => 100,
+        "f9" => 101,
+        "f10" => 109,
+        "f11" => 103,
+        "f12" => 111,
         _ => return None,
     };
     Some(code)
@@ -334,12 +400,15 @@ pub(crate) mod fake {
     use super::*;
     use std::sync::Mutex;
 
+    /// Called after each event with the count so far.
+    pub type AfterEvent = Box<dyn FnMut(&FakePlatform, usize) + Send>;
+
     /// A desktop that records what it is sent, with windows the test arranges.
     pub struct FakePlatform {
         pub windows: Mutex<Vec<WindowInfo>>,
         pub log: Mutex<Vec<String>>,
         /// Called after each event, so a test can change the desktop in the middle of an action.
-        pub after_event: Mutex<Option<Box<dyn FnMut(&FakePlatform, usize) + Send>>>,
+        pub after_event: Mutex<Option<AfterEvent>>,
     }
 
     impl FakePlatform {
@@ -389,7 +458,13 @@ pub(crate) mod fake {
             Ok(AxNode {
                 role: "AXApplication".into(),
                 title: format!("App{pid}"),
-                children: vec![AxNode { role: "AXButton".into(), title: "Go".into(), position: Some((10.0, 20.0)), size: Some((30.0, 8.0)), ..AxNode::default() }],
+                children: vec![AxNode {
+                    role: "AXButton".into(),
+                    title: "Go".into(),
+                    position: Some((10.0, 20.0)),
+                    size: Some((30.0, 8.0)),
+                    ..AxNode::default()
+                }],
                 ..AxNode::default()
             })
         }
@@ -458,7 +533,10 @@ mod tests {
         let p = arranged();
         let desktop = Desktop::new(p.clone());
         desktop.click(SAFARI, 50.0, 300.0, MouseButton::Left, 2, &CancelToken::new()).unwrap();
-        assert_eq!(p.log(), ["mouse Move 50,300 x0", "mouse Down(Left) 50,300 x1", "mouse Up(Left) 50,300 x1", "mouse Down(Left) 50,300 x2", "mouse Up(Left) 50,300 x2"]);
+        assert_eq!(
+            p.log(),
+            ["mouse Move 50,300 x0", "mouse Down(Left) 50,300 x1", "mouse Up(Left) 50,300 x1", "mouse Down(Left) 50,300 x2", "mouse Up(Left) 50,300 x2"]
+        );
     }
 
     #[test]
@@ -542,7 +620,11 @@ mod tests {
             title: "Main".into(),
             children: vec![
                 AxNode { role: "AXButton".into(), title: "OK".into(), position: Some((1.0, 2.0)), size: Some((3.0, 4.0)), ..AxNode::default() },
-                AxNode { role: "AXGroup".into(), children: vec![AxNode { role: "AXTextField".into(), value: "hi".into(), ..AxNode::default() }], ..AxNode::default() },
+                AxNode {
+                    role: "AXGroup".into(),
+                    children: vec![AxNode { role: "AXTextField".into(), value: "hi".into(), ..AxNode::default() }],
+                    ..AxNode::default()
+                },
             ],
             ..AxNode::default()
         };
@@ -561,7 +643,10 @@ mod tests {
     fn settings_links_open_the_right_privacy_panes_and_keys_have_codes() {
         assert!(settings_url(Pane::ScreenRecording).ends_with("Privacy_ScreenCapture"));
         assert!(settings_url(Pane::Accessibility).ends_with("Privacy_Accessibility"));
-        assert_eq!((keycode_for("Return"), keycode_for("a"), keycode_for("Escape"), keycode_for("f12"), keycode_for("nope")), (Some(36), Some(0), Some(53), Some(111), None));
+        assert_eq!(
+            (keycode_for("Return"), keycode_for("a"), keycode_for("Escape"), keycode_for("f12"), keycode_for("nope")),
+            (Some(36), Some(0), Some(53), Some(111), None)
+        );
         assert_eq!((parse_modifier("Option"), parse_modifier("Cmd"), parse_modifier("x")), (Some(MOD_ALT), Some(MOD_COMMAND), None));
     }
 

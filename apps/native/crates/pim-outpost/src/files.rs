@@ -179,7 +179,15 @@ impl Workspace {
     pub fn stat(&self, virtual_path: &str) -> CallResult {
         let comps = self.resolve(virtual_path, true)?;
         let io = |e: std::io::Error| CallError::from_io(&e, virtual_path);
-        let file = if comps.is_empty() { None } else { Some(self.open_file(&comps, libc::O_RDONLY, 0).or_else(|e| if is_dir_error(&e) { Ok(self.open_dir_as_file(&comps)?) } else { Err(e) }).map_err(io)?) };
+        let file = if comps.is_empty() {
+            None
+        } else {
+            Some(
+                self.open_file(&comps, libc::O_RDONLY, 0)
+                    .or_else(|e| if is_dir_error(&e) { Ok(self.open_dir_as_file(&comps)?) } else { Err(e) })
+                    .map_err(io)?,
+            )
+        };
         let meta = match &file {
             Some(f) => f.metadata().map_err(io)?,
             None => std::fs::metadata(&self.root).map_err(io)?,
@@ -243,7 +251,9 @@ impl Workspace {
         if args.get("append").and_then(Value::as_bool) == Some(true) {
             let data = decode(args)?;
             let _guard = write_lock().lock().unwrap();
-            let mut file = self.open_file(&comps, libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT, mode.unwrap_or(0o666)).map_err(|e| CallError::from_io(&e, virtual_path))?;
+            let mut file = self
+                .open_file(&comps, libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT, mode.unwrap_or(0o666))
+                .map_err(|e| CallError::from_io(&e, virtual_path))?;
             file.write_all(&data).map_err(|e| CallError::from_io(&e, virtual_path))?;
             return Ok(Value::Null);
         }
@@ -282,10 +292,10 @@ impl Workspace {
         };
         let outcome = (|| -> CallResult {
             let before = stat_at(&parent, &name).map_err(io)?;
-            if let Some(before) = &before {
-                if before.st_mode & libc::S_IFMT == libc::S_IFDIR {
-                    return Err(CallError::new(format!("EISDIR: is a directory, open '{virtual_path}'"), "EISDIR"));
-                }
+            if let Some(before) = &before
+                && before.st_mode & libc::S_IFMT == libc::S_IFDIR
+            {
+                return Err(CallError::new(format!("EISDIR: is a directory, open '{virtual_path}'"), "EISDIR"));
             }
             if let Some(expected) = expected {
                 let now = before.as_ref();
@@ -323,9 +333,11 @@ impl Workspace {
                 }
             }
             if let Some(before) = &before {
-                chmod_at(&temp_parent, &temp_name, (before.st_mode & 0o7777) as u32).map_err(io)?;
+                chmod_at(&temp_parent, &temp_name, before.st_mode & 0o7777).map_err(io)?;
             }
-            let written = stat_at(&temp_parent, &temp_name).map_err(io)?.ok_or_else(|| CallError::new(format!("{virtual_path}: the file to move into place is gone"), "ENOENT"))?;
+            let written = stat_at(&temp_parent, &temp_name)
+                .map_err(io)?
+                .ok_or_else(|| CallError::new(format!("{virtual_path}: the file to move into place is gone"), "ENOENT"))?;
             let size = written.st_size as u64;
             let hash = if size <= HASH_MAX_BYTES {
                 Some(match &data {
@@ -442,7 +454,8 @@ impl Workspace {
 
     fn walk_into(&self, folder: &[OsString], prefix: &str, exclude: &[Regex], out: &mut Vec<WalkEntry>) {
         let Ok(read) = std::fs::read_dir(self.real(folder)) else { return };
-        let mut entries: Vec<(OsString, bool)> = read.filter_map(|e| e.ok()).map(|e| (e.file_name(), e.file_type().map(|t| t.is_dir()).unwrap_or(false))).collect();
+        let mut entries: Vec<(OsString, bool)> =
+            read.filter_map(|e| e.ok()).map(|e| (e.file_name(), e.file_type().map(|t| t.is_dir()).unwrap_or(false))).collect();
         entries.sort();
         for (name, is_dir) in entries {
             let relative = if prefix.is_empty() { name.to_string_lossy().into_owned() } else { format!("{prefix}/{}", name.to_string_lossy()) };
@@ -462,7 +475,8 @@ impl Workspace {
         let folder = self.resolve(args.get("path").and_then(Value::as_str).unwrap_or(WORKSPACE), true)?;
         let pattern = glob_pattern(args.get("pattern").and_then(Value::as_str).unwrap_or("**"))?;
         let exclude = globs(args.get("exclude"))?;
-        let end = args.get("offset").and_then(Value::as_u64).unwrap_or(0).saturating_add(args.get("limit").and_then(Value::as_u64).unwrap_or(u64::MAX)) as usize;
+        let end =
+            args.get("offset").and_then(Value::as_u64).unwrap_or(0).saturating_add(args.get("limit").and_then(Value::as_u64).unwrap_or(u64::MAX)) as usize;
         let mut found = Vec::new();
         for entry in self.walk(&folder, &exclude) {
             if !pattern.is_match(&entry.relative) {
@@ -488,7 +502,8 @@ impl Workspace {
             some => Some(globs(some)?),
         };
         let exclude = globs(args.get("exclude"))?;
-        let end = args.get("offset").and_then(Value::as_u64).unwrap_or(0).saturating_add(args.get("limit").and_then(Value::as_u64).unwrap_or(u64::MAX)) as usize;
+        let end =
+            args.get("offset").and_then(Value::as_u64).unwrap_or(0).saturating_add(args.get("limit").and_then(Value::as_u64).unwrap_or(u64::MAX)) as usize;
         let meta = std::fs::metadata(self.real(&target)).map_err(|e| CallError::from_io(&e, WORKSPACE))?;
         let files: Vec<Comps> = if meta.is_dir() {
             self.walk(&target, &exclude)
@@ -737,12 +752,11 @@ fn open_at_dir(parent: &OwnedFd, name: &OsStr) -> std::io::Result<OwnedFd> {
     let fd = unsafe { libc::openat(parent.as_raw_fd(), cname.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     if fd < 0 {
         let e = std::io::Error::last_os_error();
-        if matches!(e.raw_os_error(), Some(libc::ENOTDIR) | Some(libc::ELOOP)) {
-            if let Ok(Some(st)) = stat_at(parent, name) {
-                if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
-                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-                }
-            }
+        if matches!(e.raw_os_error(), Some(libc::ENOTDIR) | Some(libc::ELOOP))
+            && let Ok(Some(st)) = stat_at(parent, name)
+            && st.st_mode & libc::S_IFMT == libc::S_IFLNK
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
         }
         return Err(e);
     }
@@ -766,7 +780,13 @@ fn sha256_file(file: &File) -> std::io::Result<String> {
 
 /// The names of the writes in progress, for tests of the temp-file hygiene.
 pub fn leftover_temp_files(folder: &Path) -> Vec<OsString> {
-    let mut found: Vec<OsString> = std::fs::read_dir(folder).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.file_name()).filter(|n| n.as_bytes().windows(5).any(|w| w == b".pim-")).collect();
+    let mut found: Vec<OsString> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .filter(|n| n.as_bytes().windows(5).any(|w| w == b".pim-"))
+        .collect();
     found.sort();
     found
 }

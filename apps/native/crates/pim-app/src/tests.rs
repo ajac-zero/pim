@@ -65,12 +65,13 @@ impl Fake {
 impl Transport for Fake {
     fn execute(&self, request: &HttpRequest) -> pim_client::Result<HttpResponse> {
         self.log.lock().unwrap().push(request.clone());
+        let is_pim = request.url.starts_with(SERVER);
         let path = request.url.replace(SERVER, "");
         let method = request.method.as_str();
-        if request.header("authorization") != Some(&format!("Bearer {TOKEN}")) {
+        if is_pim && request.header("authorization") != Some(&format!("Bearer {TOKEN}")) {
             return Ok(HttpResponse::json(401, &json!({ "error": "unauthorized" })));
         }
-        if let Some((_, bytes)) = self.bytes.lock().unwrap().iter().find(|(p, _)| path.starts_with(p.as_str())) {
+        if let Some((_, bytes)) = self.bytes.lock().unwrap().iter().find(|(p, _)| path.starts_with(p.as_str()) || request.url.starts_with(p.as_str())) {
             return Ok(HttpResponse { status: 200, headers: vec![("content-type".into(), "image/png".into())], body: bytes.clone() });
         }
         if let Some((_, _, status, body)) = self.overrides.lock().unwrap().iter().find(|(m, p, _, _)| *m == method && path.starts_with(p.as_str())) {

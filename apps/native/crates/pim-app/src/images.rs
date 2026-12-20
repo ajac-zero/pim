@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 
 use base64::Engine as _;
+use pim_client::model::{Agent, AgentIconSource};
 use pim_client::transcript::{Block, FenceKind, ImageSource, Item, build_transcript, reply_items};
+use resvg::{tiny_skia, usvg};
 use rune::Pixels;
 
 use crate::state::{FileKind2, Pim};
@@ -32,6 +34,11 @@ impl ImageCache {
     pub fn get(&self, key: &str) -> Option<&Slot> {
         self.slots.get(key)
     }
+
+    #[cfg(test)]
+    pub fn insert_slot_for_test(&mut self, key: String, slot: Slot) {
+        self.slots.insert(key, slot);
+    }
 }
 
 /// Whether a path names a picture the app draws (PNG, JPEG, WebP or GIF).
@@ -51,17 +58,75 @@ pub fn api_path(reference: &str) -> Option<String> {
     (reference.starts_with("/api/") && !reference.contains("..") && !reference.starts_with("//")).then(|| reference.to_string())
 }
 
-/// RGBA pixels of a PNG, JPEG, WebP or GIF, scaled down to fit [`MAX_EDGE`]; `None` when it cannot be read.
+/// RGBA pixels of a PNG, JPEG, WebP, GIF, or SVG, scaled down to fit [`MAX_EDGE`]; `None` when it cannot be read.
 pub fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
-    let mut image = image::load_from_memory(bytes).ok()?;
-    if image.width().max(image.height()) > MAX_EDGE {
-        image = image.thumbnail(MAX_EDGE, MAX_EDGE);
+    if let Ok(mut image) = image::load_from_memory(bytes) {
+        if image.width().max(image.height()) > MAX_EDGE {
+            image = image.thumbnail(MAX_EDGE, MAX_EDGE);
+        }
+        let rgba = image.to_rgba8();
+        return Some((rgba.width(), rgba.height(), rgba.into_raw()));
     }
-    let rgba = image.to_rgba8();
-    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+    decode_svg(bytes, 256)
+}
+
+/// Rasterizes an SVG document into straight RGBA pixels up to `target_edge` px on its longer side.
+pub fn decode_svg(bytes: &[u8], target_edge: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let prefix = &bytes[..bytes.len().min(512)];
+    let Ok(head) = std::str::from_utf8(prefix) else { return None };
+    if !head.contains("<svg") {
+        return None;
+    }
+    // Never read files or external resources from an untrusted SVG.
+    let opts = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _| None), resolve_string: Box::new(|_, _| None) },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(bytes, &opts).ok()?;
+    let size = tree.size();
+    let (sw, sh) = (size.width().max(1.0), size.height().max(1.0));
+    let scale = (target_edge.min(MAX_EDGE) as f32 / sw.max(sh)).max(0.01);
+    let w = (sw * scale).ceil().clamp(1.0, MAX_EDGE as f32) as u32;
+    let h = (sh * scale).ceil().clamp(1.0, MAX_EDGE as f32) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
+    let ts = tiny_skia::Transform::from_scale(w as f32 / sw, h as f32 / sh);
+    resvg::render(&tree, ts, &mut pixmap.as_mut());
+    // Convert premultiplied RGBA from tiny-skia to straight RGBA expected by `Pixels::from_rgba`.
+    let mut rgba = pixmap.take();
+    unpremultiply_rgba(&mut rgba);
+    Some((w, h, rgba))
+}
+
+/// Converts premultiplied RGBA8 (as produced by `tiny_skia::Pixmap`) into straight RGBA8.
+pub fn unpremultiply_rgba(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = a as f32 / 255.0;
+            px[0] = ((px[0] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+            px[1] = ((px[1] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+            px[2] = ((px[2] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+        }
+    }
+}
+
+/// Cache key under which an agent's resolved icon source is stored in [`ImageCache`].
+pub fn agent_icon_key(source: &AgentIconSource) -> String {
+    match source {
+        AgentIconSource::PimApi(path) => format!("agent-icon:{path}"),
+        AgentIconSource::ExternalUrl(url) => format!("agent-icon:{url}"),
+    }
+}
+
+/// Cache key for an agent's image icon, if the agent has a fetchable icon source.
+pub fn agent_icon_cache_key(agent: &Agent) -> Option<String> {
+    agent.icon_source().map(|src| agent_icon_key(&src))
 }
 
 /// The size a picture is drawn at: its own, scaled down to fit the box, never up.
@@ -142,8 +207,47 @@ impl Pim {
         });
     }
 
-    /// Asks for every picture the open chat, the open file, and any custom wallpaper show. Cheap when nothing changed since the last frame.
+    /// Starts fetching and decoding an agent's image icon asynchronously (never blocking the UI thread).
+    /// Hits the Pim server with the user's Bearer token for `/api/...` paths and fetches external
+    /// HTTP(S) URLs without attaching the Pim token.
+    pub fn request_agent_icon_source(&mut self, source: AgentIconSource) {
+        let key = agent_icon_key(&source);
+        if self.images.slots.contains_key(&key) {
+            return;
+        }
+        self.images.slots.insert(key.clone(), Slot::Loading);
+        let done = key.clone();
+        self.run_with(
+            move |c| {
+                let bytes = match &source {
+                    AgentIconSource::PimApi(path) => c.get_bytes(path).ok(),
+                    AgentIconSource::ExternalUrl(url) => c.get_external_bytes(url).ok(),
+                };
+                Ok(bytes.and_then(|b| decode(&b)))
+            },
+            move |s, decoded, _| s.image_decoded(done, decoded),
+            move |s, e, _| {
+                s.images.slots.insert(key, Slot::Failed);
+                if e.is_unauthorized() {
+                    s.fail(e);
+                }
+            },
+        );
+    }
+
+    /// Requests real image icons for every loaded agent that has one and isn't yet cached or loading.
+    pub fn request_agent_icons(&mut self) {
+        let pending: Vec<AgentIconSource> =
+            self.agents.iter().filter_map(Agent::icon_source).filter(|src| !self.images.slots.contains_key(&agent_icon_key(src))).collect();
+        for source in pending {
+            self.request_agent_icon_source(source);
+        }
+    }
+
+    /// Asks for every picture the open chat, the open file, loaded agents, and any custom wallpaper show.
+    /// Cheap when nothing changed since the last frame.
     pub fn request_images(&mut self) {
+        self.request_agent_icons();
         if let Wallpaper::CustomImage(path) = &self.prefs.wallpaper.clone() {
             self.request_local_wallpaper(path);
         }
@@ -239,5 +343,16 @@ mod tests {
         assert_eq!(fit((100, 50), 360.0, 320.0), (100.0, 50.0));
         assert_eq!(fit((720, 360), 360.0, 320.0), (360.0, 180.0));
         assert_eq!(fit((100, 1000), 360.0, 320.0), (32.0, 320.0));
+    }
+
+    #[test]
+    fn svg_agent_icons_decode_to_rgba_pixels() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#007aff"/></svg>"##;
+        let (w, h, rgba) = decode(svg).expect("valid svg decodes");
+        assert_eq!((w, h), (256, 256));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        // Center pixel should be opaque Apple blue.
+        let mid = ((128 * 256 + 128) * 4) as usize;
+        assert!(rgba[mid + 3] > 250 && rgba[mid + 2] > 240 && rgba[mid] < 10);
     }
 }

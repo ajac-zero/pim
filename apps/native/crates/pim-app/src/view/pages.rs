@@ -147,7 +147,7 @@ fn file_tools(s: &Pim, t: &Tokens) -> El {
             .center_y()
             .fill(t.surface)
             .border(1.0, t.input)
-            .child(icon_el(&SEARCH, 14.0, t.muted_foreground))
+            .child(icon_el(LucideIcon::Search, 14.5, t.muted_foreground))
             .child(search),
     );
     match s.files_ui.creating {
@@ -206,7 +206,7 @@ fn file_row(s: &Pim, entry: &pim_client::model::FileEntry, t: &Tokens, show_path
         .fill(t.surface)
         .border(1.0, t.border)
         .hover_fill(t.muted)
-        .child(icon_el(if is_dir { &FOLDER } else { &FILE }, 16.0, if is_dir { t.primary } else { t.muted_foreground }))
+        .child(icon_el(if is_dir { LucideIcon::Folder } else { LucideIcon::FileText }, 16.0, if is_dir { t.primary } else { t.muted_foreground }))
         .child(sub)
         .child(if is_dir { el().size(0.0, 0.0) } else { meta(&human_size(entry.size), t.muted_foreground) })
         .on_press({
@@ -223,7 +223,7 @@ fn file_row(s: &Pim, entry: &pim_client::model::FileEntry, t: &Tokens, show_path
         ))
     } else {
         let ask = path.clone();
-        icon_button(&format!("file-delete-{path}"), &CLOSE, &format!("Delete {}", entry.name), t, move |s| s.files_ui.confirm_delete = Some(ask.clone()))
+        icon_button(&format!("file-delete-{path}"), LucideIcon::X, &format!("Delete {}", entry.name), t, move |s| s.files_ui.confirm_delete = Some(ask.clone()))
     };
     row().w_full().gap(4.0).center_y().child(open).child(actions)
 }

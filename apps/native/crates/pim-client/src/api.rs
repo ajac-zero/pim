@@ -366,9 +366,16 @@ impl Client {
         Ok(self.call::<Body>(Method::Get, &path, None)?.threads)
     }
 
-    /// Bytes at an address on Pim (a picture's `/api/images/…`, or a file's content address).
+    /// Bytes at an address on Pim (a picture's `/api/images/…`, an agent's `/api/agents/:id/icon`, or a file's content address).
     pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
         Ok(self.send(self.request(Method::Get, path, None, &[("accept", "*/*".into())]))?.body)
+    }
+
+    /// Bytes at an external HTTP(S) address (such as an external agent icon URL). Never attaches
+    /// the user's Pim Bearer token to third-party hosts.
+    pub fn get_external_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let req = HttpRequest { method: Method::Get, url: url.to_string(), headers: vec![("accept".to_string(), "image/*, */*".to_string())], body: None };
+        Ok(self.send(req)?.body)
     }
 
     // ---- chat extras ----

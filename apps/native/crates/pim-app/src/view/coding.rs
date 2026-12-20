@@ -141,7 +141,7 @@ fn summary(s: &Pim, d: &CodingDetail, t: &Tokens) -> El {
             .label(label.clone())
             .help(url.clone())
             .fill(t.secondary)
-            .child(icon_el(&CODE, 14.0, t.link))
+            .child(icon_el(LucideIcon::Code2, 14.5, t.link))
             .child(text(label).font(font(META, 500.0)).color(t.link));
         card = card.child(row().child(if safe {
             button.focusable(true).hover_fill(t.muted).on_press(move |s: &mut Pim| s.pending_open = Some(url.clone()))
@@ -209,7 +209,7 @@ fn file_change(n: usize, f: &FileChange, t: &Tokens) -> El {
         .h(26.0)
         .gap(8.0)
         .center_y()
-        .child(icon_el(&FILE, 14.0, t.muted_foreground))
+        .child(icon_el(LucideIcon::FileText, 14.5, t.muted_foreground))
         .child(text(f.path.clone()).font(font(META, 400.0).mono()).color(t.foreground).truncate().shrink())
         .child(spacer())
         .child(text(format!("+{}", f.added)).font(font(META, 400.0)).color(t.success))

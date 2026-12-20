@@ -2093,6 +2093,7 @@ dependencies = [
  "openui-rune",
  "pim-client",
  "pim-outpost",
+ "resvg",
  "rune",
  "rune-kit",
  "serde_json",

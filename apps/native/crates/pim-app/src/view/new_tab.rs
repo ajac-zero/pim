@@ -63,7 +63,11 @@ pub fn new_tab(s: &Pim, t: &Tokens) -> El {
                 .label(format!("Chat with {}", agent.name))
                 .help(if agent.role.is_empty() { format!("Start a chat with {}", agent.name) } else { format!("{} · {}", agent.name, agent.role) })
                 .focusable(true)
-                .child(agent_tile(&agent.name, color, 64.0, t).shadow(8.0, 20.0, color.alpha(if dark_backdrop { 0.34 } else { 0.24 })).hover_brightness(1.06))
+                .child(
+                    agent_avatar(s, Some(agent), &agent.name, 64.0, t)
+                        .shadow(8.0, 20.0, color.alpha(if dark_backdrop { 0.34 } else { 0.24 }))
+                        .hover_brightness(1.06),
+                )
                 .child(text(agent.name.clone()).font(t.meta_font(500.0)).color(title_color).truncate().max_w(82.0))
                 .on_press(move |s: &mut Pim| s.new_chat(Some(id.clone()))),
         );
@@ -90,7 +94,7 @@ pub fn new_tab(s: &Pim, t: &Tokens) -> El {
                     .fill(plus_fill)
                     .hover_fill(plus_hover)
                     .border(1.0, if dark_backdrop { Color::WHITE.alpha(0.16) } else { Color::BLACK.alpha(0.08) })
-                    .child(icon_el(&PLUS, 22.0, sub_color)),
+                    .child(icon_el(LucideIcon::Plus, 22.0, sub_color)),
             )
             .child(text("Agents".to_string()).font(t.meta_font(500.0)).color(sub_color))
             .on_press(|s: &mut Pim| s.open_page(PageKind::Agents)),
@@ -106,14 +110,14 @@ pub fn new_tab(s: &Pim, t: &Tokens) -> El {
         let chip_border = if dark_backdrop { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.07) };
         for chat in recent {
             let cid = chat.id.clone();
+            let agent = s.agent_of(&chat.id);
             let agent_name = chat.agent.as_ref().map(|a| a.name.as_str()).unwrap_or("Pim");
-            let agent_color = t.agent_for(agent_name, s.agent_of(&chat.id).and_then(|a| a.color.as_deref()));
             chips = chips.child(
                 row()
                     .key(format!("recent-chat-{}", chat.id))
                     .h(34.0)
                     .max_w(210.0)
-                    .px(12.0)
+                    .px(10.0)
                     .gap(8.0)
                     .radius(17.0)
                     .center_y()
@@ -123,7 +127,7 @@ pub fn new_tab(s: &Pim, t: &Tokens) -> El {
                     .role("button")
                     .label(chat.display_title().to_string())
                     .focusable(true)
-                    .child(dot(7.0, agent_color))
+                    .child(agent_avatar(s, agent, agent_name, 18.0, t))
                     .child(text(chat.display_title().to_string()).font(t.meta_font(400.0)).color(title_color).truncate().shrink())
                     .on_press(move |s: &mut Pim| s.open_chat(&cid)),
             );
@@ -184,7 +188,7 @@ pub fn new_tab(s: &Pim, t: &Tokens) -> El {
         .label("Customize appearance")
         .help("Customize")
         .focusable(true)
-        .child(icon_el(&PENCIL, 16.0, title_color))
+        .child(icon_el(LucideIcon::Pencil, 16.0, title_color))
         .on_press(|s: &mut Pim| s.toggle_popover(Popover::Customize));
 
     let corner_bar = row().w_full().px(22.0).pb(20.0).center_y().child(avatar_btn).child(spacer()).child(customize_btn);

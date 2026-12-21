@@ -517,6 +517,78 @@ live("projections over PostgreSQL", () => {
 			expect(await ids(C1)).toEqual(["10", "11", "12", "13"]);
 		});
 
+		describe("parent omit tombstones", () => {
+			const F3 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+			const resolved = async (chat: string) => (await withOwner(db.pool, ADA, (c) => c.query<{ entry_id: string; position: string }>("SELECT entry_id, position FROM pim_projection.chat_transcript_resolved($1, $2) ORDER BY position", [ADA, chat]))).rows.map((r) => r.entry_id);
+			const both = async (chat: string) => {
+				const page = await ids(chat);
+				expect(await resolved(chat)).toEqual(page);
+				return page;
+			};
+			const rows = async (chat: string) => (await db.admin.query("SELECT entry_id, omitted_at_seq FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 ORDER BY position", [chat])).rows;
+			const retry = (id: number, target: number) => outbox.entry(P1, ADA, C1, { ...user(id, "retry"), edits: [{ action: "omit", target }] } as never);
+
+			it("keeps an entry the parent omits after a fork branched, and hides it from the parent", async () => {
+				await parent();
+				await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 13 });
+				await retry(14, 12);
+				await new Projector(db.pool).drainAll();
+				expect(await both(C1)).toEqual(["10", "11", "13", "14"]);
+				expect(await both(F1)).toEqual(["10", "11", "12", "13"]);
+				expect((await rows(C1)).find((r) => r.entry_id === "12")!.omitted_at_seq).not.toBeNull();
+			});
+
+			it("hides an omitted entry from a fork made after the omit", async () => {
+				await parent();
+				await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 13 });
+				await retry(14, 12);
+				await outbox.commit(P1, ADA, F2, "chat.fork", { parentChatId: C1, parentAt: 14 });
+				await new Projector(db.pool).drainAll();
+				expect(await both(F2)).toEqual(["10", "11", "13", "14"]);
+				expect(await both(F1)).toEqual(["10", "11", "12", "13"]);
+			});
+
+			it("keeps the entry for every level when the grandparent omits it after both forked, but not for a fork made later", async () => {
+				await parent();
+				await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 13 });
+				await outbox.entry(P1, ADA, F1, user(20, "f1 q"));
+				await outbox.commit(P1, ADA, F2, "chat.fork", { parentChatId: F1, parentAt: 20 });
+				await retry(14, 12);
+				await outbox.commit(P1, ADA, F3, "chat.fork", { parentChatId: F1, parentAt: 20 });
+				await new Projector(db.pool).drainAll();
+				expect(await both(C1)).toEqual(["10", "11", "13", "14"]);
+				expect(await both(F1)).toEqual(["10", "11", "12", "13", "20"]);
+				expect(await both(F2)).toEqual(["10", "11", "12", "13", "20"]);
+				// F3 branched from F1 after the grandparent's omit, but F1 itself branched before it: F1's view of the entry decides.
+				expect(await both(F3)).toEqual(["10", "11", "12", "13", "20"]);
+			});
+
+			it("hard-deletes an omitted entry of a chat nothing forked from", async () => {
+				await parent();
+				await retry(14, 12);
+				await new Projector(db.pool).drainAll();
+				expect(await both(C1)).toEqual(["10", "11", "13", "14"]);
+				expect((await rows(C1)).map((r) => r.entry_id)).toEqual(["10", "11", "13", "14"]);
+				expect((await db.admin.query("SELECT 1 FROM pim_projection.chat_transcript_projection WHERE omitted_at_seq IS NOT NULL")).rowCount).toBe(0);
+			});
+
+			it("removes the tombstoned row once the last fork that needed it is deleted", async () => {
+				await parent();
+				await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 13 });
+				await outbox.commit(P1, ADA, F2, "chat.fork", { parentChatId: C1, parentAt: 13 });
+				await outbox.commit(P1, ADA, F1, "chat.meta", { title: "f1" });
+				await retry(14, 12);
+				await new Projector(db.pool).drainAll();
+				expect((await rows(C1)).map((r) => r.entry_id)).toEqual(["10", "11", "12", "13", "14"]);
+				await outbox.commit(P1, ADA, F1, "chat.deleted", {});
+				await new Projector(db.pool).drainAll();
+				expect((await rows(C1)).map((r) => r.entry_id)).toEqual(["10", "11", "12", "13", "14"]);
+				await outbox.commit(P1, ADA, F2, "chat.deleted", {});
+				await new Projector(db.pool).drainAll();
+				expect((await rows(C1)).map((r) => r.entry_id)).toEqual(["10", "11", "13", "14"]);
+			});
+		});
+
 		it("copies one ancestor message into the fork to keep its own ui state", async () => {
 			await parent();
 			await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 13 });

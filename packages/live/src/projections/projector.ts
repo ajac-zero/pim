@@ -229,7 +229,10 @@ export class Projector {
 				// An entry that takes the chat back (a retry from a message) leaves later messages out: they are no longer in the transcript, and the chat's open apps are told which.
 				const omitted = (payload.entry?.edits ?? []).flatMap((edit) => (edit.action === "omit" ? [String(edit.target)] : []));
 				if (omitted.length > 0) {
-					await client.query("DELETE FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND stream_kind = $2 AND chat_id = $3 AND entry_id = ANY($4::text[])", [ownerId, stream, id, omitted]);
+					// Forks read their ancestors' rows, so while one depends on this chat the omitted rows are tombstoned with this commit instead of deleted.
+					const forked = stream === "chat" && (await client.query("SELECT 1 FROM pim_projection.chat_fork_links WHERE owner_id = $1 AND parent_chat_id = $2 LIMIT 1", [ownerId, id])).rowCount! > 0;
+					if (forked) await client.query("UPDATE pim_projection.chat_transcript_projection SET omitted_at_seq = coalesce(omitted_at_seq, $5::bigint) WHERE owner_id = $1 AND stream_kind = $2 AND chat_id = $3 AND entry_id = ANY($4::text[])", [ownerId, stream, id, omitted, seq]);
+					else await client.query("DELETE FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND stream_kind = $2 AND chat_id = $3 AND entry_id = ANY($4::text[])", [ownerId, stream, id, omitted]);
 					// A fork's ancestors' entries are not its own rows: what it takes back of them is remembered on its link, which readers honour.
 					if (stream === "chat") await client.query("UPDATE pim_projection.chat_fork_links SET omitted = (SELECT coalesce(array_agg(DISTINCT o), '{}') FROM unnest(omitted || $3::text[]) o) WHERE owner_id = $1 AND chat_id = $2", [ownerId, id, omitted]);
 					await emit(stream === "chat" ? chatTopic(id) : codingTopic(id), "message.removed", { ids: omitted } as unknown as JsonValue, null);
@@ -319,6 +322,16 @@ export class Projector {
 		}
 	}
 
+	/** Deletes a chat's tombstoned rows that no remaining fork reads: a fork reads one only if it branched before the commit that omitted it. */
+	async #pruneTombstones(client: PoolClient, ownerId: string, chatId: string): Promise<void> {
+		await client.query(
+			`DELETE FROM pim_projection.chat_transcript_projection t
+			 WHERE t.owner_id = $1 AND t.stream_kind = 'chat' AND t.chat_id = $2 AND t.omitted_at_seq IS NOT NULL
+			 AND NOT EXISTS (SELECT 1 FROM pim_projection.chat_fork_links l WHERE l.owner_id = $1 AND l.parent_chat_id = $2 AND l.commit_seq < t.omitted_at_seq)`,
+			[ownerId, chatId],
+		);
+	}
+
 	/**
 	 * Removes a deleted chat's transcript, unless forks still read it: then its rows stay (and its own link, which leads on to its parent) until the last fork is gone.
 	 * Rows kept for forks of an ancestor that was deleted earlier are removed here once nothing depends on them.
@@ -327,9 +340,15 @@ export class Projector {
 		let current: string | undefined = chatId;
 		for (let depth = 0; current !== undefined && depth < 64; depth++) {
 			const dependents = await client.query("SELECT 1 FROM pim_projection.chat_fork_links WHERE owner_id = $1 AND parent_chat_id = $2 LIMIT 1", [ownerId, current]);
-			if (dependents.rowCount! > 0) return;
+			if (dependents.rowCount! > 0) {
+				if (current !== chatId) await this.#pruneTombstones(client, ownerId, current);
+				return;
+			}
 			// Going up, only an ancestor that is itself gone (no sidebar line) is cleaned up.
-			if (current !== chatId && (await client.query("SELECT 1 FROM pim_projection.sidebar_session_projection WHERE owner_id = $1 AND chat_id = $2", [ownerId, current])).rowCount! > 0) return;
+			if (current !== chatId && (await client.query("SELECT 1 FROM pim_projection.sidebar_session_projection WHERE owner_id = $1 AND chat_id = $2", [ownerId, current])).rowCount! > 0) {
+				await this.#pruneTombstones(client, ownerId, current);
+				return;
+			}
 			await client.query("DELETE FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND stream_kind = 'chat' AND chat_id = $2", [ownerId, current]);
 			const link: { rows: { parent_chat_id: string }[] } = await client.query<{ parent_chat_id: string }>("DELETE FROM pim_projection.chat_fork_links WHERE owner_id = $1 AND chat_id = $2 RETURNING parent_chat_id", [ownerId, current]);
 			current = link.rows[0]?.parent_chat_id;

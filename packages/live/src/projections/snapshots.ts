@@ -51,10 +51,10 @@ export function transcriptPage(pool: Pool, ownerId: string, id: string, options:
 			const { rows } = await client.query<{ rows: Row[]; queue: unknown[] | null; cursor: CursorRow }>(
 				// A fork's transcript is its own entries and its ancestors', read up the fork links to where each fork left them; the nearest chat's version of an entry wins, and what a fork took back stays hidden.
 				// Each chat of the chain is read newest first and stops at the page, so a long ancestor is not read whole.
-				`WITH RECURSIVE chain(chat_id, max_pos, depth, omitted) AS (
-					SELECT $3::text, NULL::bigint, 0, '{}'::text[]
+				`WITH RECURSIVE chain(chat_id, max_pos, depth, omitted, cut) AS (
+					SELECT $3::text, NULL::bigint, 0, '{}'::text[], NULL::bigint
 					UNION ALL
-					SELECT l.parent_chat_id, LEAST(c.max_pos, l.parent_at), c.depth + 1, c.omitted || l.omitted
+					SELECT l.parent_chat_id, LEAST(c.max_pos, l.parent_at), c.depth + 1, c.omitted || l.omitted, l.commit_seq
 					FROM chain c JOIN pim_projection.chat_fork_links l ON l.owner_id = $1 AND l.chat_id = c.chat_id
 					WHERE $2 = 'chat' AND c.depth < 64
 				),
@@ -66,9 +66,11 @@ export function transcriptPage(pool: Pool, ownerId: string, id: string, options:
 						FROM pim_projection.chat_transcript_projection t
 						WHERE t.owner_id = $1 AND t.stream_kind = $2 AND t.chat_id = c.chat_id AND ($4::bigint IS NULL OR t.position < $4::bigint) AND (c.max_pos IS NULL OR t.position <= c.max_pos)
 							AND t.entry_id <> ALL (c.omitted)
+							AND (t.omitted_at_seq IS NULL OR (c.depth > 0 AND t.omitted_at_seq > c.cut))
 							AND NOT EXISTS (
 								SELECT 1 FROM chain c2 JOIN pim_projection.chat_transcript_projection t2 ON t2.owner_id = $1 AND t2.stream_kind = $2 AND t2.chat_id = c2.chat_id AND t2.entry_id = t.entry_id
 								WHERE c2.depth < c.depth AND (c2.max_pos IS NULL OR t2.position <= c2.max_pos)
+								AND (t2.omitted_at_seq IS NULL OR (c2.depth > 0 AND t2.omitted_at_seq > c2.cut))
 							)
 						ORDER BY t.position DESC
 						LIMIT $5

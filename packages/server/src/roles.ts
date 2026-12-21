@@ -12,6 +12,7 @@ import { KeyringCrypto } from "@pim/app/crypto";
 import { connect as connectApp } from "@pim/app/db";
 import { createGate } from "@pim/app/gate";
 import { objectStoreOf } from "@pim/app/objects";
+import { entryMedia } from "@pim/runtime/entry-media";
 import { acquireRemote, type RelayBus } from "@pim/app/relay";
 import { outpostDestinationInfo, relayOutpostTransport, type OutpostComputerResolver } from "./outpost-coding.ts";
 import { ComputerTriggers } from "./computer-triggers.ts";
@@ -355,8 +356,11 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 	// task's command, a coding thread started, an approval filed), but at most once a second: a turn commits far
 	// oftener than a pass should run.
 	let lastCommitWake = 0;
+	// Pictures in entries go to the object store (`@pim/runtime/entry-media`) wherever one is configured; a Runner with none keeps them inline, as every entry written before did.
+	const mediaObjects = objects ?? (() => { try { return objectsOf(config, env); } catch { return undefined; } })();
 	const runner = new Runner({
 		db,
+		...(mediaObjects ? { entryMedia: entryMedia(mediaObjects) } : {}),
 		harnessOptions: hooks.harnessOptions ?? host_!.harnessOptions,
 		...(hooks.homeRoot ?? host_?.homeRoot ? { homeRoot: (hooks.homeRoot ?? host_!.homeRoot)! } : {}),
 		...(hooks.chatAgent ?? host_?.chatAgent ? { chatAgent: (hooks.chatAgent ?? host_!.chatAgent)! } : {}),

@@ -34,6 +34,7 @@ import type { PartitionLease } from "@pim/contracts/runtime-seam";
 import pg from "pg";
 import { type Db, SCHEMA, setLocalSql } from "./db.ts";
 import { AmbiguousCommit, OwnershipLost, StorageRejected } from "./errors.ts";
+import type { EntryMedia } from "./entry-media.ts";
 import { IdAllocator } from "./ids.ts";
 
 const S = SCHEMA;
@@ -70,6 +71,11 @@ export type PgPiStorageOptions = {
 	readonly onFault?: (error: OwnershipLost | AmbiguousCommit) => void;
 	/** Test seam: change what a COMMIT does, to reproduce a lost acknowledgement. */
 	readonly beforeCommit?: (info: { batchId: string; backendPid: number }) => Promise<void> | void;
+	/**
+	 * Where the pictures of entries are kept. With it, a commit moves each inline picture to the object store before the entry is written, and the reads that give pi its entries
+	 * (the ones a model's request is built from) put them back. A storage opened for reading (a projection) has none, so it sees the references and never base64.
+	 */
+	readonly media?: EntryMedia;
 };
 
 /** What `commit` records about a batch that may or may not have landed. */
@@ -91,6 +97,7 @@ export class PgPiStorage implements Storage {
 	readonly #ids: IdAllocator;
 	readonly #beforeCommit: PgPiStorageOptions["beforeCommit"];
 	readonly #onFault: PgPiStorageOptions["onFault"];
+	readonly #media: EntryMedia | undefined;
 	#closed = false;
 	#ambiguous: AmbiguousBatch | undefined;
 	#home: boolean | undefined;
@@ -103,6 +110,7 @@ export class PgPiStorage implements Storage {
 		this.partitionId = options.fence.partitionId;
 		this.#beforeCommit = options.beforeCommit;
 		this.#onFault = options.onFault;
+		this.#media = options.media;
 		this.#ids = new IdAllocator(this.db, this.ownerId, () => ({ partitionId: this.partitionId, epoch: this.fence.epoch }), options.idBlockSize);
 	}
 
@@ -194,6 +202,8 @@ export class PgPiStorage implements Storage {
 		}
 		const batchId = randomUUID();
 		const batch = prepareBatch(writes);
+		// Before a connection is taken: the pictures go to the object store first, so a transaction never waits on it, and one that fails after leaves only an object no entry names.
+		if (this.#media !== undefined) batch.entries = await Promise.all(batch.entries.map((entry) => this.#media!.offload(this.ownerId, entry)));
 		await this.#ids.observe(batch.maxId);
 		const client = await this.db.checkout();
 		let backendPid: number | undefined;
@@ -321,7 +331,7 @@ export class PgPiStorage implements Storage {
 				[this.ownerId, this.partitionId, idOrConversationId],
 			);
 			const row = rows[0];
-			return row === undefined ? undefined : { entry: parse<EntryRecord>(row.record), commitSeq: Number(row.commit_seq) as Seq };
+			return row === undefined ? undefined : { entry: await this.#hydrate(parse<EntryRecord>(row.record)), commitSeq: Number(row.commit_seq) as Seq };
 		}
 		if (typeof idOrContext !== "number") throw new TypeError("Storage.entry() requires an entry ID");
 		await this.#requireConversation(idOrConversationId);
@@ -330,7 +340,7 @@ export class PgPiStorage implements Storage {
 			[this.ownerId, idOrConversationId, idOrContext, idOrContext, this.partitionId],
 		);
 		const row = rows[0];
-		return row === undefined ? undefined : { entry: parse<EntryRecord>(row.record), commitSeq: Number(row.commit_seq) as Seq };
+		return row === undefined ? undefined : { entry: await this.#hydrate(parse<EntryRecord>(row.record)), commitSeq: Number(row.commit_seq) as Seq };
 	}
 
 	async findLatestHeadMarker(
@@ -343,7 +353,7 @@ export class PgPiStorage implements Storage {
 			`${CHAIN} SELECT e.record FROM chain JOIN ${S}.entries e ON e.owner_id = $1 AND e.conversation_id = chain.conversation_id AND e.id <= chain.upper AND e.id >= $3 AND e.head IS NOT NULL ORDER BY e.id DESC LIMIT 1`,
 			[this.ownerId, conversationId, 0, atOrBeforeEntryId ?? MAX_ID, this.partitionId],
 		);
-		return rows[0] === undefined ? undefined : parse(rows[0].record);
+		return rows[0] === undefined ? undefined : (this.#hydrate(parse<EntryRecord>(rows[0].record)) as Promise<EntryRecord & { readonly head: EntryId }>);
 	}
 
 	async scanEntries(query: EntryQuery, limit: number, cursor: Cursor | undefined, _context: Context): Promise<Page<EntryRecord, Cursor>> {
@@ -357,7 +367,12 @@ export class PgPiStorage implements Storage {
 			`${CHAIN} SELECT e.record FROM chain JOIN ${S}.entries e ON e.owner_id = $1 AND e.conversation_id = chain.conversation_id AND e.id <= chain.upper AND e.id >= $3 ORDER BY e.id ${order === "ascending" ? "ASC" : "DESC"} LIMIT ${limit + 1}`,
 			[this.ownerId, query.conversationId, min, max, this.partitionId],
 		);
-		return pageOf(rows.map((row) => parse<EntryRecord>(row.record)), limit, order);
+		return pageOf(await Promise.all(rows.map((row) => this.#hydrate(parse<EntryRecord>(row.record)))), limit, order);
+	}
+
+	/** An entry as a model is given it: its pictures inline again, when this storage keeps them elsewhere. */
+	async #hydrate(entry: EntryRecord): Promise<EntryRecord> {
+		return this.#media === undefined ? entry : this.#media.hydrate(this.ownerId, entry);
 	}
 
 	async #requireConversation(id: number): Promise<void> {

@@ -158,6 +158,24 @@ export function reasoningHeadings(thinking: string): string[] {
 }
 
 /**
+ * A picture kept in the object store (`@pim/runtime/entry-media`), as a transcript shows it: by the address the Gate serves it from, with no bytes in the message.
+ * A picture an entry still holds inline (one written before they were moved out) projects as `ImageContent`, `data` and all.
+ */
+export type MediaImagePart = { readonly type: "image"; readonly mimeType: string; readonly url: string; readonly sha256: string; readonly bytes: number };
+
+/** Where the Gate serves a stored picture to its owner. */
+export const mediaUrl = (sha256: string): string => `/api/media/${sha256}`;
+
+/** `content` with each picture an entry stores by reference (`mediaRef`) shown by its address; pictures held inline, and other parts, are as they were. */
+function projectContent<T extends { readonly type: string }>(content: readonly T[]): (T | MediaImagePart)[] {
+	return content.map((part) => {
+		const ref = (part as { mediaRef?: { sha256?: unknown; bytes?: unknown } }).mediaRef;
+		if (part.type !== "image" || typeof ref?.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(ref.sha256) || typeof (part as { data?: unknown }).data === "string") return part;
+		return { type: "image", mimeType: String((part as { mimeType?: unknown }).mimeType ?? ""), url: mediaUrl(ref.sha256), sha256: ref.sha256, bytes: Number(ref.bytes) || 0 };
+	});
+}
+
+/**
  * A display-ready transcript message, projected from pi's entries for the
  * REST API. Streaming clients receive pi's own agent events instead and fold
  * them the same way.
@@ -165,13 +183,14 @@ export function reasoningHeadings(thinking: string): string[] {
 export type MessagePart =
 	| TextContent
 	| ImageContent
+	| MediaImagePart
 	| { readonly type: "thinking"; readonly text: string }
 	| { readonly type: "tool-call"; readonly id: string; readonly name: string; readonly arguments: JsonValue; /** For a `send_to_user` call of the old delivery protocol, written since models were recorded: who is behind what it sent. */ readonly provenance?: Provenance }
 	| {
 			readonly type: "tool-result";
 			readonly id: string;
 			readonly name: string;
-			readonly content: readonly (TextContent | ImageContent)[];
+			readonly content: readonly (TextContent | ImageContent | MediaImagePart)[];
 			readonly error: boolean;
 			/** Structured tool details (for example codemode's nested calls and Outpost labels). */
 			readonly details?: JsonValue;
@@ -359,7 +378,7 @@ function projectMessage(message: Message, id: string): TranscriptMessage | undef
 			return {
 				id,
 				role: "user",
-				parts: typeof message.content === "string" ? [{ type: "text", text: message.content }] : withoutFileChanges(message.content),
+				parts: typeof message.content === "string" ? [{ type: "text", text: message.content }] : projectContent(withoutFileChanges(message.content)),
 				timestamp: message.timestamp,
 			};
 		case "assistant":
@@ -397,7 +416,7 @@ function projectMessage(message: Message, id: string): TranscriptMessage | undef
 						type: "tool-result",
 						id: message.toolCallId,
 						name: message.toolName,
-						content: message.content,
+						content: projectContent(message.content),
 						error: message.isError,
 						...(details === undefined ? {} : { details: details as JsonValue }),
 					},

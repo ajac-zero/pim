@@ -3,6 +3,7 @@ import type { App } from "@pim/app/app";
 import { ForbiddenError, NotFoundError } from "@pim/app/errors";
 import { forgePartitionId } from "./forge-source.ts";
 import type { ObjectStore } from "@pim/contracts/platform";
+import { mediaKey } from "@pim/runtime/entry-media";
 import type { Pool } from "pg";
 
 export { tickCodemodeTriggers, type TickCodemodeTriggersOptions } from "./codemode-triggers.ts";
@@ -117,6 +118,9 @@ export async function sweepErasures(app: App, pool: Pool, objects: ObjectStore, 
 		try {
 			await client.query("BEGIN");
 			await client.query("SELECT set_config('pim.owner_id', $1, true)", [owner]);
+			// The pictures its entries keep in the object store (`@pim/runtime/entry-media`) are named only by those entries, so they go before the entries do: a failure after this leaves the entries to name them again.
+			const pictures = await client.query("SELECT DISTINCT m[1] AS sha256 FROM pim_runtime.entries e, regexp_matches(e.record, '\"mediaRef\":\\{\"sha256\":\"([0-9a-f]{64})\"', 'g') AS m WHERE e.owner_id = $1", [owner]);
+			for (const row of pictures.rows) await objects.delete(mediaKey(owner, row.sha256 as string));
 			const tables = (await client.query("SELECT table_schema, table_name FROM information_schema.columns WHERE column_name = 'owner_id' AND table_schema = ANY($1)", [ERASED_SCHEMAS])).rows.map((r) => `${r.table_schema}.${r.table_name}`);
 			// Rows refer to one another: a table that a foreign key still holds is tried again after the others.
 			for (let pending = tables, pass = 0; pending.length && pass < 6; pass++) {

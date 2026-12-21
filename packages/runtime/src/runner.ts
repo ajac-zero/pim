@@ -26,6 +26,7 @@ import { type AmbiguousCommit, OwnershipLost } from "./errors.ts";
 import { type Lease, Steward, type StewardOptions } from "./ownership.ts";
 import { assessInspection, liveDueTimes, sleepUntil } from "./quiescence.ts";
 import { type Command, type DurableSignal, PartitionInbox } from "./signals.ts";
+import type { EntryMedia } from "./entry-media.ts";
 import { PgPiStorage, reconcileAmbiguousCommit, type AmbiguousOutcome } from "./storage.ts";
 
 export type PartitionContext = {
@@ -118,6 +119,8 @@ export type RunnerOptions = {
 	/** Called whenever a resident partition commits, so what committed can be projected without waiting for a poll. */
 	readonly onCommit?: (commit: { readonly ownerId: string; readonly partitionId: string }) => void;
 	readonly onEvent?: (event: RunnerEvent) => void;
+	/** Where entries' pictures are kept (`./entry-media.ts`); unset, they stay inline in the entry. */
+	readonly entryMedia?: EntryMedia;
 	readonly onReport?: (error: unknown) => void;
 	readonly now?: () => number;
 };
@@ -192,7 +195,7 @@ export class ResidentPartition {
 		const { runner, lease } = this;
 		const partition: PartitionContext = { ownerId: lease.ownerId, partitionId: lease.partitionId, home: this.home, lease };
 		// The fence is checked in PostgreSQL before Harness.open reads live tasks, because open rewrites running tasks to pending.
-		this.#storage = await PgPiStorage.openForOwner({ db: runner.db, fence: lease, onFault: (error) => this.#fault(error) });
+		this.#storage = await PgPiStorage.openForOwner({ db: runner.db, fence: lease, ...(runner.entryMedia ? { media: runner.entryMedia } : {}), onFault: (error) => this.#fault(error) });
 		const options = await runner.harnessOptions(partition);
 		const models = () => {
 			const source = typeof options.models === "function" ? options.models() : options.models;
@@ -791,6 +794,7 @@ export class Runner {
 	readonly homeRoot: RunnerOptions["homeRoot"];
 	readonly chatAgent: RunnerOptions["chatAgent"];
 	readonly beforeUserMessage: RunnerOptions["beforeUserMessage"];
+	readonly entryMedia: RunnerOptions["entryMedia"];
 	readonly #resident = new Map<string, ResidentPartition>();
 	readonly #options: RunnerOptions;
 	#timer: ReturnType<typeof setTimeout> | undefined;
@@ -824,6 +828,7 @@ export class Runner {
 		this.onCommit = options.onCommit;
 		this.harnessOptions = options.harnessOptions;
 		this.homeRoot = options.homeRoot;
+		this.entryMedia = options.entryMedia;
 	}
 
 	clock(): number {

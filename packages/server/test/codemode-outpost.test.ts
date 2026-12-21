@@ -159,7 +159,7 @@ real("codemode-first gateway, opt-in images, and scoped multi-device Outposts", 
 		return readTranscript(d.stack.runtime, who.ownerId, c.partition_id, Number(inside ?? c.conversation_id));
 	};
 	const toolMessages = async (who: { ownerId: string; chat: string }, toolName?: string) => {
-		const entries = (await rawEntries(who)) as { model?: { role: string; toolName?: string; isError?: boolean; content: { type: string; text?: string; data?: string; mimeType?: string }[]; details?: { calls?: any[] } }[] }[];
+		const entries = (await rawEntries(who)) as { model?: { role: string; toolName?: string; isError?: boolean; content: { type: string; text?: string; data?: string; mimeType?: string; mediaRef?: { sha256: string; bytes: number } }[]; details?: { calls?: any[] } }[] }[];
 		return entries.flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && (!toolName || m.toolName === toolName)));
 	};
 	const lastOutputText = async (who: { ownerId: string; chat: string }) => {
@@ -494,7 +494,9 @@ return { emitted: shot.image.path, outpost: shot.outpost.label };`,
 		const imgParts = emitMsg.content.filter((p) => p.type === "image");
 		expect(imgParts).toHaveLength(1);
 		expect(imgParts[0]!.mimeType).toBe("image/png");
-		expect(imgParts[0]!.data!.length).toBeGreaterThan(10);
+		// The picture is kept in the object store, so the stored entry names it instead of carrying it.
+		expect(imgParts[0]!.data).toBeUndefined();
+		expect(imgParts[0]!.mediaRef!.bytes).toBeGreaterThan(10);
 
 		// 3. Cross-owner image artifact handle MUST be rejected when Bob tries to emit Ada's artifact handle!
 		const adaArtifactRef = captured.shot.image;

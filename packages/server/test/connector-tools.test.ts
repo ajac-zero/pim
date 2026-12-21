@@ -564,7 +564,9 @@ real("connector tools", () => {
 		const model = (JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { type: string; data?: string; text?: string; mimeType?: string }[]; details?: { calls?: { name?: string }[] } }[] }[]).flatMap((e) => e.model ?? []);
 		const shot = model.filter((m) => m.role === "toolResult" && (m.toolName === "connector_call" || (m.toolName === "codemode" && m.details?.calls?.some((c) => c.name === "connector_call"))) && m.content.some((part) => part.type === "image")).at(-1)!;
 		expect(shot.content.some((part) => part.type === "text" && part.text?.includes("here it is"))).toBe(true);
-		expect(shot.content.find((part) => part.type === "image")).toEqual({ type: "image", data: PNG, mimeType: "image/png" });
+		// Stored as a reference to the picture in the object store, named by the hash of its bytes.
+		const bytes = Buffer.from(PNG, "base64");
+		expect(shot.content.find((part) => part.type === "image")).toEqual({ type: "image", mimeType: "image/png", mediaRef: { sha256: createHash("sha256").update(bytes).digest("hex"), bytes: bytes.length } });
 		// The tools past the first page are listed on request, and a search that finds nothing says how many there are.
 		const pages = (await results("connector_tools")).slice(-2);
 		const page = JSON.parse(pages.find((r) => r.startsWith("{"))!);

@@ -174,7 +174,7 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
             .child(stage)
     };
     if s.canvas_open() && s.active_chat_id().is_some() {
-        frame = frame.child(pip::pip_chat(s, t, viewport));
+        frame = frame.child(pip::pip_chat(s, t, k, viewport, layer));
     }
     frame
 }
@@ -280,6 +280,24 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
                 .child(icon_el(LucideIcon::Plus, 14.5, if lb.zoom < 3.99 { t.foreground } else { t.muted_foreground.alpha(0.5) }))
                 .on_press(|s: &mut Pim| s.lightbox_zoom_in()),
         );
+
+    if pixels.is_some() {
+        right = right.child(
+            row()
+                .key("lightbox-download")
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .continuous_corners()
+                .center()
+                .role("button")
+                .label("Download")
+                .help("Save to Downloads")
+                .focusable(true)
+                .hover_fill(t.frame_tile_hover)
+                .child(icon_el(LucideIcon::Download, 14.5, t.foreground))
+                .on_press(|s: &mut Pim| s.download_lightbox_image()),
+        );
+    }
 
     if let Some(path) = ws_path {
         right = right.child(

@@ -23,7 +23,7 @@ const MAX_BYTES: usize = 20 * 1024 * 1024;
 
 pub enum Slot {
     Loading,
-    Ready { pixels: Pixels, image: RuneImage, size: (u32, u32) },
+    Ready { pixels: Pixels, image: RuneImage, size: (u32, u32), rgba: Arc<Vec<u8>> },
     Failed,
 }
 
@@ -65,10 +65,11 @@ impl ImageCache {
 }
 
 fn build_ready_slot(rune_cache: &RuneImageCache, w: u32, h: u32, rgba: Vec<u8>) -> Option<Slot> {
+    let raw = Arc::new(rgba.clone());
     let image = rune_cache.rgba(w, h, rgba);
     image.wait().ok()?;
     let pixels = image.pixels().clone();
-    Some(Slot::Ready { pixels, image, size: (w, h) })
+    Some(Slot::Ready { pixels, image, size: (w, h), rgba: raw })
 }
 
 /// Decodes percent-encoded UTF-8 sequences in a workspace path without touching plain spaces.

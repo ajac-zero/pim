@@ -116,6 +116,9 @@ static void pim_wv_log(NSString *msg) {
                     [parent makeKeyWindow];
                 }
                 [self pimForwardMouseEvent:event toParent:parent];
+                if (self.parentWindow != parent) {
+                    [parent addChildWindow:self ordered:NSWindowAbove];
+                }
                 return;
             }
         }
@@ -260,9 +263,12 @@ static void pim_attach_observers(NSWindow *parent) {
     }];
     g_demini_obs = [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:parent queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         (void)n;
-        if (g_panel && g_visible) {
+        if (g_panel && g_visible && g_parent) {
             pim_reposition_panel();
-            [g_panel orderFront:nil];
+            if (g_panel.parentWindow != g_parent) {
+                [g_parent addChildWindow:g_panel ordered:NSWindowAbove];
+            }
+            [g_panel orderWindow:NSWindowAbove relativeTo:g_parent.windowNumber];
         }
     }];
 }
@@ -334,6 +340,7 @@ void pim_macos_webview_sync(
             g_panel.backgroundColor = [NSColor clearColor];
             g_panel.hasShadow = NO;
             g_panel.releasedWhenClosed = NO;
+            g_panel.hidesOnDeactivate = NO;
             g_panel.acceptsMouseMovedEvents = YES;
             g_panel.contentView.wantsLayer = YES;
             g_panel.contentView.layer.cornerRadius = corner_r;
@@ -354,13 +361,15 @@ void pim_macos_webview_sync(
         }
 
         if (g_parent != win) {
-            if (g_parent != nil) {
+            if (g_parent != nil && g_panel.parentWindow == g_parent) {
                 [g_parent removeChildWindow:g_panel];
             }
             g_parent = win;
-            [win addChildWindow:g_panel ordered:NSWindowAbove];
             pim_attach_observers(win);
             pim_wv_log([NSString stringWithFormat:@"attached panel to parent window %@", win.title]);
+        }
+        if (g_panel.parentWindow != win && ![win isMiniaturized]) {
+            [win addChildWindow:g_panel ordered:NSWindowAbove];
         }
 
         g_visible = YES;
@@ -369,8 +378,13 @@ void pim_macos_webview_sync(
         g_last_excl_local = g_has_excl ? NSMakeRect(ex, ey, ew, eh) : NSZeroRect;
         g_last_excl_radius = (CGFloat)er;
         pim_reposition_panel();
-        if (![g_panel isVisible] && ![win isMiniaturized]) {
-            [g_panel orderFront:nil];
+        if (![win isMiniaturized]) {
+            if (g_panel.parentWindow != win) {
+                [win addChildWindow:g_panel ordered:NSWindowAbove];
+            }
+            if (![g_panel isVisible]) {
+                [g_panel orderWindow:NSWindowAbove relativeTo:win.windowNumber];
+            }
         }
 
         BOOL seqChanged = (reload_seq != g_loaded_seq);

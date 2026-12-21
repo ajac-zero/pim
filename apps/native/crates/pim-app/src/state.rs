@@ -1769,6 +1769,51 @@ impl Pim {
         }
     }
 
+    /// Saves the currently inspected lightbox image as a PNG in ~/Downloads.
+    pub fn download_lightbox_image(&mut self) {
+        let Some(lb) = &self.lightbox else {
+            return;
+        };
+        let (w, h, rgba) = match self.images.get(lb.key.trim()) {
+            Some(crate::images::Slot::Ready { size: (w, h), rgba, .. }) => (*w, *h, rgba.clone()),
+            _ => {
+                self.say("Image is still loading");
+                return;
+            }
+        };
+        let ws = crate::images::canonical_workspace_path(&lb.key);
+        let base_stem = ws
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .or(lb.caption.as_deref())
+            .unwrap_or("pim-image");
+        let stem = base_stem.rsplit_once('.').map(|(s, _)| s).unwrap_or(base_stem);
+        let clean: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect();
+        let clean = clean.trim_matches('-');
+        let clean = if clean.is_empty() { "pim-image" } else { clean };
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = home.join("Downloads");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut target = dir.join(format!("{clean}.png"));
+        let mut n = 1usize;
+        while target.exists() {
+            target = dir.join(format!("{clean}-{n}.png"));
+            n += 1;
+        }
+        match image::save_buffer_with_format(&target, &rgba, w, h, image::ColorType::Rgba8, image::ImageFormat::Png) {
+            Ok(()) => {
+                let name = target.file_name().and_then(|f| f.to_str()).unwrap_or("image.png");
+                self.say(format!("Saved {name} to Downloads"));
+            }
+            Err(e) => {
+                self.say(format!("Could not save image: {e}"));
+            }
+        }
+    }
+
     pub fn toggle_canvas_expanded(&mut self) {
         self.canvas_expanded = !self.canvas_expanded;
     }

@@ -420,59 +420,28 @@ fn render_node_body(
             let agent = s.current_agent();
             let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
 
-            let message_id = node.id.clone();
-            let sources: Vec<&str> = blocks
-                .iter()
-                .filter_map(|b| match b {
-                    Block::Fence { kind: FenceKind::Ui, source, .. } => Some(source.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let mut ids = ui_block_ids(&sources).into_iter();
-
             let mut content = col().key(format!("assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(8.0).child(
                 row().h(26.0).gap(8.0).center_y().child(text(agent_name.to_string()).font(font(13.5, 600.0)).color(t.foreground)),
             );
             if let Some(act_summary) = act {
                 content = content.child(activity(s, act_summary, t, k));
             }
-            for (n, block) in blocks.iter().enumerate() {
-                content = content.child(match block {
-                    Block::Markdown(src) => markdown_el(s, src, format!("md-{}-{n}", node.id), *streaming && n + 1 == blocks.len(), content_max_w, t, style),
-                    Block::Fence { kind: FenceKind::Ui, source, open, .. } => {
-                        let block_id = ids.next().unwrap_or_default();
-                        ui_block(s, &ui_key(&message_id, &block_id), source, *open, t, k, layer)
-                    }
-                    Block::Fence { kind: FenceKind::Gallery, source, open, .. } => gallery(s, source, *open, n, content_max_w, t),
-                    Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Videos), source, open, .. } => {
-                        cards(s, source, *open, *kind, n, content_max_w, t)
-                    }
-                    Block::Fence { language, source, .. } => {
-                        let copied = source.clone();
-                        col()
-                            .key(format!("code-{}-{n}", node.id))
-                            .w_full()
-                            .gap(2.0)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .justify_end()
-                                    .child(ghost(&format!("copy-code-{}-{n}", node.id), "Copy", t, move |s| s.pending_copy = Some(copied.clone()))),
-                            )
-                            .child(markdown_el(s, &format!("```{language}\n{source}\n```"), format!("md-code-{}-{n}", node.id), false, content_max_w, t, style))
-                    }
-                });
-            }
-            for (n, source) in attached_images.iter().enumerate() {
-                let key = match source {
-                    ImageSource::Url(url) => url.clone(),
-                    ImageSource::Inline { .. } => inline_key(&node.id, n),
-                };
-                content = content.child(image_el(s, &key, format!("assistant-image-{}-{n}", node.id), content_max_w, 420.0, t));
-            }
-            if let Some(err) = error {
-                content = content.child(text(err.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap());
-            }
+            content = render_assistant_blocks(
+                s,
+                content,
+                &node.id,
+                "",
+                blocks,
+                attached_images,
+                error.as_deref(),
+                *streaming,
+                content_max_w,
+                420.0,
+                t,
+                k,
+                style,
+                layer,
+            );
 
             // Per-message icon-only action row under each assistant response (fades in on response hover).
             if !*streaming {
@@ -520,6 +489,100 @@ fn render_node_body(
 }
 
 /// Subtle per-message action pill (`Reply`, `Retry`, `Compact`, `Copy`); highlights in Apple cobalt when active.
+
+pub(super) fn render_assistant_blocks(
+    s: &Pim,
+    mut content: El,
+    node_id: &str,
+    key_prefix: &str,
+    blocks: &[Block],
+    attached_images: &[ImageSource],
+    error: Option<&str>,
+    streaming: bool,
+    content_max_w: f32,
+    image_max_h: f32,
+    t: &Tokens,
+    k: &Kit,
+    style: &MarkdownStyle,
+    layer: &mut Vec<El>,
+) -> El {
+    let sources: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Fence { kind: FenceKind::Ui, source, .. } => Some(source.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut ids = ui_block_ids(&sources).into_iter();
+
+    for (n, block) in blocks.iter().enumerate() {
+        content = content.child(match block {
+            Block::Markdown(src) => markdown_el(
+                s,
+                src,
+                format!("{key_prefix}md-{node_id}-{n}"),
+                streaming && n + 1 == blocks.len(),
+                content_max_w,
+                t,
+                style,
+            ),
+            Block::Fence { kind: FenceKind::Ui, source, open, .. } => {
+                let block_id = ids.next().unwrap_or_default();
+                ui_block(s, &ui_key(node_id, &block_id), source, *open, t, k, layer)
+            }
+            Block::Fence { kind: FenceKind::Gallery, source, open, .. } => gallery(s, source, *open, n, content_max_w, t),
+            Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Videos), source, open, .. } => {
+                cards(s, source, *open, *kind, n, content_max_w, t)
+            }
+            Block::Fence { language, source, .. } => {
+                let copied = source.clone();
+                let fenced = format!("```{language}
+{source}
+```");
+                col()
+                    .key(format!("{key_prefix}code-{node_id}-{n}"))
+                    .w_full()
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .child(ghost(&format!("{key_prefix}copy-code-{node_id}-{n}"), "Copy", t, move |s| {
+                                s.pending_copy = Some(copied.clone())
+                            })),
+                    )
+                    .child(markdown_el(
+                        s,
+                        &fenced,
+                        format!("{key_prefix}md-code-{node_id}-{n}"),
+                        false,
+                        content_max_w,
+                        t,
+                        style,
+                    ))
+            }
+        });
+    }
+    for (n, source) in attached_images.iter().enumerate() {
+        let key = match source {
+            ImageSource::Url(url) => url.clone(),
+            ImageSource::Inline { .. } => inline_key(node_id, n),
+        };
+        content = content.child(image_el(
+            s,
+            &key,
+            format!("{key_prefix}assistant-image-{node_id}-{n}"),
+            content_max_w,
+            image_max_h,
+            t,
+        ));
+    }
+    if let Some(err) = error {
+        content = content.child(text(err.to_string()).font(t.meta_font(400.0)).color(t.destructive).wrap());
+    }
+    content
+}
+
 fn action_chip(key: &str, ic: LucideIcon, label: &str, active: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
     let fg = if active { t.primary_foreground } else { t.muted_foreground };
     let bg = if active { t.primary } else { Color::TRANSPARENT };
@@ -914,7 +977,7 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
 
 /// Strips Pim inline upload Markdown links (e.g. [image (152).png](</workspace/uploads/image (152).png>))
 /// from a user message body so attached images render cleanly above the bubble without raw file paths.
-fn strip_upload_links(body: &str) -> String {
+pub(super) fn strip_upload_links(body: &str) -> String {
     let mut out = Vec::new();
     for line in body.lines() {
         let trimmed = line.trim();

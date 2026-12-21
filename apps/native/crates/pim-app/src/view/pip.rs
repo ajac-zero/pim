@@ -1,23 +1,32 @@
 //! The floating popup chat (PiP) in the bottom-right corner over the full-screen Canvas: a compact agent
 //! header (drag it to move the card), minimize-to-pill and expand-to-chat buttons, the conversation's recent
-//! messages in a scrollable list, and an inline reply bar.
+//! messages in a scrollable list (with full Markdown, code blocks, OpenUI, and clickable images), and an
+//! inline reply bar.
 
+use pim_client::transcript::ImageSource;
 use rune::{Drag, El, Phase as DragPhase, ScrollSpec, col, el, row, text, text_input};
+use rune_kit::Kit;
 
+use crate::images::inline_key;
 use crate::state::Pim;
 use crate::theme::Tokens;
 use crate::tree::NodeKind;
+use crate::view::chat::{image_el, markdown_style, render_assistant_blocks, strip_upload_links};
 use crate::widgets::*;
 
 /// How many of the latest messages the card keeps in its scrollable list.
 const RECENT_MESSAGES: usize = 24;
 
-pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
+pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut Vec<El>) -> El {
     let (x, y) = s.pip.resolved_pos(viewport);
     let (w, h) = s.pip.size();
     let agent = s.current_agent();
     let agent_name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
-    let chat_title = s.active_chat_id().and_then(|id| s.session(id)).map(|c| c.display_title().to_string()).unwrap_or_else(|| agent_name.clone());
+    let chat_title = s
+        .active_chat_id()
+        .and_then(|id| s.session(id))
+        .map(|c| c.display_title().to_string())
+        .unwrap_or_else(|| agent_name.clone());
     let minimized = s.pip.minimized;
 
     let vp = viewport;
@@ -68,26 +77,86 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         return card;
     }
 
-    let mut messages = col().w_full().px(14.0).py(12.0).gap(10.0);
+    let md_style = markdown_style(t, k);
+    let content_max_w = (w - 28.0 - 26.0).max(160.0);
+    let user_max_w = (w - 64.0).max(180.0);
+
+    let mut messages = col().w_full().px(14.0).py(12.0).gap(12.0);
     let mut shown = 0;
     if let Some(tree) = s.active_tree() {
         let path = tree.active_path();
         let skip = path.len().saturating_sub(RECENT_MESSAGES);
         for node in path.into_iter().skip(skip) {
             match &node.kind {
-                NodeKind::User { text: body, .. } if !body.trim().is_empty() => {
+                NodeKind::User { text: body, sources, .. } => {
+                    let display = strip_upload_links(body);
+                    if display.trim().is_empty() && sources.is_empty() {
+                        continue;
+                    }
                     shown += 1;
-                    messages = messages.child(row().w_full().justify_end().child(
-                        col().max_w(250.0).px(11.0).py(7.0).radius(14.0).continuous_corners().fill(t.bubble).child(
-                            text(pim_client::transcript::truncate(body, 600)).font(font(12.5, 400.0)).color(t.bubble_foreground).wrap().selectable(true),
-                        ),
-                    ));
+                    let mut bubble = col()
+                        .max_w(user_max_w)
+                        .px(11.0)
+                        .py(7.0)
+                        .gap(6.0)
+                        .radius(14.0)
+                        .continuous_corners()
+                        .fill(t.bubble);
+                    if !display.trim().is_empty() {
+                        bubble = bubble.child(
+                            text(display)
+                                .font(font(12.5, 400.0))
+                                .color(t.bubble_foreground)
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                    for (n, source) in sources.iter().enumerate() {
+                        let key = match source {
+                            ImageSource::Url(url) => url.clone(),
+                            ImageSource::Inline { .. } => inline_key(&node.id, n),
+                        };
+                        bubble = bubble.child(image_el(
+                            s,
+                            &key,
+                            format!("pip-user-image-{}-{n}", node.id),
+                            (user_max_w - 22.0).max(120.0),
+                            180.0,
+                            t,
+                        ));
+                    }
+                    messages = messages.child(row().w_full().justify_end().child(bubble));
                 }
-                NodeKind::Assistant { text: body, .. } if !body.trim().is_empty() => {
+                NodeKind::Assistant { text: body, blocks, sources, error, streaming, .. } => {
+                    if body.trim().is_empty() && blocks.is_empty() && sources.is_empty() && error.is_none() {
+                        continue;
+                    }
                     shown += 1;
-                    messages = messages.child(row().w_full().items_start().gap(7.0).child(agent_avatar(s, agent, &agent_name, 18.0, t)).child(
-                        text(pim_client::transcript::truncate(body, 1200)).font(font(12.5, 400.0)).color(t.foreground).wrap().selectable(true).shrink(),
-                    ));
+                    let body_col = col().key(format!("pip-assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(6.0);
+                    let rendered = render_assistant_blocks(
+                        s,
+                        body_col,
+                        &node.id,
+                        "pip-",
+                        blocks,
+                        sources,
+                        error.as_deref(),
+                        *streaming,
+                        content_max_w,
+                        220.0,
+                        t,
+                        k,
+                        &md_style,
+                        layer,
+                    );
+                    messages = messages.child(
+                        row()
+                            .w_full()
+                            .items_start()
+                            .gap(7.0)
+                            .child(col().pt(2.0).child(agent_avatar(s, agent, &agent_name, 18.0, t)))
+                            .child(rendered),
+                    );
                 }
                 NodeKind::Compaction { summary, .. } => {
                     shown += 1;
@@ -119,9 +188,16 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         .role("button")
         .label("Send")
         .fill(if has_text { t.primary } else { t.secondary })
-        .child(icon_el(LucideIcon::ArrowUp, 14.0, if has_text { t.primary_foreground } else { t.muted_foreground }));
+        .child(icon_el(
+            LucideIcon::ArrowUp,
+            14.0,
+            if has_text { t.primary_foreground } else { t.muted_foreground },
+        ));
     if has_text {
-        send_btn = send_btn.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send_pip(tx));
+        send_btn = send_btn
+            .focusable(true)
+            .hover_brightness(1.06)
+            .on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send_pip(tx));
     }
 
     let reply_bar = row().key("pip-reply-bar").w_full().px(10.0).py(10.0).child(

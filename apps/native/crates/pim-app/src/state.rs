@@ -1990,7 +1990,7 @@ impl Pim {
         }
         let cached = self.canvas_file_cache.get(path).cloned();
         if let Some(c) = cached {
-            let key = format!("file:{}", c.path);
+            let key = format!("canvas:{}", c.path);
             let meta = if c.kind == FileKind2::OpenUi { Some(crate::pim_openui::parse_meta(&c.text)) } else { None };
             if let Some(m) = meta.as_ref() {
                 if let Some(title) = m.title.as_ref() {
@@ -2249,6 +2249,8 @@ impl Pim {
                                 s.request_image(banner);
                             }
                             s.apps_meta.insert(path.clone(), meta.clone());
+                            let doc_key = format!("canvas:{path}");
+                            s.ui.feed(&doc_key, &txt, true);
                             s.canvas_file_cache.insert(
                                 path.clone(),
                                 CachedCanvasFile {

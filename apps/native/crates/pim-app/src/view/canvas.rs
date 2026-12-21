@@ -293,27 +293,10 @@ fn openui(s: &Pim, file: &OpenFile, content_w: f32, t: &Tokens, k: &Kit, layer: 
     }
     let owned = key.clone();
     let source = file.saved.clone();
-    row()
+    centered_spinner(s.spin_phase, t)
         .key("canvas-openui-card")
-        .w_full()
-        .px(16.0)
-        .py(14.0)
-        .radius(16.0)
-        .gap(12.0)
-        .center_y()
-        .fill(t.surface)
-        .border(1.0, t.border)
         .role("button")
         .label("Make this view live")
-        .focusable(true)
-        .child(icon_el(LucideIcon::Sparkles, 16.0, t.primary))
-        .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
-                .child(text("Interactive view".to_string()).font(t.body_font(500.0)).color(t.foreground))
-                .child(meta("One view is live at a time. Open this one.", t.muted_foreground)),
-        )
         .on_press(move |s: &mut Pim| {
             s.ui.feed(&owned, &source, true);
             s.ui.focus(&owned);

@@ -37,7 +37,6 @@ const PEEK_MAX_W: f32 = 180.0;
 
 pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
     let body = match &s.tabs.active_tab().kind {
-        TabKind::NewChat { .. } => new_chat_body(s, t),
         TabKind::Chat { .. } => transcript_linear(s, t, k, pane_w, layer),
         _ => col().w_full().grow(1.0),
     };
@@ -218,37 +217,6 @@ pub fn chat_header_parts(s: &Pim, t: &Tokens, pane_w: f32) -> (El, El) {
 
 fn transcript_linear(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
     transcript(s, t, k, layer, pane_w < 680.0, pane_w)
-}
-
-fn new_chat_body(s: &Pim, t: &Tokens) -> El {
-    let agent = s.current_agent();
-    let name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
-    let role = agent.map(|a| a.role.as_str()).unwrap_or("");
-    let color = t.agent_for(&name, agent.and_then(|a| a.color.as_deref()));
-    let mut inner = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .center()
-        .gap(12.0)
-        .px(28.0)
-        .pb(80.0)
-        .child(agent_avatar(s, agent, &name, 58.0, t).shadow(6.0, 22.0, color.alpha(0.28)))
-        .child(text(format!("Chat with {name}")).font(font(20.0, 600.0)).color(t.foreground));
-    if !role.is_empty() {
-        inner = inner.child(
-            row()
-                .px(11.0)
-                .py(4.0)
-                .radius(12.0)
-                .continuous_corners()
-                .fill(t.frame_tile)
-                .border(1.0, t.border)
-                .child(text(role.to_string()).font(font(12.0, 500.0)).color(t.muted_foreground)),
-        );
-    }
-    inner = inner.child(text("Send a message below to start.".to_string()).font(font(13.5, 400.0)).color(t.muted_foreground).wrap());
-    inner
 }
 
 /// Places `center` in a fixed-width centered column (`center_w` with `pad_x` horizontal padding)

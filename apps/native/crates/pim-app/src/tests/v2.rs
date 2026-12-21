@@ -14,12 +14,12 @@ fn arc_shell_sidebar_and_new_tab_work_together() {
 
     // Cmd+T opens a New Tab with the official Pim hero, prompt bar, and Previous Chats list inside the inset card.
     h.chord('t');
-    assert!(h.has("new-tab") && h.has("new-tab-hero") && h.has("new-tab-prompt") && h.has("previous-chats"));
+    assert!(h.has("new-tab") && h.has("new-tab-hero") && h.has("new-tab-prompt") && !h.has("previous-chats"));
     let tree = h.rt.accessibility_json().to_string();
     assert!(tree.contains("Plan the Lisbon trip"), "New Tab lists previous chats");
 
     // Clicking a previous chat opens it in the active card.
-    h.click("recent-chat-c1");
+    h.click("sb-chat-c1");
     assert!(h.has("chat-pane"));
 }
 

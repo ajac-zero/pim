@@ -28,7 +28,7 @@ pub fn active_popover(s: &Pim, t: &Tokens) -> Option<El> {
     let (anchor_key, side, align, card) = match pop {
         Popover::Outposts => ("hd-computers", Side::Right, Align::Start, outposts_popover(s, t)),
         Popover::Unread => ("hd-bell", Side::Right, Align::Start, unread_popover(s, t)),
-        Popover::NewTabAgent => ("nt-agent-pill", Side::Bottom, Align::Start, agent_picker_popover(s, t)),
+        Popover::NewTabAgent => ("nt-agent-pill", Side::Top, Align::Start, agent_picker_popover(s, t)),
         Popover::Context => ("tb-context", Side::Bottom, Align::End, context_popover(s, t)),
         Popover::SessionInfo => ("tb-info", Side::Bottom, Align::End, session_info_popover(s, t)),
         Popover::Minimap => ("tb-minimap", Side::Bottom, Align::End, minimap_popover(s, t)),

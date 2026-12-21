@@ -1009,7 +1009,10 @@ impl Pim {
     }
 
     pub fn open_new_tab(&mut self) {
+        self.standalone_canvas = false;
         self.tabs.open_new_tab();
+        self.tabs.active_tab_mut().canvas_open = false;
+        crate::webview::hide(true);
         self.sync_active_tab();
     }
 
@@ -1066,8 +1069,14 @@ impl Pim {
 
     pub fn new_chat(&mut self, agent: Option<String>) {
         self.standalone_canvas = false;
-        let chosen = agent.or_else(|| self.agents.iter().find(|a| a.default).or(self.agents.first()).map(|a| a.id.clone()));
-        self.tabs.open_new_chat(chosen);
+        if agent.is_some() {
+            self.new_tab.agent = agent;
+        } else if self.new_tab.agent.is_none() {
+            self.new_tab.agent = self.agents.iter().find(|a| a.default).or(self.agents.first()).map(|a| a.id.clone());
+        }
+        self.tabs.open_new_tab();
+        self.tabs.active_tab_mut().canvas_open = false;
+        crate::webview::hide(true);
         self.sync_active_tab();
     }
 
@@ -1680,6 +1689,13 @@ impl Pim {
         self.canvas_tabs.clear();
         self.canvas_active = None;
         crate::webview::hide(true);
+        if let TabKind::NewChat { agent_id } = self.tabs.active_tab().kind.clone() {
+            if agent_id.is_some() {
+                self.new_tab.agent = agent_id;
+            }
+            self.tabs.active_tab_mut().kind = TabKind::NewTab;
+            self.sync_active_tab();
+        }
     }
 
     pub fn reload_canvas_web(&mut self) {
@@ -2308,8 +2324,10 @@ impl Pim {
 
     pub fn start_new_chat_for_app(&mut self, path: &str) {
         let agent_id = self.app_author_agent(path).map(|a| a.id.clone());
-        self.new_chat(agent_id);
+        let chosen = agent_id.or_else(|| self.agents.iter().find(|a| a.default).or(self.agents.first()).map(|a| a.id.clone()));
         self.standalone_canvas = false;
+        self.tabs.open_new_chat(chosen);
+        self.sync_active_tab();
         self.pip.minimized = false;
         self.open_canvas_tab(path);
     }

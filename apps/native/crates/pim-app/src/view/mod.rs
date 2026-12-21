@@ -217,8 +217,8 @@ fn inset_card(t: &Tokens, key: &str, child: El) -> El {
 fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), layer: &mut Vec<El>) -> El {
     let active = s.tabs.active_tab();
     match &active.kind {
-        TabKind::NewTab => new_tab::new_tab(s, t, k, viewport, layer),
-        TabKind::NewChat { .. } | TabKind::Chat { .. } => chat::chat_pane(s, t, k, viewport.0, layer),
+        TabKind::NewTab | TabKind::NewChat { .. } => new_tab::new_tab(s, t, k, viewport, layer),
+        TabKind::Chat { .. } => chat::chat_pane(s, t, k, viewport.0, layer),
         TabKind::Page(page) => match page {
             PageKind::Agents => lists::agents(s, t, k, layer),
             PageKind::Files => pages::files(s, t),

@@ -602,7 +602,8 @@ fn the_palette_opens_searches_everything_runs_with_enter_and_closes_with_escape(
     h.type_text("cy");
     assert_eq!(h.rt.state.palette_results()[0].command, Command::NewChatWith("ag3".into()));
     h.press(Key::Enter);
-    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewChat { agent_id: Some("ag3".into()) });
+    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewTab);
+    assert_eq!(h.rt.state.new_tab.agent.as_deref(), Some("ag3"));
 
     // A page, a new chat, a theme.
     h.chord('k');
@@ -614,7 +615,7 @@ fn the_palette_opens_searches_everything_runs_with_enter_and_closes_with_escape(
     h.type_text("new chat");
     assert_eq!(h.rt.state.palette_results()[0].command, Command::NewChat);
     h.press(Key::Enter);
-    assert!(matches!(h.rt.state.tabs.active_tab().kind, TabKind::NewChat { .. }));
+    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewTab);
     h.chord('k');
     h.type_text("theme dark");
     assert_eq!(h.rt.state.palette_results()[0].command, Command::SetTheme(Appearance::Dark));

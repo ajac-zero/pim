@@ -60,7 +60,7 @@ pub fn collapsed_top_bar(s: &Pim, t: &Tokens, leading_inset: f32, viewport_w: f3
         .on_press(|s: &mut Pim| s.toggle_sidebar());
 
     let bell = unread_bell(s, t);
-    let in_chat = !s.canvas_open() && matches!(s.tabs.active_tab().kind, TabKind::Chat { .. } | TabKind::NewChat { .. });
+    let in_chat = !s.canvas_open() && matches!(s.tabs.active_tab().kind, TabKind::Chat { .. });
 
     if s.canvas_open() {
         let bar = crate::view::canvas::canvas_header_bar(s, t, TOP_BAR_HEIGHT);

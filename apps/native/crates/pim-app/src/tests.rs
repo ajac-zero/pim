@@ -270,7 +270,7 @@ fn first_launch_asks_for_a_server_and_a_token_and_keeps_them_only_when_pim_accep
     h.until("the account and agents", |s| s.account.is_some() && !s.agents.is_empty() && !s.models.is_empty());
     h.frames(3);
     assert_eq!(h.rt.state.account.as_ref().unwrap().display_name(), "ada");
-    assert!(h.has("new-tab") && h.has("new-tab-prompt") && h.has("recent-chat-c1"));
+    assert!(h.has("new-tab") && h.has("new-tab-prompt") && h.has("sb-chat-c1"));
 }
 
 #[test]
@@ -331,7 +331,7 @@ fn a_saved_token_signs_in_at_launch_and_a_refused_one_returns_to_the_screen() {
 #[test]
 fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_with_sidebar_and_composer() {
     let mut h = Harness::boot(scenes::signed_in);
-    h.click("recent-chat-c2");
+    h.click("sb-chat-c2");
     assert_eq!(h.rt.state.active_chat_id(), Some("c2"));
     h.until_sent("the read mark", "POST", "/api/sessions/c2/read", 1);
 

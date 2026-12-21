@@ -47,6 +47,7 @@ pub enum LucideIcon {
     Square,
     Minimize2,
     Maximize2,
+    MessageSquare,
 
     // Popover & page navigation
     Bot,
@@ -106,6 +107,7 @@ impl LucideIcon {
         LucideIcon::Square,
         LucideIcon::Minimize2,
         LucideIcon::Maximize2,
+        LucideIcon::MessageSquare,
         LucideIcon::Bot,
         LucideIcon::Folder,
         LucideIcon::FileText,
@@ -174,6 +176,7 @@ impl LucideIcon {
             LucideIcon::Minimize2 => {
                 r#"<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/>"#
             }
+            LucideIcon::MessageSquare => r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#,
             LucideIcon::Maximize2 => {
                 r#"<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>"#
             }

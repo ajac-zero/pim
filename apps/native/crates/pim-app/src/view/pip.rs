@@ -49,13 +49,13 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
         )
         .child(icon_button(
             "pip-minimize",
-            if minimized { LucideIcon::Maximize2 } else { LucideIcon::ChevronDown },
+            if minimized { LucideIcon::Maximize2 } else { LucideIcon::Minimize2 },
             if minimized { "Restore popup chat" } else { "Minimize to pill" },
             t,
             move |s| s.pip.toggle_minimized(vp),
         ));
     if !minimized {
-        header = header.child(icon_button("pip-expand", LucideIcon::Maximize2, "Expand to chat", t, |s| s.close_canvas()));
+        header = header.child(icon_button("pip-expand", LucideIcon::MessageSquare, "Switch to chat view", t, |s| s.close_canvas()));
     }
     header = header.on_drag(move |s: &mut Pim, d: &mut Drag, _| match d.phase {
         DragPhase::Down => s.pip.begin_drag(vp),

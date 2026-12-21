@@ -19,7 +19,7 @@ import type { Pulse } from "../server/pulse.ts";
 
 /** Inline row payload cap on Pulse hints: larger rows fall back to a PostgreSQL read in LiveHub. */
 const MAX_INLINE_PULSE_BYTES = 65_536;
-const TABLES = ["projection_watermarks", "projection_applied", "chat_transcript_projection", "sidebar_session_projection", "coding_thread_projection", "live_event_log", "live_stream_heads"];
+const TABLES = ["projection_watermarks", "projection_applied", "chat_transcript_projection", "chat_fork_links", "sidebar_session_projection", "coding_thread_projection", "live_event_log", "live_stream_heads"];
 
 export type ProjectorOptions = {
 	/** Announces new events after they commit. Optional: a Live service finds them in PostgreSQL either way. */
@@ -32,6 +32,12 @@ export type ProjectorOptions = {
 	source?: OutboxSource;
 	now?: () => number;
 };
+
+/** How long a partition waits after its first failed commit, doubling with each further failure up to the cap. */
+export const BACKOFF_BASE_MS = 1_000;
+export const BACKOFF_MAX_MS = 60_000;
+
+export const backoffDelay = (attempts: number): number => Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempts - 1));
 
 export type Lag = { ownerId: string; partitionId: string; maxCommitSeq: number; projectedSeq: number; lagCommits: number; oldestUnprojectedAgeMs: number };
 
@@ -57,6 +63,10 @@ export class Projector {
 	readonly #source: OutboxSource;
 	readonly #now: () => number;
 	readonly #ownerId: string | undefined;
+	/** Partitions whose last commits failed: consecutive failures and when `drainAll` may try again. A success clears the entry. */
+	readonly #backoff = new Map<string, { attempts: number; retryAt: number }>();
+	/** The commit each partition is applying, so a failure can say which one. */
+	readonly #applying = new Map<string, bigint>();
 
 	constructor(pool: Pool, options: ProjectorOptions = {}) {
 		this.#pool = pool;
@@ -91,7 +101,9 @@ export class Projector {
 			for (const commit of commits) {
 				// Gapless: the next commit is the next number. A hole is a commit not visible yet; it is waited for.
 				if (Number(commit.commitSeq) !== expected + 1) return applied;
+				this.#applying.set(partitionId, commit.commitSeq);
 				const status = await this.#applyCommit(ownerId, partitionId, commit, expected);
+				this.#applying.delete(partitionId);
 				if (status === "reset") return applied;
 				if (status === "applied") applied++;
 				expected++;
@@ -120,14 +132,25 @@ export class Projector {
 			.map(({ ownerId, partitionId, mark }) => ({ ownerId, partitionId, mark }));
 	}
 
-	/** Projects every partition the source has commits for. A partition that fails waits for the next pass without holding back the others, whose failures are thrown together after them. */
+	/**
+	 * Projects every partition the source has commits for. A partition that fails waits for the next pass without holding back the others, whose failures are thrown together after them;
+	 * it is then left alone for a bounded, doubling time (1s up to 60s), so a commit that cannot be applied is not retried in a tight loop. Its first success ends the wait.
+	 */
 	async drainAll(): Promise<number> {
 		let applied = 0;
 		const failures: unknown[] = [];
 		for (const { ownerId, partitionId, mark } of await this.#partitionsDue()) {
+			const waiting = this.#backoff.get(partitionId);
+			if (waiting && this.#now() < waiting.retryAt) continue;
 			try {
 				applied += await this.drain(ownerId, partitionId, 200, mark);
+				this.#backoff.delete(partitionId);
 			} catch (error) {
+				const attempts = (waiting?.attempts ?? 0) + 1;
+				const retryAt = this.#now() + backoffDelay(attempts);
+				this.#backoff.set(partitionId, { attempts, retryAt });
+				console.warn(JSON.stringify({ level: "warn", msg: "projector: partition commit failed, backing off", partitionId, commitSeq: String(this.#applying.get(partitionId) ?? mark + 1), attempts, nextRetryAt: new Date(retryAt).toISOString(), error: error instanceof Error ? error.message : String(error) }));
+				this.#applying.delete(partitionId);
 				failures.push(error);
 			}
 		}
@@ -207,21 +230,46 @@ export class Projector {
 				const omitted = (payload.entry?.edits ?? []).flatMap((edit) => (edit.action === "omit" ? [String(edit.target)] : []));
 				if (omitted.length > 0) {
 					await client.query("DELETE FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND stream_kind = $2 AND chat_id = $3 AND entry_id = ANY($4::text[])", [ownerId, stream, id, omitted]);
+					// A fork's ancestors' entries are not its own rows: what it takes back of them is remembered on its link, which readers honour.
+					if (stream === "chat") await client.query("UPDATE pim_projection.chat_fork_links SET omitted = (SELECT coalesce(array_agg(DISTINCT o), '{}') FROM unnest(omitted || $3::text[]) o) WHERE owner_id = $1 AND chat_id = $2", [ownerId, id, omitted]);
 					await emit(stream === "chat" ? chatTopic(id) : codingTopic(id), "message.removed", { ids: omitted } as unknown as JsonValue, null);
 				}
+				return;
+			}
+			case "chat.fork": {
+				const payload = event.payload as OutboxPayloads["chat.fork"];
+				// Idempotent, and the entries it shows stay in the parent's rows.
+				await client.query(
+					`INSERT INTO pim_projection.chat_fork_links (owner_id, chat_id, parent_chat_id, parent_at, partition_id, commit_seq, projection_version)
+					 VALUES ($1, $2, $3, $4, $5, $6, $7)
+					 ON CONFLICT (owner_id, chat_id) DO UPDATE SET parent_chat_id = excluded.parent_chat_id, parent_at = excluded.parent_at, partition_id = excluded.partition_id, commit_seq = excluded.commit_seq, projection_version = excluded.projection_version
+					 WHERE chat_fork_links.commit_seq <= excluded.commit_seq`,
+					[ownerId, event.publicChatId, payload.parentChatId, payload.parentAt, partitionId, seq, version],
+				);
+				await emit(chatTopic(event.publicChatId), "chat.fork", { parentChatId: payload.parentChatId, parentAt: payload.parentAt } as unknown as JsonValue, "fork");
 				return;
 			}
 			case "chat.deleted": {
 				// The chat is gone: no sidebar line, no transcript, and every open client is told so it drops the chat at once instead of offering a ghost.
 				await client.query("DELETE FROM pim_projection.sidebar_session_projection WHERE owner_id = $1 AND chat_id = $2", [ownerId, event.publicChatId]);
-				await client.query("DELETE FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND stream_kind = 'chat' AND chat_id = $2", [ownerId, event.publicChatId]);
+				await this.#dropTranscript(client, ownerId, event.publicChatId);
 				await emit(SIDEBAR_TOPIC, "sidebar.deleted", { chatId: event.publicChatId } as unknown as JsonValue, `chat:${event.publicChatId}`);
 				await emit(chatTopic(event.publicChatId), "chat.deleted", { chatId: event.publicChatId } as unknown as JsonValue, null);
 				return;
 			}
 			case "chat.ui_state": {
 				const payload = event.payload as OutboxPayloads["chat.ui_state"];
-				await client.query("UPDATE pim_projection.chat_transcript_projection SET ui_state = ui_state || $4::jsonb WHERE owner_id = $1 AND stream_kind = 'chat' AND chat_id = $2 AND entry_id = $3", [ownerId, event.publicChatId, payload.entryId, JSON.stringify({ [payload.block]: payload.state })]);
+				const state = JSON.stringify({ [payload.block]: payload.state });
+				const updated = await client.query("UPDATE pim_projection.chat_transcript_projection SET ui_state = ui_state || $4::jsonb WHERE owner_id = $1 AND stream_kind = 'chat' AND chat_id = $2 AND entry_id = $3", [ownerId, event.publicChatId, payload.entryId, state]);
+				// A fork shows an ancestor's message: its state is its own, so that one row is copied into the fork and changed there.
+				if (updated.rowCount === 0) {
+					await client.query(
+						`INSERT INTO pim_projection.chat_transcript_projection (owner_id, stream_kind, chat_id, entry_id, position, partial, message, ui_state, partition_id, commit_seq, projection_version)
+						 SELECT $1, 'chat', $2, r.entry_id, r."position", r.partial, r.message, r.ui_state || $4::jsonb, $5, $6, $7 FROM pim_projection.chat_transcript_resolved($1, $2) r WHERE r.entry_id = $3
+						 ON CONFLICT DO NOTHING`,
+						[ownerId, event.publicChatId, payload.entryId, state, partitionId, seq, version],
+					);
+				}
 				await emit(chatTopic(event.publicChatId), "ui_state", { entryId: payload.entryId, block: payload.block, state: payload.state }, `ui:${payload.entryId}:${payload.block}`);
 				return;
 			}
@@ -268,6 +316,23 @@ export class Projector {
 				await emit(SIDEBAR_TOPIC, "coding.summary", data, `coding:${p.threadId}`);
 				return;
 			}
+		}
+	}
+
+	/**
+	 * Removes a deleted chat's transcript, unless forks still read it: then its rows stay (and its own link, which leads on to its parent) until the last fork is gone.
+	 * Rows kept for forks of an ancestor that was deleted earlier are removed here once nothing depends on them.
+	 */
+	async #dropTranscript(client: PoolClient, ownerId: string, chatId: string): Promise<void> {
+		let current: string | undefined = chatId;
+		for (let depth = 0; current !== undefined && depth < 64; depth++) {
+			const dependents = await client.query("SELECT 1 FROM pim_projection.chat_fork_links WHERE owner_id = $1 AND parent_chat_id = $2 LIMIT 1", [ownerId, current]);
+			if (dependents.rowCount! > 0) return;
+			// Going up, only an ancestor that is itself gone (no sidebar line) is cleaned up.
+			if (current !== chatId && (await client.query("SELECT 1 FROM pim_projection.sidebar_session_projection WHERE owner_id = $1 AND chat_id = $2", [ownerId, current])).rowCount! > 0) return;
+			await client.query("DELETE FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND stream_kind = 'chat' AND chat_id = $2", [ownerId, current]);
+			const link: { rows: { parent_chat_id: string }[] } = await client.query<{ parent_chat_id: string }>("DELETE FROM pim_projection.chat_fork_links WHERE owner_id = $1 AND chat_id = $2 RETURNING parent_chat_id", [ownerId, current]);
+			current = link.rows[0]?.parent_chat_id;
 		}
 	}
 

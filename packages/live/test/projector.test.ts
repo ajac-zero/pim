@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type OutboxSource, tableOutboxSource } from "../src/projections/outbox-source.ts";
 import { Projector } from "../src/projections/projector.ts";
 import type { Pulse } from "../src/server/pulse.ts";
@@ -448,5 +448,126 @@ live("projections over PostgreSQL", () => {
 		expect((await sidebarPage(db.pool, ADA)).sessions).toEqual([]);
 		const log = (await db.admin.query("SELECT topic, event_kind, payload FROM pim_projection.live_event_log WHERE event_kind = 'sidebar.deleted'")).rows;
 		expect(log).toEqual([{ topic: "sidebar", event_kind: "sidebar.deleted", payload: { chatId: C1 } }]);
+	});
+
+	describe("forks", () => {
+		const F1 = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+		const F2 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+		const ids = async (chat: string, options: { before?: string | null; limit?: number } = {}) => (await transcriptPage(db.pool, ADA, chat, options)).messages.map((m) => m.id);
+
+		async function parent() {
+			for (const [id, text] of [[10, "q1"], [11, "a1"], [12, "q2"], [13, "a2"]] as const) await outbox.entry(P1, ADA, C1, id % 2 === 0 ? user(id, text) : assistant(id, text));
+			await outbox.commit(P1, ADA, C1, "chat.meta", { title: "parent" });
+		}
+
+		it("projects a fork, and a fork of a fork, as links: no ancestor row is copied and the transcript reads in order", async () => {
+			await parent();
+			await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 11 });
+			await outbox.entry(P1, ADA, F1, user(20, "f1 q"));
+			await outbox.commit(P1, ADA, F2, "chat.fork", { parentChatId: F1, parentAt: 20 });
+			await outbox.entry(P1, ADA, F2, assistant(30, "f2 a"));
+			await new Projector(db.pool).drainAll();
+
+			expect((await db.admin.query("SELECT chat_id, count(*)::int AS n FROM pim_projection.chat_transcript_projection GROUP BY chat_id ORDER BY chat_id")).rows).toEqual([
+				{ chat_id: C1, n: 4 }, { chat_id: F1, n: 1 }, { chat_id: F2, n: 1 },
+			]);
+			expect((await db.admin.query("SELECT chat_id, parent_chat_id, parent_at::int AS parent_at FROM pim_projection.chat_fork_links ORDER BY chat_id")).rows).toEqual([
+				{ chat_id: F1, parent_chat_id: C1, parent_at: 11 }, { chat_id: F2, parent_chat_id: F1, parent_at: 20 },
+			]);
+			// The fork's log holds a small link event, not the parent's history.
+			expect((await db.admin.query("SELECT event_kind, length(payload::text) AS n FROM pim_projection.live_event_log WHERE topic = $1 ORDER BY stream_seq", [`chat:${F2}`])).rows.map((r) => [r.event_kind, r.n < 200])).toEqual([["chat.fork", true], ["message", true]]);
+			expect(await ids(C1)).toEqual(["10", "11", "12", "13"]);
+			expect(await ids(F1)).toEqual(["10", "11", "20"]);
+			expect(await ids(F2)).toEqual(["10", "11", "20", "30"]);
+			// Pagination across the ancestor boundary.
+			const newest = await transcriptPage(db.pool, ADA, F2, { limit: 2 });
+			expect(newest.messages.map((m) => m.id)).toEqual(["20", "30"]);
+			const older = await transcriptPage(db.pool, ADA, F2, { limit: 2, before: newest.nextBefore });
+			expect(older.messages.map((m) => m.id)).toEqual(["10", "11"]);
+			expect(older.nextBefore).toBeNull();
+			// Projecting the same fork again changes nothing.
+			await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 11 });
+			await new Projector(db.pool).drainAll();
+			expect((await db.admin.query("SELECT count(*)::int AS n FROM pim_projection.chat_fork_links")).rows[0].n).toBe(2);
+		});
+
+		it("keeps a fork readable after its parent is deleted, and drops the parent's rows with the last fork", async () => {
+			await parent();
+			await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 11 });
+			await outbox.entry(P1, ADA, F1, user(20, "f1 q"));
+			await outbox.commit(P1, ADA, F1, "chat.meta", { title: "fork" });
+			await outbox.commit(P1, ADA, C1, "chat.deleted", {});
+			await new Projector(db.pool).drainAll();
+			expect((await sidebarPage(db.pool, ADA)).sessions.map((s) => s.chatId)).toEqual([F1]);
+			expect(await ids(F1)).toEqual(["10", "11", "20"]);
+			expect(await ids(C1)).toEqual(["10", "11", "12", "13"]);
+
+			await outbox.commit(P1, ADA, F1, "chat.deleted", {});
+			await new Projector(db.pool).drainAll();
+			expect((await views()).transcript).toEqual([]);
+			expect((await db.admin.query("SELECT 1 FROM pim_projection.chat_fork_links")).rowCount).toBe(0);
+		});
+
+		it("hides an ancestor entry a fork took back, and reads chats with no link as they always did", async () => {
+			await parent();
+			await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 13 });
+			await outbox.entry(P1, ADA, F1, { ...user(20, "again"), edits: [{ action: "omit", target: 12 }] } as never);
+			await new Projector(db.pool).drainAll();
+			expect(await ids(F1)).toEqual(["10", "11", "13", "20"]);
+			expect(await ids(C1)).toEqual(["10", "11", "12", "13"]);
+		});
+
+		it("copies one ancestor message into the fork to keep its own ui state", async () => {
+			await parent();
+			await outbox.commit(P1, ADA, F1, "chat.fork", { parentChatId: C1, parentAt: 13 });
+			await outbox.commit(P1, ADA, F1, "chat.ui_state", { entryId: "11", block: "form", state: { picked: 1 } });
+			await new Projector(db.pool).drainAll();
+			const states = async (chat: string) => (await transcriptPage(db.pool, ADA, chat)).messages.filter((m) => m.id === "11").map((m) => m.uiState);
+			expect(await states(F1)).toEqual([{ form: { picked: 1 } }]);
+			expect(await states(C1)).toEqual([{}]);
+			expect(await ids(F1)).toEqual(["10", "11", "12", "13"]);
+		});
+	});
+
+	describe("backoff", () => {
+		it("skips a failing partition while it cools down, without stalling others, and resets on recovery", async () => {
+			await outbox.commit(P1, ADA, C1, "chat.meta", { title: "healthy" });
+			await outbox.commit(P2, ADA, C2, "chat.meta", { title: "broken" });
+			let now = 1_000_000;
+			let failing = true;
+			const table = tableOutboxSource(db.pool);
+			let reads = 0;
+			const source: OutboxSource = {
+				...table,
+				commitsAfter: async (owner, partition, version, after, limit) => {
+					if (partition === P2) {
+						reads++;
+						if (failing) throw new Error("boom");
+					}
+					return table.commitsAfter(owner, partition, version, after, limit);
+				},
+			};
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+			const projector = new Projector(db.pool, { source, now: () => now });
+			await expect(projector.drainAll()).rejects.toThrow("boom");
+			expect(reads).toBe(1);
+			expect(JSON.parse(warn.mock.calls[0]![0] as string)).toMatchObject({ partitionId: P2, attempts: 1, commitSeq: "1", nextRetryAt: new Date(now + 1000).toISOString() });
+			// In the cooldown: P2 is not read, and the pass does not fail.
+			await db.admin.query("INSERT INTO pim_runtime.runtime_outbox (partition_id, commit_seq, projection_version, owner_id, public_chat_id, conversation_id, event_kind, payload) VALUES ($1, 2, 1, $2, $3, 1, 'chat.meta', '{\"title\":\"later\"}')", [P1, ADA, C1]);
+			now += 500;
+			expect(await projector.drainAll()).toBe(1);
+			expect(reads).toBe(1);
+			// After the wait it is tried again and backs off for twice as long.
+			now += 600;
+			await expect(projector.drainAll()).rejects.toThrow("boom");
+			expect(reads).toBe(2);
+			expect(JSON.parse(warn.mock.calls[1]![0] as string)).toMatchObject({ attempts: 2, nextRetryAt: new Date(now + 2000).toISOString() });
+			// Recovery clears it.
+			failing = false;
+			now += 2001;
+			expect(await projector.drainAll()).toBe(1);
+			expect((await views()).sidebar.map((row) => row.title)).toEqual(["later", "broken"]);
+			warn.mockRestore();
+		});
 	});
 });

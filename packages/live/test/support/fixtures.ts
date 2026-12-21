@@ -86,7 +86,7 @@ export class FixtureAuthorizer implements Authorizer {
 
 export async function reset(admin: Pool): Promise<void> {
 	await admin.query(
-		"TRUNCATE pim_projection.chat_transcript_projection, pim_projection.sidebar_session_projection, pim_projection.coding_thread_projection, pim_projection.live_event_log, pim_projection.live_stream_heads, pim_projection.projection_applied, pim_projection.projection_watermarks, pim_runtime.runtime_outbox, pim_runtime.effects_ledger, test_identity.accounts, test_identity.sessions",
+		"TRUNCATE pim_projection.chat_transcript_projection, pim_projection.chat_fork_links, pim_projection.sidebar_session_projection, pim_projection.coding_thread_projection, pim_projection.live_event_log, pim_projection.live_stream_heads, pim_projection.projection_applied, pim_projection.projection_watermarks, pim_runtime.runtime_outbox, pim_runtime.effects_ledger, test_identity.accounts, test_identity.sessions",
 	);
 }
 

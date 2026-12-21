@@ -2308,14 +2308,10 @@ impl Pim {
 
     pub fn start_new_chat_for_app(&mut self, path: &str) {
         let agent_id = self.app_author_agent(path).map(|a| a.id.clone());
-        self.standalone_canvas = false;
         self.new_chat(agent_id);
-        let app_title = self
-            .apps_meta
-            .get(path)
-            .and_then(|m| m.title.clone())
-            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
-        self.composer = TextEdit::new(format!("Let's work on {app_title} ({path}): "));
+        self.standalone_canvas = false;
+        self.pip.minimized = false;
+        self.open_canvas_tab(path);
     }
 
     pub fn load_coding(&mut self) {

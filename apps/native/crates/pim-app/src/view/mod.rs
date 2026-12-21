@@ -187,7 +187,7 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
     if s.canvas_open() {
         if s.standalone_canvas {
             frame = frame.child(pip::standalone_app_pip(s, t, viewport));
-        } else if s.active_chat_id().is_some() {
+        } else if s.active_chat_id().is_some() || matches!(s.tabs.active_tab().kind, TabKind::NewChat { .. }) {
             frame = frame.child(pip::pip_chat(s, t, k, viewport, layer));
         }
     }

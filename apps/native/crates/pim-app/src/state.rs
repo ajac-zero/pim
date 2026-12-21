@@ -39,6 +39,13 @@ pub enum Phase {
 }
 
 /// Which header / chat-bar popover is currently open (at most one at a time).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageLightbox {
+    pub key: String,
+    pub caption: Option<String>,
+    pub zoom: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Popover {
     /// The header's Computers button: this computer's Outpost, remote Outposts and connected apps.
@@ -176,6 +183,10 @@ pub enum FileKind2 {
     Text,
     /// PNG, JPEG, WebP or GIF: drawn, not read as text.
     Image,
+    /// Standalone HTML file rendered in the native WebView (with Source toggle).
+    Html,
+    /// Static computer app (/computer-apps/:id) rendered live in the native WebView.
+    WebApp,
 }
 
 pub struct OpenFile {
@@ -189,6 +200,22 @@ pub struct OpenFile {
     pub saving: bool,
     pub editing: bool,
     pub error: Option<String>,
+    /// Live URL loaded by the native WebView for WebApp or resolved Html apps.
+    pub web_url: Option<String>,
+    /// Human-readable title (e.g. computer app title).
+    pub title: Option<String>,
+    /// Incremented when the user clicks Reload on a WebApp/Html canvas.
+    pub reload_seq: u64,
+}
+
+#[derive(Clone)]
+pub struct CachedCanvasFile {
+    pub path: String,
+    pub kind: FileKind2,
+    pub text: String,
+    pub sha256: Option<String>,
+    pub title: Option<String>,
+    pub web_url: Option<String>,
 }
 
 impl OpenFile {
@@ -314,9 +341,30 @@ pub struct Pim {
     pub detach_spawner: DetachSpawner,
     /// The New Tab screen's prompt bar.
     pub new_tab: NewTabPrompt,
-    /// Files open in the full-screen Canvas, and the one showing.
+    /// Whether the left Arc sidebar is expanded.
+    pub sidebar_open: bool,
+    /// Full-window image inspector overlay opened by clicking any inline chat image.
+    pub lightbox: Option<ImageLightbox>,
+    /// Whether the Canvas card is expanded to full width (hiding the chat split).
+    pub canvas_expanded: bool,
+    /// Files open in the Canvas, and the one showing.
     pub canvas_tabs: Vec<String>,
     pub canvas_active: Option<String>,
+    pub canvas_titles: HashMap<String, String>,
+    /// Instant in-memory cache of loaded workspace files so switching Canvas tabs is 0ms with no Loading flash.
+    pub canvas_file_cache: HashMap<String, CachedCanvasFile>,
+    /// Listing of OpenUI apps in /workspace/apps for the Apps tab.
+    pub apps_entries: Loadable<Vec<FileEntry>>,
+    /// Parsed metadata (@title, @subtitle, @author, @theme, @banner) for OpenUI apps.
+    pub apps_meta: HashMap<String, crate::pim_openui::OpenUiMeta>,
+    /// True when the active Canvas app was opened standalone from the Apps tab (PiP offers New Chat with author).
+    pub standalone_canvas: bool,
+    /// Continuous 0..1 rotation phase for the native loading spinner.
+    pub spin_phase: f32,
+    /// Max transcript turns rendered per frame (expands via Show earlier).
+    pub transcript_window: usize,
+    /// Max sidebar chat rows rendered per frame (expands via Show more).
+    pub sidebar_limit: usize,
 }
 
 impl HostState for Pim {
@@ -411,8 +459,19 @@ impl Pim {
             pending_copy: None,
             detach_spawner: default_detach_spawner(),
             new_tab: NewTabPrompt::new(),
+            sidebar_open: true,
+            lightbox: None,
+            canvas_expanded: false,
             canvas_tabs: Vec::new(),
             canvas_active: None,
+            canvas_titles: HashMap::new(),
+            canvas_file_cache: HashMap::new(),
+            apps_entries: Loadable::default(),
+            apps_meta: HashMap::new(),
+            standalone_canvas: false,
+            spin_phase: 0.0,
+            transcript_window: 24,
+            sidebar_limit: 36,
         }
     }
 
@@ -512,6 +571,7 @@ impl Pim {
         self.load_approvals();
         self.load_notifications();
         self.load_mcp_servers();
+        self.load_apps();
         if let Some(kind) = self.launch_tab.take() {
             self.open_tab_kind(kind);
         }
@@ -820,35 +880,16 @@ impl Pim {
             CanvasNotice::OpenApp { session, app_id, document } => {
                 let for_active = session.is_none() || session.as_deref() == self.active_chat_id();
                 if !for_active {
-                    if let (Some(chat_id), Some(doc)) = (session, document) {
-                        self.pending_canvas.insert(chat_id, doc);
+                    if let Some(chat_id) = session {
+                        let target = match document {
+                            Some(doc) => format!("/computer-apps/{app_id}?document={doc}"),
+                            None => format!("/computer-apps/{app_id}"),
+                        };
+                        self.pending_canvas.insert(chat_id, target);
                     }
                     return;
                 }
-                if let Some(doc) = document {
-                    self.open_file(&doc);
-                    return;
-                }
-                let id = app_id.clone();
-                self.run_with(
-                    move |c| c.computer_app(&id),
-                    |s, app, tx| {
-                        if let Some(doc) = app.get("document").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
-                            s.open_file(&doc);
-                        } else if let Some(root) = app.get("root").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
-                            let entry = format!("{root}/index.html");
-                            s.open_file(&entry);
-                        } else if let Some(title) = app.get("title").and_then(|v| v.as_str()) {
-                            s.say(format!("Opened {title}"));
-                        }
-                        tx.instant();
-                    },
-                    |s, e, _| {
-                        if e.is_unauthorized() {
-                            s.fail(e);
-                        }
-                    },
-                );
+                self.open_computer_app(&app_id, document);
             }
             CanvasNotice::OpenBrowser { url } => {
                 self.open_link(&url, tx);
@@ -952,7 +993,8 @@ impl Pim {
                             self.load_approvals();
                         }
                     }
-                    PageKind::Coding => self.load_coding(),
+                    PageKind::Apps => self.load_apps(),
+            PageKind::Coding => self.load_coding(),
                     PageKind::Files => self.load_files(),
                     PageKind::Settings => {}
                 }
@@ -973,7 +1015,10 @@ impl Pim {
     }
 
     pub fn open_new_tab(&mut self) {
+        self.standalone_canvas = false;
         self.tabs.open_new_tab();
+        self.tabs.active_tab_mut().canvas_open = false;
+        crate::webview::hide(true);
         self.sync_active_tab();
     }
 
@@ -1023,18 +1068,30 @@ impl Pim {
     }
 
     pub fn open_chat(&mut self, id: &str) {
+        self.standalone_canvas = false;
+        self.transcript_window = 24;
         self.tabs.open_chat(id);
         self.sync_active_tab();
     }
 
     pub fn new_chat(&mut self, agent: Option<String>) {
-        let chosen = agent.or_else(|| self.agents.iter().find(|a| a.default).or(self.agents.first()).map(|a| a.id.clone()));
-        self.tabs.open_new_chat(chosen);
+        self.standalone_canvas = false;
+        if agent.is_some() {
+            self.new_tab.agent = agent;
+        } else if self.new_tab.agent.is_none() {
+            self.new_tab.agent = self.agents.iter().find(|a| a.default).or(self.agents.first()).map(|a| a.id.clone());
+        }
+        self.tabs.open_new_tab();
+        self.tabs.active_tab_mut().canvas_open = false;
+        crate::webview::hide(true);
         self.sync_active_tab();
     }
 
     pub fn open_page(&mut self, page: PageKind) {
+        self.standalone_canvas = false;
         self.tabs.open_page(page);
+        self.tabs.active_tab_mut().canvas_open = false;
+        crate::webview::hide(true);
         self.sync_active_tab();
     }
 
@@ -1367,13 +1424,37 @@ impl Pim {
     /// Retries a specific assistant message in place on the server (linear, no UI forks).
     pub fn retry_message(&mut self, message_id: &str) {
         let Some(chat_id) = self.active_chat_id().map(str::to_string) else { return };
-        let parent_user_id = self.trees.get(&chat_id).and_then(|t| t.nodes.get(message_id)).and_then(|n| n.parent_id.clone());
-        if let Some(user_id) = parent_user_id {
+        let target_user_id = self.trees.get(&chat_id).and_then(|t| t.nodes.get(message_id)).and_then(|n| match n.kind {
+            crate::tree::NodeKind::User { .. } => Some(n.id.clone()),
+            _ => n.parent_id.clone(),
+        });
+        if let Some(user_id) = target_user_id {
             let cid = chat_id.clone();
             self.run_with(move |c| c.retry_from_message(&cid, &user_id).or_else(|_| c.retry(&cid)), |_, _, _| {}, |s, e, _| s.say(e.message()));
         } else {
             self.run_with(move |c| c.retry(&chat_id), |_, _, _| {}, |s, e, _| s.say(e.message()));
         }
+    }
+
+    /// Forks the active chat at `message_id` and opens the new branched session.
+    pub fn fork_from_message(&mut self, message_id: &str) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else { return };
+        let at_id = message_id.to_string();
+        self.say("Forking chat…");
+        self.run_with(
+            move |c| c.fork_chat(&chat_id, &at_id),
+            |s, forked, _| {
+                s.say("Forked chat");
+                s.open_chat(&forked.id);
+            },
+            |s, e, _| {
+                if e.is_unauthorized() {
+                    s.fail(e);
+                } else {
+                    s.say(e.message());
+                }
+            },
+        );
     }
 
     /// Compacts the active chat linearly on the server (no UI forks).
@@ -1577,6 +1658,10 @@ impl Pim {
     }
 
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        if let Some((app_id, document)) = parse_computer_app_link(url) {
+            self.open_computer_app(&app_id, document);
+            return;
+        }
         if let Some(path) = crate::images::canonical_workspace_path(url) {
             self.open_file(&path);
             return;
@@ -1604,11 +1689,217 @@ impl Pim {
     }
 
     pub fn close_canvas(&mut self) {
+        self.canvas_expanded = false;
         self.tabs.active_tab_mut().canvas_open = false;
         self.canvas.inline_ui_key = None;
         self.canvas.inline_ui_title = None;
         self.canvas_tabs.clear();
         self.canvas_active = None;
+        crate::webview::hide(true);
+        if let TabKind::NewChat { agent_id } = self.tabs.active_tab().kind.clone() {
+            if agent_id.is_some() {
+                self.new_tab.agent = agent_id;
+            }
+            self.tabs.active_tab_mut().kind = TabKind::NewTab;
+            self.sync_active_tab();
+        }
+    }
+
+    pub fn reload_canvas_web(&mut self) {
+        if let Some(file) = self.canvas.file.as_mut() {
+            file.reload_seq = file.reload_seq.wrapping_add(1);
+        }
+    }
+
+    /// Opens a Pim static computer app (/computer-apps/:id) inside the Canvas WebView.
+    pub fn open_computer_app(&mut self, app_id: &str, document: Option<String>) {
+        let tab_key = format!("/computer-apps/{app_id}");
+        if !self.canvas_tabs.contains(&tab_key) {
+            self.canvas_tabs.push(tab_key.clone());
+        }
+        self.canvas_active = Some(tab_key.clone());
+        self.canvas.inline_ui_key = None;
+        self.canvas.inline_ui_title = None;
+        self.tabs.active_tab_mut().canvas_open = true;
+        self.reply_mode = None;
+        self.canvas.file = Some(OpenFile {
+            path: tab_key.clone(),
+            kind: FileKind2::WebApp,
+            edit: TextEdit::new(""),
+            saved: String::new(),
+            sha256: None,
+            loading: true,
+            saving: false,
+            editing: false,
+            error: None,
+            web_url: None,
+            title: Some("App".into()),
+            reload_seq: 0,
+        });
+        let id = app_id.to_string();
+        let target_ok = tab_key.clone();
+        let target_err = tab_key;
+        self.run_with(
+            move |c| c.computer_app(&id),
+            move |s, app, tx| {
+                let server = s.conn.as_ref().map(|c| c.client.credentials().server.clone());
+                let title = app.get("title").and_then(|v| v.as_str()).map(str::to_string);
+                if let Some(t) = title.as_ref() {
+                    s.canvas_titles.insert(target_ok.clone(), t.clone());
+                }
+                let asset_base = app.get("assetBase").and_then(|v| v.as_str());
+                let entry = app.get("entry").and_then(|v| v.as_str()).unwrap_or("index.html");
+                if let (Some(server), Some(base)) = (server, asset_base) {
+                    let mut rel = format!("{base}{entry}");
+                    if let Some(doc) = &document {
+                        rel.push_str("?document=");
+                        rel.push_str(doc);
+                    }
+                    let full_url = server.join(&rel);
+                    if let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target_ok) {
+                        file.web_url = Some(full_url);
+                        if title.is_some() {
+                            file.title = title;
+                        }
+                        file.loading = false;
+                        file.error = None;
+                    }
+                } else if let Some(doc) = app.get("document").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
+                    s.open_file(&doc);
+                } else if let Some(root) = app.get("root").and_then(|v| v.as_str()).and_then(crate::images::canonical_workspace_path) {
+                    let entry_path = format!("{root}/{entry}");
+                    s.open_file(&entry_path);
+                } else if let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target_ok) {
+                    file.loading = false;
+                    file.error = Some("App did not return an asset URL.".into());
+                }
+                tx.instant();
+            },
+            move |s, e, tx| {
+                if e.is_unauthorized() {
+                    return s.fail(e);
+                }
+                if let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target_err) {
+                    file.loading = false;
+                    file.error = Some(e.message());
+                }
+                tx.instant();
+            },
+        );
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+    }
+
+    pub fn is_chat_pinned(&self, id: &str) -> bool {
+        self.prefs.pinned_chats.iter().any(|p| p == id)
+    }
+
+    pub fn toggle_pin_chat(&mut self, id: &str) {
+        if let Some(pos) = self.prefs.pinned_chats.iter().position(|p| p == id) {
+            self.prefs.pinned_chats.remove(pos);
+        } else {
+            self.prefs.pinned_chats.push(id.to_string());
+        }
+        self.save_prefs();
+    }
+
+    pub fn open_lightbox(&mut self, key: impl Into<String>, caption: Option<String>) {
+        self.close_popover();
+        self.menu = None;
+        self.lightbox = Some(ImageLightbox {
+            key: key.into(),
+            caption: caption.filter(|c| !c.trim().is_empty()),
+            zoom: 1.0,
+        });
+    }
+
+    pub fn close_lightbox(&mut self) {
+        self.lightbox = None;
+    }
+
+    pub fn lightbox_zoom_in(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = match lb.zoom {
+                z if z < 1.49 => 1.5,
+                z if z < 1.99 => 2.0,
+                z if z < 2.99 => 3.0,
+                _ => 4.0,
+            };
+        }
+    }
+
+    pub fn lightbox_zoom_out(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = match lb.zoom {
+                z if z > 3.01 => 3.0,
+                z if z > 2.01 => 2.0,
+                z if z > 1.51 => 1.5,
+                _ => 1.0,
+            };
+        }
+    }
+
+    pub fn lightbox_reset_zoom(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = 1.0;
+        }
+    }
+
+    pub fn lightbox_toggle_zoom(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = if lb.zoom > 1.01 { 1.0 } else { 2.0 };
+        }
+    }
+
+    /// Saves the currently inspected lightbox image as a PNG in ~/Downloads.
+    pub fn download_lightbox_image(&mut self) {
+        let Some(lb) = &self.lightbox else {
+            return;
+        };
+        let (w, h, rgba) = match self.images.get(lb.key.trim()) {
+            Some(crate::images::Slot::Ready { size: (w, h), rgba, .. }) => (*w, *h, rgba.clone()),
+            _ => {
+                self.say("Image is still loading");
+                return;
+            }
+        };
+        let ws = crate::images::canonical_workspace_path(&lb.key);
+        let base_stem = ws
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .or(lb.caption.as_deref())
+            .unwrap_or("pim-image");
+        let stem = base_stem.rsplit_once('.').map(|(s, _)| s).unwrap_or(base_stem);
+        let clean: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect();
+        let clean = clean.trim_matches('-');
+        let clean = if clean.is_empty() { "pim-image" } else { clean };
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = home.join("Downloads");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut target = dir.join(format!("{clean}.png"));
+        let mut n = 1usize;
+        while target.exists() {
+            target = dir.join(format!("{clean}-{n}.png"));
+            n += 1;
+        }
+        match image::save_buffer_with_format(&target, &rgba, w, h, image::ColorType::Rgba8, image::ImageFormat::Png) {
+            Ok(()) => {
+                let name = target.file_name().and_then(|f| f.to_str()).unwrap_or("image.png");
+                self.say(format!("Saved {name} to Downloads"));
+            }
+            Err(e) => {
+                self.say(format!("Could not save image: {e}"));
+            }
+        }
+    }
+
+    pub fn toggle_canvas_expanded(&mut self) {
+        self.canvas_expanded = !self.canvas_expanded;
     }
 
     pub fn toggle_canvas(&mut self) {
@@ -1681,6 +1972,10 @@ impl Pim {
     }
 
     pub fn open_file(&mut self, path: &str) {
+        if let Some((app_id, document)) = parse_computer_app_link(path) {
+            self.open_computer_app(&app_id, document);
+            return;
+        }
         if !self.canvas_tabs.contains(&path.to_string()) {
             self.canvas_tabs.push(path.to_string());
         }
@@ -1689,6 +1984,8 @@ impl Pim {
             FileKind2::Image
         } else if path.ends_with(".openui") {
             FileKind2::OpenUi
+        } else if path.ends_with(".html") || path.ends_with(".htm") {
+            FileKind2::Html
         } else if path.ends_with(".md") || path.ends_with(".markdown") {
             FileKind2::Markdown
         } else {
@@ -1698,17 +1995,73 @@ impl Pim {
         self.canvas.inline_ui_title = None;
         self.tabs.active_tab_mut().canvas_open = true;
         self.reply_mode = None;
-        self.canvas.file = Some(OpenFile {
-            path: path.to_string(),
-            kind,
-            edit: TextEdit::new(""),
-            saved: String::new(),
-            sha256: None,
-            loading: true,
-            saving: false,
-            editing: false,
-            error: None,
-        });
+        // Save current loaded file to cache before switching so going back is 0ms.
+        if let Some(cur) = self.canvas.file.as_ref() {
+            if !cur.loading && cur.kind != FileKind2::Image {
+                self.canvas_file_cache.insert(
+                    cur.path.clone(),
+                    CachedCanvasFile {
+                        path: cur.path.clone(),
+                        kind: cur.kind,
+                        text: cur.saved.clone(),
+                        sha256: cur.sha256.clone(),
+                        title: cur.title.clone(),
+                        web_url: cur.web_url.clone(),
+                    },
+                );
+            }
+        }
+        let cached = self.canvas_file_cache.get(path).cloned();
+        if let Some(c) = cached {
+            let key = format!("canvas:{}", c.path);
+            let meta = if c.kind == FileKind2::OpenUi { Some(crate::pim_openui::parse_meta(&c.text)) } else { None };
+            if let Some(m) = meta.as_ref() {
+                if let Some(title) = m.title.as_ref() {
+                    self.canvas_titles.insert(c.path.clone(), title.clone());
+                }
+                if let Some(banner) = m.banner.as_ref() {
+                    self.request_image(banner);
+                }
+                self.apps_meta.insert(c.path.clone(), m.clone());
+            }
+            self.canvas.file = Some(OpenFile {
+                path: c.path.clone(),
+                kind: c.kind,
+                edit: TextEdit::new(c.text.clone()),
+                saved: c.text.clone(),
+                sha256: c.sha256.clone(),
+                loading: false,
+                saving: false,
+                editing: false,
+                error: None,
+                web_url: c.web_url.clone(),
+                title: c.title.clone().or_else(|| meta.and_then(|m| m.title)),
+                reload_seq: 0,
+            });
+            if c.kind == FileKind2::OpenUi {
+                if !self.ui.has(&key) {
+                    self.ui.feed(&key, &c.text, true);
+                }
+                self.ui.focus(&key);
+                self.watch_file(path);
+            }
+            return;
+        } else {
+            self.canvas.file = Some(OpenFile {
+                path: path.to_string(),
+                kind,
+                edit: TextEdit::new(""),
+                saved: String::new(),
+                sha256: None,
+                loading: true,
+                saving: false,
+                editing: false,
+                error: None,
+                web_url: None,
+                title: None,
+                reload_seq: 0,
+            });
+        }
         if kind == FileKind2::Image {
             if let Some(file) = self.canvas.file.as_mut() {
                 file.loading = false;
@@ -1728,18 +2081,83 @@ impl Pim {
             {
                 let target = target.clone();
                 move |s, read, tx| {
-                    let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target) else { return };
                     let text = read.text();
+                    let new_sha = read.sha256.clone();
+                    let meta = if target.ends_with(".openui") { Some(crate::pim_openui::parse_meta(&text)) } else { None };
+                    if let Some(m) = meta.as_ref() {
+                        if let Some(title) = m.title.as_ref() {
+                            s.canvas_titles.insert(target.clone(), title.clone());
+                        }
+                        if let Some(banner) = m.banner.as_ref() {
+                            s.request_image(banner);
+                        }
+                        s.apps_meta.insert(target.clone(), m.clone());
+                    }
+                    s.canvas_file_cache.insert(
+                        target.clone(),
+                        CachedCanvasFile {
+                            path: target.clone(),
+                            kind,
+                            text: text.clone(),
+                            sha256: new_sha.clone(),
+                            title: meta.as_ref().and_then(|m| m.title.clone()),
+                            web_url: None,
+                        },
+                    );
+                    let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target) else { return };
+                    let unchanged = !file.loading && file.sha256.is_some() && file.sha256 == new_sha;
+                    if unchanged {
+                        return;
+                    }
                     file.edit = TextEdit::new(text.clone());
                     file.saved = text;
-                    file.sha256 = read.sha256;
+                    file.sha256 = new_sha;
                     file.loading = false;
                     file.editing = false;
+                    if let Some(t) = meta.and_then(|m| m.title) {
+                        file.title = Some(t);
+                    }
                     if file.kind == FileKind2::OpenUi {
                         let (key, source) = (file.key(), file.saved.clone());
                         s.ui.feed(&key, &source, true);
                         s.ui.focus(&key);
                         s.act_on_ui(tx);
+                    } else if file.kind == FileKind2::Html && file.web_url.is_none() {
+                        if let Some((parent, name)) = target.rsplit_once('/') {
+                            if name == "index.html" && parent.starts_with("/workspace/") {
+                                let root_dir = parent.to_string();
+                                let target_path = target.clone();
+                                s.run_with(
+                                    move |c| {
+                                        let opened = c.open_computer_app(&root_dir)?;
+                                        let id = opened.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                                        if id.is_empty() {
+                                            return Ok(opened);
+                                        }
+                                        c.computer_app(&id)
+                                    },
+                                    move |s, app, tx| {
+                                        let server = s.conn.as_ref().map(|c| c.client.credentials().server.clone());
+                                        let asset_base = app.get("assetBase").and_then(|v| v.as_str());
+                                        let entry = app.get("entry").and_then(|v| v.as_str()).unwrap_or("index.html");
+                                        if let (Some(server), Some(base)) = (server, asset_base) {
+                                            let full_url = server.join(&format!("{base}{entry}"));
+                                            if let Some(t) = app.get("title").and_then(|v| v.as_str()) {
+                                                s.canvas_titles.insert(target_path.clone(), t.to_string());
+                                            }
+                                            if let Some(f) = s.canvas.file.as_mut().filter(|f| f.path == target_path) {
+                                                f.web_url = Some(full_url);
+                                                if let Some(t) = app.get("title").and_then(|v| v.as_str()) {
+                                                    f.title = Some(t.to_string());
+                                                }
+                                            }
+                                            tx.instant();
+                                        }
+                                    },
+                                    |_, _, _| {},
+                                );
+                            }
+                        }
                     }
                     tx.instant();
                 }
@@ -1819,6 +2237,106 @@ impl Pim {
                 }
             },
         );
+    }
+
+    pub fn load_apps(&mut self) {
+        if self.apps_entries.data.is_some() {
+            return;
+        }
+        self.refresh_apps();
+    }
+
+    pub fn refresh_apps(&mut self) {
+        self.apps_entries.loading = true;
+        self.run_with(
+            |c| c.list_files("/workspace/apps"),
+            |s, listing, _| {
+                let openui_paths: Vec<String> = listing
+                    .entries
+                    .iter()
+                    .filter(|e| e.name.ends_with(".openui"))
+                    .map(|e| e.path.clone())
+                    .collect();
+                s.apps_entries = Loadable { data: Some(listing.entries), loading: false, error: None };
+                for path in openui_paths {
+                    let p = path.clone();
+                    s.run_with(
+                        move |c| c.read_file(&p),
+                        move |s, read, tx| {
+                            let txt = read.text();
+                            let meta = crate::pim_openui::parse_meta(&txt);
+                            if let Some(title) = meta.title.as_ref() {
+                                s.canvas_titles.insert(path.clone(), title.clone());
+                            }
+                            if let Some(banner) = meta.banner.as_ref() {
+                                s.request_image(banner);
+                            }
+                            s.apps_meta.insert(path.clone(), meta.clone());
+                            let doc_key = format!("canvas:{path}");
+                            s.ui.feed(&doc_key, &txt, true);
+                            s.canvas_file_cache.insert(
+                                path.clone(),
+                                CachedCanvasFile {
+                                    path: path.clone(),
+                                    kind: FileKind2::OpenUi,
+                                    text: txt,
+                                    sha256: read.sha256,
+                                    title: meta.title,
+                                    web_url: None,
+                                },
+                            );
+                            tx.instant();
+                        },
+                        |_, _, _| {},
+                    );
+                }
+            },
+            |s, e, _| {
+                s.apps_entries.loading = false;
+                if e.is_unauthorized() {
+                    s.fail(e);
+                } else {
+                    s.apps_entries.error = Some(e.message());
+                }
+            },
+        );
+    }
+
+    pub fn app_author_agent(&self, path: &str) -> Option<&Agent> {
+        let wanted = self.apps_meta.get(path).and_then(|m| m.author.as_deref());
+        if let Some(name) = wanted {
+            if let Some(a) = self.agents.iter().find(|a| a.name.eq_ignore_ascii_case(name)) {
+                return Some(a);
+            }
+        }
+        self.agents.iter().find(|a| a.default).or_else(|| self.agents.first())
+    }
+
+    pub fn is_view_loading(&self) -> bool {
+        self.canvas.file.as_ref().is_some_and(|f| f.loading)
+            || self.apps_entries.loading
+            || self.canvas.entries.loading
+            || self.coding.loading
+            || self.outposts.loading
+            || self.approvals.loading
+            || self.triggers.list.loading
+            || self.notifications.loading
+            || (self.active_chat_id().is_some() && self.active_tree().is_none())
+    }
+
+    pub fn open_standalone_app(&mut self, path: &str) {
+        self.standalone_canvas = true;
+        self.open_canvas_tab(path);
+    }
+
+    pub fn start_new_chat_for_app(&mut self, path: &str) {
+        let agent_id = self.app_author_agent(path).map(|a| a.id.clone());
+        let chosen = agent_id.or_else(|| self.agents.iter().find(|a| a.default).or(self.agents.first()).map(|a| a.id.clone()));
+        self.standalone_canvas = false;
+        self.tabs.open_new_chat(chosen);
+        self.sync_active_tab();
+        self.pip.minimized = false;
+        self.open_canvas_tab(path);
     }
 
     pub fn load_coding(&mut self) {
@@ -2013,4 +2531,37 @@ fn apply_overrides(client: &Client, chat: &str, model: Option<&ModelRef>, thinki
         client.set_chat_thinking(chat, Some(level))?;
     }
     Ok(())
+}
+
+/// Parses a relative or full /computer-apps/<id>[?document=<path>] link.
+pub fn parse_computer_app_link(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    let tail = if let Some(rest) = trimmed.strip_prefix("/computer-apps/") {
+        rest
+    } else if let Ok(parsed) = url::Url::parse(trimmed) {
+        parsed.path().strip_prefix("/computer-apps/")?;
+        let idx = trimmed.find("/computer-apps/")?;
+        &trimmed[idx + "/computer-apps/".len()..]
+    } else {
+        return None;
+    };
+    let (id_part, query_part) = match tail.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (tail, None),
+    };
+    let id = id_part.trim_end_matches('/').trim();
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let document = query_part.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if k == "document" && !v.is_empty() {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        })
+    });
+    Some((id.to_string(), document))
 }

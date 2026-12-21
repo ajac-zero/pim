@@ -78,9 +78,14 @@ pub fn glass(el: El, t: &Tokens, radius: f32, kind: Glass) -> El {
     out
 }
 
-/// An elevated Liquid Glass popover / floating card surface (a column).
+/// An elevated popover / floating card surface (crisp layered surface, no muddy blur).
 pub fn frosted_surface(t: &Tokens, radius: f32) -> El {
-    glass(col(), t, radius, Glass::Float)
+    col()
+        .radius(radius)
+        .continuous_corners()
+        .fill(t.popover)
+        .border(1.0, t.card_border)
+        .shadow(4.0, 20.0, t.shadow_color)
 }
 
 /// A circular ghost icon button (28x28 pt). Pure icon, accessible label & tooltip.
@@ -339,6 +344,70 @@ pub fn ahead(now_ms: i64, at_ms: i64) -> String {
 }
 
 /// User initial letter (`A`, fallback `P`).
+
+/// Compact local wall-clock timestamp for chat messages (e.g. "8:42 PM", or "Dec 19, 8:42 PM" on earlier days).
+pub fn format_message_time(now_ms: Option<i64>, at_ms: i64) -> String {
+    let now_ms = now_ms.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    });
+    if at_ms <= 0 {
+        return String::new();
+    }
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const i8,
+        }
+        unsafe extern "C" {
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let at_sec = at_ms / 1000;
+        let now_sec = now_ms / 1000;
+        let mut at_tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        let mut now_tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        unsafe {
+            if localtime_r(&at_sec, at_tm.as_mut_ptr()).is_null() {
+                return ago(now_ms, at_ms);
+            }
+            let at = at_tm.assume_init();
+            let same_day = !localtime_r(&now_sec, now_tm.as_mut_ptr()).is_null() && {
+                let now = now_tm.assume_init();
+                now.tm_year == at.tm_year && now.tm_yday == at.tm_yday
+            };
+            let (hour12, ampm) = match at.tm_hour {
+                0 => (12, "AM"),
+                1..=11 => (at.tm_hour, "AM"),
+                12 => (12, "PM"),
+                h => (h - 12, "PM"),
+            };
+            if same_day {
+                return format!("{hour12}:{:02} {ampm}", at.tm_min);
+            }
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let mon = MONTHS.get(at.tm_mon as usize).copied().unwrap_or("");
+            return format!("{mon} {}, {hour12}:{:02} {ampm}", at.tm_mday, at.tm_min);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ago(now_ms, at_ms)
+    }
+}
+
 pub fn account_initial(s: &Pim) -> String {
     s.account
         .as_ref()
@@ -360,6 +429,44 @@ pub fn agent_avatar_with_status(s: &Pim, agent: Option<&pim_client::model::Agent
         t.primary,
     ));
     row().size(size, size).shrink().child(base).child(badge)
+}
+
+
+/// Crisp native rotating arc spinner (subtle ring track + bright 115-degree rounded arc).
+pub fn spinner_el(phase: f32, size: f32, t: &Tokens) -> El {
+    let r = (size * 0.5 - 2.5).max(4.0);
+    let cx = size * 0.5;
+    let cy = size * 0.5;
+    let segs = 28usize;
+    let track_pts: Vec<[f32; 2]> = (0..=segs)
+        .map(|i| {
+            let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            [cx + r * a.cos(), cy + r * a.sin()]
+        })
+        .collect();
+    let arc_segs = 14usize;
+    let start = phase * std::f32::consts::TAU;
+    let sweep = std::f32::consts::TAU * 0.32;
+    let arc_pts: Vec<[f32; 2]> = (0..=arc_segs)
+        .map(|i| {
+            let a = start + (i as f32 / arc_segs as f32) * sweep;
+            [cx + r * a.cos(), cy + r * a.sin()]
+        })
+        .collect();
+    let shape = Shape::new()
+        .stroke_with(track_pts, false, 2.4, LineCap::Round, t.border.alpha(0.55))
+        .stroke_with(arc_pts, false, 2.6, LineCap::Round, t.primary);
+    canvas(shape).size(size, size)
+}
+
+/// Centered full-pane loading spinner.
+pub fn centered_spinner(phase: f32, t: &Tokens) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(120.0)
+        .center()
+        .child(spinner_el(phase, 28.0, t))
 }
 
 #[cfg(test)]

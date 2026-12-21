@@ -7,6 +7,7 @@
 pub enum PageKind {
     Agents,
     Files,
+    Apps,
     Coding,
     Outpost,
     Approvals,
@@ -17,9 +18,10 @@ pub enum PageKind {
 }
 
 impl PageKind {
-    pub const ALL: [PageKind; 9] = [
+    pub const ALL: [PageKind; 10] = [
         PageKind::Agents,
         PageKind::Files,
+        PageKind::Apps,
         PageKind::Coding,
         PageKind::Outpost,
         PageKind::Approvals,
@@ -33,6 +35,7 @@ impl PageKind {
         match self {
             PageKind::Agents => "Agents",
             PageKind::Files => "Files",
+            PageKind::Apps => "Apps",
             PageKind::Coding => "Coding",
             PageKind::Outpost => "Outpost",
             PageKind::Approvals => "Approvals",
@@ -47,6 +50,7 @@ impl PageKind {
         match self {
             PageKind::Agents => "agents",
             PageKind::Files => "files",
+            PageKind::Apps => "apps",
             PageKind::Coding => "coding",
             PageKind::Outpost => "outpost",
             PageKind::Approvals => "approvals",
@@ -61,6 +65,7 @@ impl PageKind {
         match slug {
             "agents" => Some(PageKind::Agents),
             "files" => Some(PageKind::Files),
+            "apps" => Some(PageKind::Apps),
             "coding" => Some(PageKind::Coding),
             "outpost" => Some(PageKind::Outpost),
             "approvals" => Some(PageKind::Approvals),

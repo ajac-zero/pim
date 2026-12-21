@@ -23,7 +23,7 @@ const MAX_BYTES: usize = 20 * 1024 * 1024;
 
 pub enum Slot {
     Loading,
-    Ready { pixels: Pixels, image: RuneImage, size: (u32, u32) },
+    Ready { pixels: Pixels, image: RuneImage, size: (u32, u32), rgba: Arc<Vec<u8>> },
     Failed,
 }
 
@@ -65,10 +65,11 @@ impl ImageCache {
 }
 
 fn build_ready_slot(rune_cache: &RuneImageCache, w: u32, h: u32, rgba: Vec<u8>) -> Option<Slot> {
+    let raw = Arc::new(rgba.clone());
     let image = rune_cache.rgba(w, h, rgba);
     image.wait().ok()?;
     let pixels = image.pixels().clone();
-    Some(Slot::Ready { pixels, image, size: (w, h) })
+    Some(Slot::Ready { pixels, image, size: (w, h), rgba: raw })
 }
 
 /// Decodes percent-encoded UTF-8 sequences in a workspace path without touching plain spaces.
@@ -367,14 +368,16 @@ impl Pim {
         }
     }
 
-    fn request_blocks_images(&mut self, blocks: &[Block]) {
-        for block in blocks {
+    fn request_blocks_images(&mut self, msg_id: &str, blocks: &[Block]) {
+        for (n, block) in blocks.iter().enumerate() {
             match block {
                 Block::Markdown(src) => {
                     for url in markdown_image_urls(src) {
                         self.request_image(&url);
                     }
                 }
+                Block::Image(ImageSource::Url(url)) => self.request_image(url),
+                Block::Image(ImageSource::Inline { data, .. }) => self.request_inline_image(&inline_key(&format!("{msg_id}-blk"), n), data),
                 Block::Fence { kind: FenceKind::Gallery | FenceKind::Cards, source, .. } => {
                     if let Some(items) = reply_items(source) {
                         for image in items.iter().filter_map(|i| i.image.as_deref()) {
@@ -433,7 +436,7 @@ impl Pim {
                         }
                     }
                     Item::Assistant { id, blocks, sources, .. } => {
-                        self.request_blocks_images(&blocks);
+                        self.request_blocks_images(&id, &blocks);
                         for (n, source) in sources.iter().enumerate() {
                             match source {
                                 ImageSource::Url(url) => self.request_image(url),
@@ -460,7 +463,7 @@ impl Pim {
             })
             .unwrap_or_default();
         for (id, blocks, sources) in tree_nodes {
-            self.request_blocks_images(&blocks);
+            self.request_blocks_images(&id, &blocks);
             for (n, source) in sources.iter().enumerate() {
                 match source {
                     ImageSource::Url(url) => self.request_image(url),

@@ -14,7 +14,7 @@ use crate::widgets::*;
 /// Widest the pill grows: the reading column.
 pub const PILL_MAX_WIDTH: f32 = 760.0;
 /// Room the transcript keeps clear at its end so the last message is never under the floating pill.
-pub const CLEARANCE: f32 = 104.0;
+pub const CLEARANCE: f32 = 108.0;
 
 /// The floating composer, drawn in an overlay that lets the transcript beneath keep scrolling.
 pub fn composer_overlay(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -26,7 +26,7 @@ pub fn composer_overlay(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El
         .justify_end()
         .items_center()
         .px(20.0)
-        .pb(10.0)
+        .pb(16.0)
         .hover_passes_below()
         .wheel_passes_below()
         .child(composer_pill(s, t, k, layer))
@@ -51,7 +51,7 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_edit(|s: &mut Pim| &mut s.composer)
         .on_submit(|s: &mut Pim, tx| s.send(tx));
 
-    let mut pill_el = col().key("composer").w_full().max_w(PILL_MAX_WIDTH).px(14.0).py(12.0).gap(8.0).fill(t.surface).border(1.0, t.border);
+    let mut pill_el = col().key("composer").w_full().max_w(PILL_MAX_WIDTH).px(16.0).py(13.0).gap(9.0).radius(18.0).continuous_corners().fill(t.surface).border(1.0, t.card_border).shadow(4.0, 20.0, t.shadow_color);
 
     if let Some(target) = s.reply_mode.as_ref().filter(|r| r.target_node_id.is_some()) {
         pill_el = pill_el.child(
@@ -147,7 +147,7 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(icon_button("composer-attach", LucideIcon::Paperclip, "Attach a workspace file", t, |s| s.toggle_chat_attach()));
+        .child(row().key("composer-attach").size(28.0, 28.0).radius(14.0).center().role("button").label("Attach a workspace file").help("Attach a workspace file").focusable(true).fill(t.frame_tile).border(1.0, t.border).hover_fill(t.frame_tile_hover).child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground)).on_press(|s: &mut Pim| s.toggle_chat_attach()));
     if is_new_chat && s.agents.len() > 1 {
         controls = controls.child(agent_picker(s, k, layer));
     }
@@ -155,16 +155,16 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let stop = running && !has_text;
     let (icon, fill, ink, label) = if stop {
-        (LucideIcon::Square, t.primary, t.primary_foreground, "Stop")
+        (LucideIcon::Square, t.foreground, t.background, "Stop")
     } else if has_text {
-        (LucideIcon::ArrowUp, t.primary, t.primary_foreground, if running { "Queue" } else { "Send" })
+        (LucideIcon::ArrowUp, t.foreground, t.background, if running { "Queue" } else { "Send" })
     } else {
         (LucideIcon::ArrowUp, t.secondary, t.muted_foreground, "Send")
     };
     let mut send = row()
         .key("composer-send")
-        .size(32.0, 32.0)
-        .radius(0.0)
+        .size(30.0, 30.0)
+        .radius(15.0)
         .center()
         .role("button")
         .label(label.to_string())
@@ -201,11 +201,12 @@ fn agent_picker(s: &Pim, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// Square thumbnail preview of a pasted clipboard image with a top-right remove button.
 pub(crate) fn pasted_image_thumb(idx: usize, pixels: &rune::Pixels, prefix: &str, t: &Tokens, on_remove: impl Fn(&mut Pim) + 'static) -> El {
-    let thumb = el().size(56.0, 56.0).pixels_fit(pixels, SurfaceFit::Fill).border(1.0, t.border);
+    let thumb = el().size(56.0, 56.0).radius(10.0).continuous_corners().pixels_fit(pixels, SurfaceFit::Fill).border(1.0, t.border);
     let rm = row()
         .key(format!("{prefix}-rm-{idx}"))
         .absolute(38.0, 2.0)
         .size(16.0, 16.0)
+        .radius(8.0)
         .center()
         .fill(Color::BLACK.alpha(0.72))
         .role("button")
@@ -226,16 +227,24 @@ pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<E
         let current = model.as_ref().map(|m| format!("{}|{}", m.provider, m.id));
         let (prov, mid, title) =
             model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str(), m.display_name().to_string())).unwrap_or(("", "", "Model".to_string()));
+        let short_name = title.clone();
         let trigger = row()
             .key("model-trigger")
-            .size(30.0, 30.0)
-            .center()
+            .h(28.0)
+            .px(9.0)
+            .gap(6.0)
+            .radius(8.0)
+            .continuous_corners()
+            .center_y()
             .role("button")
             .label(format!("Model: {title}"))
             .help(title)
             .focusable(true)
-            .hover_fill(t.secondary)
-            .child(crate::icons::model_logo_el(prov, mid, 16.0, t.foreground))
+            .fill(t.frame_tile)
+            .border(1.0, t.border)
+            .hover_fill(t.frame_tile_hover)
+            .child(crate::icons::model_logo_el(prov, mid, 13.5, t.foreground))
+            .child(text(short_name).font(font(12.0, 500.0)).color(t.foreground))
             .on_press(|s: &mut Pim| s.toggle_menu(Menu::Model));
         if s.menu == Some(Menu::Model) {
             let popup = Select::options("model", options)
@@ -267,17 +276,30 @@ pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<E
         if s.menu == Some(Menu::Thinking) {
             group = group.child(thinking_slider_bar(&model.thinking_levels, level.as_deref(), t));
         }
+        let lvl_cap = {
+            let mut ch = lvl_str.chars();
+            match ch.next() {
+                Some(c) => format!("{}{}", c.to_uppercase(), ch.as_str()),
+                None => "Off".to_string(),
+            }
+        };
         let trigger = row()
             .key("thinking-trigger")
-            .size(30.0, 30.0)
-            .center()
+            .h(28.0)
+            .px(9.0)
+            .gap(5.0)
+            .radius(8.0)
+            .continuous_corners()
+            .center_y()
             .role("button")
             .label(format!("Thinking level: {lvl_str}"))
             .help(format!("Thinking: {lvl_str}"))
             .focusable(true)
-            .fill(if s.menu == Some(Menu::Thinking) { t.secondary } else { Color::TRANSPARENT })
+            .fill(if s.menu == Some(Menu::Thinking) { t.secondary } else { t.muted })
+            .border(1.0, t.border)
             .hover_fill(t.secondary)
-            .child(crate::icons::thinking_brain_el(level.as_deref(), 16.0, t.foreground))
+            .child(crate::icons::thinking_brain_el(level.as_deref(), 13.0, t.muted_foreground))
+            .child(text(lvl_cap).font(font(12.0, 500.0)).color(t.foreground))
             .on_press(|s: &mut Pim| s.toggle_menu(Menu::Thinking));
         group = group.child(trigger);
     }

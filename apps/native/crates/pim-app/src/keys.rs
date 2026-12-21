@@ -58,6 +58,10 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                 s.open_page(PageKind::Settings);
                 true
             }
+            Key::Command('\\') => {
+                s.toggle_sidebar();
+                true
+            }
             Key::Command('v') => s.paste_image_if_available(),
             Key::Command(d @ '1'..='9') => {
                 let digit = (*d as u8) - b'0';
@@ -74,7 +78,10 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
     } else if !key.mods.cmd && !key.mods.alt && !key.mods.ctrl {
         match &key.key {
             Key::Escape => {
-                if s.palette.is_some() {
+                if s.lightbox.is_some() {
+                    s.close_lightbox();
+                    true
+                } else if s.palette.is_some() {
                     s.close_palette();
                     true
                 } else if s.popover.is_some() {
@@ -87,6 +94,21 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                     false
                 }
             }
+            Key::Text(ch) if s.lightbox.is_some() => match ch.as_str() {
+                "+" | "=" => {
+                    s.lightbox_zoom_in();
+                    true
+                }
+                "-" | "_" => {
+                    s.lightbox_zoom_out();
+                    true
+                }
+                "0" => {
+                    s.lightbox_reset_zoom();
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         }
     } else {

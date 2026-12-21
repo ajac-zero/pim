@@ -353,6 +353,10 @@ impl Client {
         self.call(Method::Get, &format!("/api/computer-apps/{}", encode(id)), None)
     }
 
+    pub fn open_computer_app(&self, root: &str) -> Result<Value> {
+        self.call(Method::Post, "/api/computer-apps", Some(&json!({ "root": root })))
+    }
+
     // ---- outposts ----
 
     pub fn outposts(&self) -> Result<Vec<Outpost>> {

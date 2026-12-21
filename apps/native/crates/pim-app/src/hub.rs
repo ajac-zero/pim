@@ -733,6 +733,12 @@ impl Pim {
     pub fn tick_pages(&mut self, now: f64, tx: &mut Tx) -> bool {
         let a = self.memory_tick(now, tx);
         let b = self.files_tick(now, tx);
+        let c = if self.is_view_loading() {
+            self.spin_phase = ((now * 1.15) % 1.0) as f32;
+            true
+        } else {
+            false
+        };
         a | b
     }
 

@@ -602,7 +602,8 @@ fn the_palette_opens_searches_everything_runs_with_enter_and_closes_with_escape(
     h.type_text("cy");
     assert_eq!(h.rt.state.palette_results()[0].command, Command::NewChatWith("ag3".into()));
     h.press(Key::Enter);
-    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewChat { agent_id: Some("ag3".into()) });
+    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewTab);
+    assert_eq!(h.rt.state.new_tab.agent.as_deref(), Some("ag3"));
 
     // A page, a new chat, a theme.
     h.chord('k');
@@ -614,7 +615,7 @@ fn the_palette_opens_searches_everything_runs_with_enter_and_closes_with_escape(
     h.type_text("new chat");
     assert_eq!(h.rt.state.palette_results()[0].command, Command::NewChat);
     h.press(Key::Enter);
-    assert!(matches!(h.rt.state.tabs.active_tab().kind, TabKind::NewChat { .. }));
+    assert_eq!(h.rt.state.tabs.active_tab().kind, TabKind::NewTab);
     h.chord('k');
     h.type_text("theme dark");
     assert_eq!(h.rt.state.palette_results()[0].command, Command::SetTheme(Appearance::Dark));
@@ -898,8 +899,19 @@ fn markdown_pictures_resolve_workspace_addresses_decode_off_the_ui_thread_and_op
     assert!(h.has("assistant-image-m4-0") && !h.has("assistant-image-m4-1"));
     assert_eq!(size_of(&h, "assistant-image-m4-0"), (20.0, 10.0));
 
-    // A workspace picture opens in the canvas when pressed.
+    // Any inline chat image opens in the zoomable Lightbox inspector when pressed.
+    h.click("assistant-image-m4-0");
+    assert!(h.has("lightbox-overlay") && h.has("lightbox-image"), "non-workspace inline images open the lightbox");
+    h.click("lightbox-zoom-in");
+    assert!((h.rt.state.lightbox.as_ref().unwrap().zoom - 1.5).abs() < 0.01);
+    h.press(Key::Escape);
+    assert!(!h.has("lightbox-overlay"), "Escape dismisses the lightbox");
+
+    // A workspace picture opens in the lightbox too, with a Canvas button to open it in Canvas.
     h.click("md-image-/workspace/.pim/captures/shot.png");
+    assert!(h.has("lightbox-overlay") && h.has("lightbox-open-canvas"));
+    h.click("lightbox-open-canvas");
+    assert!(!h.has("lightbox-overlay"));
     assert!(h.rt.state.canvas_open());
     assert_eq!(h.rt.state.canvas.file.as_ref().map(|f| f.path.as_str()), Some("/workspace/.pim/captures/shot.png"));
     h.frames(3);

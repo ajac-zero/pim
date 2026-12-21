@@ -47,6 +47,7 @@ pub enum LucideIcon {
     Square,
     Minimize2,
     Maximize2,
+    MessageSquare,
 
     // Popover & page navigation
     Bot,
@@ -67,12 +68,14 @@ pub enum LucideIcon {
     ChevronLeft,
     Wrench,
     Sparkles,
+    LayoutGrid,
     // Web parity sidebar & chat
     PanelLeft,
     PanelRight,
     Tag,
     Pin,
     PinOff,
+    Download,
     Trash2,
     MoreHorizontal,
     Loader2,
@@ -104,6 +107,7 @@ impl LucideIcon {
         LucideIcon::Square,
         LucideIcon::Minimize2,
         LucideIcon::Maximize2,
+        LucideIcon::MessageSquare,
         LucideIcon::Bot,
         LucideIcon::Folder,
         LucideIcon::FileText,
@@ -120,11 +124,13 @@ impl LucideIcon {
         LucideIcon::ChevronLeft,
         LucideIcon::Wrench,
         LucideIcon::Sparkles,
+        LucideIcon::LayoutGrid,
         LucideIcon::PanelLeft,
         LucideIcon::PanelRight,
         LucideIcon::Tag,
         LucideIcon::Pin,
         LucideIcon::PinOff,
+        LucideIcon::Download,
         LucideIcon::Trash2,
         LucideIcon::MoreHorizontal,
         LucideIcon::Loader2,
@@ -170,6 +176,7 @@ impl LucideIcon {
             LucideIcon::Minimize2 => {
                 r#"<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/>"#
             }
+            LucideIcon::MessageSquare => r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#,
             LucideIcon::Maximize2 => {
                 r#"<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>"#
             }
@@ -207,12 +214,14 @@ impl LucideIcon {
             LucideIcon::Sparkles => {
                 r#"<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>"#
             }
+            LucideIcon::LayoutGrid => r#"<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>"#,
             LucideIcon::PanelLeft => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
             LucideIcon::PanelRight => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>"#,
             LucideIcon::Tag => {
                 r#"<path d="M20 12a2 2 0 0 0-2-2h-6a2 2 0 0 0-1.41.59l-5.09 5.09a1 1 0 0 0 0 1.41l3 3a1 1 0 0 0 1.41 0l5.09-5.09A2 2 0 0 0 17 13v-1z"/><circle cx="7.5" cy="7.5" r="1.5"/>"#
             }
-            LucideIcon::Pin => r#"<path d="M12 3v8"/><circle cx="12" cy="18" r="3"/><path d="M9 21h6"/>"#,
+            LucideIcon::Pin => r#"<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>"#,
+            LucideIcon::Download => r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>"#,
             LucideIcon::PinOff => r#"<path d="M12 3v4"/><circle cx="12" cy="18" r="3"/><path d="M9 21h6"/><path d="m2 2 20 20"/>"#,
             LucideIcon::Trash2 => {
                 r#"<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#

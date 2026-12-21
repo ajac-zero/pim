@@ -222,7 +222,7 @@ impl Harness {
     fn open_menu_page(&mut self, slug: &str) {
         match slug {
             "files" => self.click("hd-files"),
-            "coding" => self.click("hd-coding"),
+            "coding" => { self.rt.update(|s, _| s.open_page(crate::tabs::PageKind::Coding)); self.frames(2); },
             "triggers" => self.click("hd-schedule"),
             "settings" => self.click("hd-settings"),
             other => {
@@ -270,7 +270,7 @@ fn first_launch_asks_for_a_server_and_a_token_and_keeps_them_only_when_pim_accep
     h.until("the account and agents", |s| s.account.is_some() && !s.agents.is_empty() && !s.models.is_empty());
     h.frames(3);
     assert_eq!(h.rt.state.account.as_ref().unwrap().display_name(), "ada");
-    assert!(h.has("new-tab") && h.has("new-tab-prompt") && h.has("recent-chat-c1"));
+    assert!(h.has("new-tab") && h.has("new-tab-prompt") && h.has("sb-chat-c1"));
 }
 
 #[test]
@@ -331,7 +331,7 @@ fn a_saved_token_signs_in_at_launch_and_a_refused_one_returns_to_the_screen() {
 #[test]
 fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_with_sidebar_and_composer() {
     let mut h = Harness::boot(scenes::signed_in);
-    h.click("recent-chat-c2");
+    h.click("sb-chat-c2");
     assert_eq!(h.rt.state.active_chat_id(), Some("c2"));
     h.until_sent("the read mark", "POST", "/api/sessions/c2/read", 1);
 
@@ -339,9 +339,9 @@ fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_with_sidebar
     h.until("the transcript", |s| s.chat.as_ref().is_some_and(|c| c.id == "c1" && c.messages.len() == 5));
     h.frames(3);
     assert!(h.has("user-1") && h.has("assistant-4") && h.has("activity-activity:4"));
-    assert!(!h.has("reply-msg-4") && h.has("retry-msg-4") && h.has("compact-msg-4") && h.has("cost-msg-4"));
+    assert!(!h.has("reply-msg-4") && h.has("retry-msg-4") && h.has("fork-msg-4") && h.has("hd-compact") && !h.has("compact-msg-4") && h.has("cost-msg-4"));
     assert!(h.has("composer"), "persistent bottom composer is always visible in chat");
-    assert!(h.has("tab-bar"), "horizontal Liquid Glass tab bar is present");
+    assert!(h.has("sidebar") && h.has("arc-shell"), "Arc framed shell and sidebar are present");
 }
 
 #[test]
@@ -457,10 +457,10 @@ fn shortcuts_do_nothing_on_the_sign_in_screen() {
 fn the_theme_switches_between_apple_daylight_and_warm_dark_and_is_remembered() {
     let mut h = Harness::boot(|s| scenes::open_page(s, PageKind::Settings));
     assert_eq!(h.rt.state.prefs.appearance, Appearance::Light, "Apple Daylight is default");
-    assert_eq!(hex(h.rt.state.tokens().background), "#fafbfd");
+    assert_eq!(hex(h.rt.state.tokens().background), "#fbfaf7");
     h.click("theme-dark");
     assert_eq!(h.rt.state.prefs.appearance, Appearance::Dark);
-    assert_eq!(hex(h.rt.state.tokens().background), "#0e1015");
+    assert_eq!(hex(h.rt.state.tokens().background), "#141418");
     assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Dark);
     h.click("theme-light");
     assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Light);
@@ -524,9 +524,7 @@ fn the_newest_ui_block_is_live_and_a_submitted_form_sends_its_turn_with_a_traile
     h.frames(3);
     let key = h.rt.state.ui.focus.clone().expect("the block in the reply is live");
     assert!(key.starts_with("msg:4:"), "{key}");
-    let fields = h.rt.state.ui.live_ref().controller.collect_field_keys();
-    assert!(!fields.is_empty(), "the form's fields are there");
-    h.click(&fields[0]);
+    h.click("root/TextInput@name#0");
     h.type_text("Ada");
     let buttons = h.rt.find_all_by_role("button", "Plan it");
     assert_eq!(buttons.len(), 1, "the button is drawn natively");
@@ -542,9 +540,9 @@ fn the_newest_ui_block_is_live_and_a_submitted_form_sends_its_turn_with_a_traile
 }
 
 const COPY_OPEN: &str = r#"root = Stack([copy, open, bad])
-copy = Buttons([Button("Copy it", Action([@Copy("hello clipboard")]))])
-open = Buttons([Button("Open docs", Action([@OpenUrl("https://example.com/docs")]))])
-bad = Buttons([Button("Open bad", Action([@OpenUrl("http://example.com/insecure")]))])"#;
+copy = Button("Copy it", Action([@Copy("hello clipboard")]))
+open = Button("Open docs", Action([@OpenUrl("https://example.com/docs")]))
+bad = Button("Open bad", Action([@OpenUrl("http://example.com/insecure")]))"#;
 
 fn with_actions_block(s: &mut Pim) {
     scenes::open_chat(s, false);
@@ -559,6 +557,9 @@ fn with_actions_block(s: &mut Pim) {
         saving: false,
         editing: false,
         error: None,
+        web_url: None,
+        title: None,
+        reload_seq: 0,
     };
     let key = file.key();
     s.canvas.file = Some(file);
@@ -600,6 +601,9 @@ fn only_one_view_is_live_and_a_card_brings_another_into_focus() {
             saving: false,
             editing: false,
             error: None,
+            web_url: None,
+            title: None,
+            reload_seq: 0,
         });
     });
     h.until("the transcript", |s| s.chat.is_some());
@@ -615,7 +619,7 @@ fn a_reply_streaming_in_feeds_its_block_as_it_arrives() {
         scenes::signed_in(s);
         s.tabs.open_chat("c1");
     });
-    let partial = "Here:\n\n```ui\nroot = Stack([title])\ntitle = TextContent(\"Half a form\", \"large-heavy\")\n".to_string();
+    let partial = "Here:\n\n```ui\nroot = Stack([title])\ntitle = Title(\"Half a form\")\n".to_string();
     let page: pim_client::model::ChatPage = serde_json::from_value(json!({ "messages": [
         { "id": "9", "role": "assistant", "parts": [{ "type": "text", "text": partial }], "timestamp": 1, "partial": true } ], "liveCursor": "c:1:1" }))
     .unwrap();
@@ -755,4 +759,65 @@ fn an_openui_file_draws_live_in_the_canvas() {
     assert!(h.rt.accessibility_json().to_string().contains("Where should I start?"));
     h.click("canvas-close");
     assert!(!h.rt.state.tabs.active_tab().canvas_open);
+}
+
+#[test]
+fn pim_v3_openui_demo_renders_title_sliders_table_and_reactive_math() {
+    use openui_rune::HostState;
+    const DEMO: &str = r#"$hours = 4
+$rate = 3
+heading = Title("Interactive project planner")
+intro = Text("Canvas demo - Sample data, not a real estimate. Move the sliders to recalculate.")
+hours = Slider("hours", "Hours per day", 1, 8, $hours, 1, "h")
+rate = Slider("rate", "Tasks per hour", 1, 6, $rate, 1)
+result = Text("Daily capacity: " + ($hours * $rate) + " tasks")
+summary = Card([hours, rate, result], "Capacity calculator")
+r1 = TableRow(["Design", "Ready", "6"])
+r2 = TableRow(["Build", "In progress", "12"])
+r3 = TableRow(["Review", "Queued", "4"])
+table = Table(["Stage", "Status", "Sample tasks"], [r1, r2, r3])
+reset = Button("Reset calculator", @Reset($hours, $rate))
+root = Stack([heading, intro, summary, table, reset])"#;
+    let mut h = Harness::boot(|s| {
+        scenes::open_chat(s, false);
+        s.tabs.active_tab_mut().canvas_open = true;
+        let file = crate::state::OpenFile {
+            path: "/workspace/demos/openui-demo.openui".into(),
+            kind: crate::state::FileKind2::OpenUi,
+            edit: rune::TextEdit::new(DEMO),
+            saved: DEMO.into(),
+            sha256: None,
+            loading: false,
+            saving: false,
+            editing: false,
+            error: None,
+            web_url: None,
+            title: None,
+            reload_seq: 0,
+        };
+        let key = file.key();
+        s.canvas.file = Some(file);
+        s.ui.feed(&key, DEMO, true);
+        s.ui.focus(&key);
+    });
+    h.frames(3);
+    let tree = h.rt.accessibility_json().to_string();
+    assert!(tree.contains("Interactive project planner"), "Title rendered");
+    assert!(tree.contains("Capacity calculator"), "Card title rendered");
+    assert!(tree.contains("Hours per day"), "Slider label rendered");
+    assert!(tree.contains("Daily capacity: 12 tasks"), "Reactive math rendered");
+    assert!(tree.contains("Design") && tree.contains("In progress") && tree.contains("Queued"), "Table rows rendered");
+    assert!(!tree.contains("No rows"), "Table is not empty");
+
+    h.rt.update(|s, _| {
+        s.openui().controller.write("$hours", openui_lang::Value::Num(6.0));
+    });
+    h.frames(2);
+    let updated = h.rt.accessibility_json().to_string();
+    assert!(updated.contains("Daily capacity: 18 tasks"), "Updated reactive math rendered: {updated}");
+
+    h.rt.click_by_role("button", "Reset calculator");
+    h.frames(3);
+    let after_reset = h.rt.accessibility_json().to_string();
+    assert!(after_reset.contains("Daily capacity: 12 tasks"), "Reset restored $hours*$rate to 12");
 }

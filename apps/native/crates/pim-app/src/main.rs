@@ -7,9 +7,12 @@ mod hub;
 mod icons;
 mod images;
 mod keys;
+mod math;
 mod notify;
+mod webview;
 mod outpost;
 mod palette;
+mod pim_openui;
 mod pip;
 mod prefs;
 mod scenes;
@@ -66,7 +69,7 @@ fn main() {
         // Quitting says goodbye to Pim first, so agents are not left calling a computer that is gone.
         .on_quit(|s, _| s.shutdown_outpost());
     if cfg!(target_os = "macos") {
-        app = app.keep_running().titlebar(rune::Titlebar::new(view::tab_bar::TAB_BAR_HEIGHT).traffic_lights(16.0, 17.0));
+        app = app.keep_running().titlebar(rune::Titlebar::new(view::sidebar::TOP_BAR_HEIGHT).traffic_lights(16.0, 15.0));
     }
     // The LaunchAgent passes `--inspect-socket` itself (see `background.rs`); otherwise serve it unless another Pim already does.
     let socket_from_args = raw_args.iter().any(|a| a == "--inspect-socket" || a.starts_with("--inspect-socket="));

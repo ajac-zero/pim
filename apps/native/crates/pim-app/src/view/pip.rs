@@ -1,51 +1,69 @@
-//! The floating Liquid Glass popup chat (PiP) in the bottom-right corner over the full-screen Canvas: a compact agent
-//! header (drag it to move the card), minimize-to-pill and expand-to-chat buttons, the conversation's recent messages
-//! in a scrollable list, and an inline reply bar.
+//! The floating popup chat (PiP) in the bottom-right corner over the full-screen Canvas: a compact agent
+//! header (drag it to move the card), minimize-to-pill and expand-to-chat buttons, the conversation's recent
+//! messages in a scrollable list (with full Markdown, code blocks, OpenUI, and clickable images), and an
+//! inline reply bar.
 
+use pim_client::transcript::ImageSource;
 use rune::{Drag, El, Phase as DragPhase, ScrollSpec, col, el, row, text, text_input};
+use rune_kit::Kit;
 
+use crate::images::inline_key;
 use crate::state::Pim;
 use crate::theme::Tokens;
 use crate::tree::NodeKind;
+use crate::view::chat::{image_el, markdown_style, render_assistant_blocks, strip_upload_links};
 use crate::widgets::*;
 
 /// How many of the latest messages the card keeps in its scrollable list.
 const RECENT_MESSAGES: usize = 24;
 
-pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
+pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut Vec<El>) -> El {
     let (x, y) = s.pip.resolved_pos(viewport);
     let (w, h) = s.pip.size();
     let agent = s.current_agent();
     let agent_name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
-    let chat_title = s.active_chat_id().and_then(|id| s.session(id)).map(|c| c.display_title().to_string()).unwrap_or_else(|| agent_name.clone());
+    let is_new_chat = s.active_chat_id().is_none();
+    let chat_title = s
+        .active_chat_id()
+        .and_then(|id| s.session(id))
+        .map(|c| c.display_title().to_string())
+        .unwrap_or_else(|| "New chat".into());
     let minimized = s.pip.minimized;
 
     let vp = viewport;
     let mut header = row()
         .key("pip-grabber")
         .w_full()
-        .h(if minimized { h } else { 48.0 })
+        .h(if minimized { h } else { 46.0 })
         .px(12.0)
         .gap(8.0)
         .center_y()
         .child(agent_avatar(s, agent, &agent_name, 24.0, t))
         .child(
-            col()
+            text(chat_title)
+                .font(font(13.0, 600.0))
+                .color(t.foreground)
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(1.0)
-                .child(text(agent_name.clone()).font(font(12.5, 600.0)).color(t.foreground).truncate().shrink())
-                .child(text(chat_title).font(font(11.0, 400.0)).color(t.muted_foreground).truncate().shrink()),
+                .truncate()
+                .shrink(),
         )
         .child(icon_button(
             "pip-minimize",
-            if minimized { LucideIcon::Maximize2 } else { LucideIcon::ChevronDown },
+            if minimized { LucideIcon::Maximize2 } else { LucideIcon::Minimize2 },
             if minimized { "Restore popup chat" } else { "Minimize to pill" },
             t,
-            move |s| s.pip.toggle_minimized(vp),
+            move |s| {
+                if is_new_chat && !minimized {
+                    s.standalone_canvas = true;
+                    s.pip.minimized = false;
+                } else {
+                    s.pip.toggle_minimized(vp);
+                }
+            },
         ));
     if !minimized {
-        header = header.child(icon_button("pip-expand", LucideIcon::Maximize2, "Expand to chat", t, |s| s.close_canvas()));
+        header = header.child(icon_button("pip-expand", LucideIcon::MessageSquare, "Switch to chat view", t, |s| s.close_canvas()));
     }
     header = header.on_drag(move |s: &mut Pim, d: &mut Drag, _| match d.phase {
         DragPhase::Down => s.pip.begin_drag(vp),
@@ -53,33 +71,94 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         DragPhase::Up => s.pip.end_drag(d.cancelled(), vp),
     });
 
-    let radius = if minimized { h / 2.0 } else { 22.0 };
-    let mut card = glass(col(), t, radius, Glass::Float).key("pip-chat").absolute(x, y).size(w, h).child(header);
+    let radius = if minimized { h / 2.0 } else { 16.0 };
+    let mut card = col()
+        .key("pip-chat")
+        .absolute(x, y)
+        .size(w, h)
+        .radius(radius)
+        .continuous_corners()
+        .fill(t.background)
+        .border(1.0, t.card_border)
+        .shadow(6.0, 24.0, t.shadow_color)
+        .child(header);
     if minimized {
         return card;
     }
 
-    // The recent conversation, as plain messages: soft slate bubbles for you, calm text for the agent.
-    let mut messages = col().w_full().px(14.0).py(12.0).gap(10.0);
+    let md_style = markdown_style(t, k);
+    let content_max_w = (w - 28.0).max(160.0);
+    let user_max_w = (w - 64.0).max(180.0);
+
+    let mut messages = col().w_full().px(14.0).py(12.0).gap(12.0);
     let mut shown = 0;
     if let Some(tree) = s.active_tree() {
         let path = tree.active_path();
         let skip = path.len().saturating_sub(RECENT_MESSAGES);
         for node in path.into_iter().skip(skip) {
             match &node.kind {
-                NodeKind::User { text: body, .. } if !body.trim().is_empty() => {
+                NodeKind::User { text: body, sources, .. } => {
+                    let display = strip_upload_links(body);
+                    if display.trim().is_empty() && sources.is_empty() {
+                        continue;
+                    }
                     shown += 1;
-                    messages = messages.child(row().w_full().justify_end().child(
-                        col().max_w(250.0).px(11.0).py(7.0).radius(15.0).continuous_corners().fill(t.bubble).child(
-                            text(pim_client::transcript::truncate(body, 600)).font(font(12.5, 400.0)).color(t.bubble_foreground).wrap().selectable(true),
-                        ),
-                    ));
+                    let mut bubble = col()
+                        .max_w(user_max_w)
+                        .px(11.0)
+                        .py(7.0)
+                        .gap(6.0)
+                        .radius(14.0)
+                        .continuous_corners()
+                        .fill(t.bubble);
+                    if !display.trim().is_empty() {
+                        bubble = bubble.child(
+                            text(display)
+                                .font(font(12.5, 400.0))
+                                .color(t.bubble_foreground)
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                    for (n, source) in sources.iter().enumerate() {
+                        let key = match source {
+                            ImageSource::Url(url) => url.clone(),
+                            ImageSource::Inline { .. } => inline_key(&node.id, n),
+                        };
+                        bubble = bubble.child(image_el(
+                            s,
+                            &key,
+                            format!("pip-user-image-{}-{n}", node.id),
+                            (user_max_w - 22.0).max(120.0),
+                            180.0,
+                            t,
+                        ));
+                    }
+                    messages = messages.child(row().w_full().justify_end().child(bubble));
                 }
-                NodeKind::Assistant { text: body, .. } if !body.trim().is_empty() => {
+                NodeKind::Assistant { text: body, blocks, sources, error, streaming, .. } => {
+                    if body.trim().is_empty() && blocks.is_empty() && sources.is_empty() && error.is_none() {
+                        continue;
+                    }
                     shown += 1;
-                    messages = messages.child(row().w_full().items_start().gap(7.0).child(agent_avatar(s, agent, &agent_name, 18.0, t)).child(
-                        text(pim_client::transcript::truncate(body, 1200)).font(font(12.5, 400.0)).color(t.foreground).wrap().selectable(true).shrink(),
-                    ));
+                    let body_col = col().key(format!("pip-assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(6.0);
+                    let rendered = render_assistant_blocks(
+                        s,
+                        body_col,
+                        &node.id,
+                        "pip-",
+                        blocks,
+                        sources,
+                        error.as_deref(),
+                        *streaming,
+                        content_max_w,
+                        220.0,
+                        t,
+                        k,
+                        &md_style,
+                        layer,
+                    );
+                    messages = messages.child(rendered.w_full());
                 }
                 NodeKind::Compaction { summary, .. } => {
                     shown += 1;
@@ -89,15 +168,13 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
             }
         }
     }
-    if shown == 0 {
-        messages = messages.child(meta("Messages will appear here.", t.muted_foreground));
-    }
+    let _ = shown;
 
     let has_text = !s.pip.input.text.trim().is_empty();
     let input = text_input(&s.pip.input, font(13.0, 400.0))
         .key("pip-input")
         .label("Reply")
-        .placeholder(format!("Reply to {agent_name}…"), t.muted_foreground)
+        .placeholder(if is_new_chat { format!("Ask {agent_name}…") } else { format!("Reply to {agent_name}…") }, t.muted_foreground)
         .color(t.foreground)
         .grow(1.0)
         .on_edit(|s: &mut Pim| &mut s.pip.input)
@@ -110,10 +187,17 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         .center()
         .role("button")
         .label("Send")
-        .fill(if has_text { t.primary } else { t.secondary })
-        .child(icon_el(LucideIcon::ArrowUp, 14.0, if has_text { t.primary_foreground } else { t.muted_foreground }));
+        .fill(if has_text { t.foreground } else { t.secondary })
+        .child(icon_el(
+            LucideIcon::ArrowUp,
+            14.0,
+            if has_text { t.background } else { t.muted_foreground },
+        ));
     if has_text {
-        send_btn = send_btn.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send_pip(tx));
+        send_btn = send_btn
+            .focusable(true)
+            .hover_brightness(1.06)
+            .on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send_pip(tx));
     }
 
     let reply_bar = row().key("pip-reply-bar").w_full().px(10.0).py(10.0).child(
@@ -126,7 +210,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
             .radius(18.0)
             .continuous_corners()
             .center_y()
-            .fill(t.surface.alpha(if t.dark { 0.5 } else { 0.8 }))
+            .fill(t.surface)
             .border(1.0, t.border)
             .child(input)
             .child(send_btn),
@@ -137,4 +221,41 @@ pub fn pip_chat(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         .child(col().key("pip-messages").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(messages))
         .child(reply_bar);
     card
+}
+
+/// Floating bottom-right action pill when an OpenUI app is opened standalone from the Apps tab:
+/// instead of surfacing an unrelated previous chat, offers a fresh chat with the app's author agent.
+pub fn standalone_app_pip(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
+    let path = s.canvas.file.as_ref().map(|f| f.path.clone()).unwrap_or_default();
+    let author = s.app_author_agent(&path);
+    let author_name = author.map(|a| a.name.clone()).unwrap_or_else(|| "Groves".into());
+    let w = 82.0f32;
+    let h = 44.0f32;
+    let x = (viewport.0 - w - 20.0).max(16.0);
+    let y = (viewport.1 - h - 20.0).max(56.0);
+    let open_p = path.clone();
+    row()
+        .key("pip-standalone-new-chat")
+        .absolute(x, y)
+        .size(w, h)
+        .px(9.0)
+        .gap(8.0)
+        .center()
+        .radius(22.0)
+        .continuous_corners()
+        .fill(t.background)
+        .border(1.0, t.card_border)
+        .shadow(6.0, 24.0, t.shadow_color)
+        .role("button")
+        .label(format!("New chat with {author_name}"))
+        .on_press(move |s: &mut Pim| s.start_new_chat_for_app(&open_p))
+        .child(agent_avatar(s, author, &author_name, 26.0, t))
+        .child(
+            row()
+                .size(26.0, 26.0)
+                .radius(13.0)
+                .center()
+                .fill(t.foreground)
+                .child(icon_el(LucideIcon::Plus, 13.0, t.background)),
+        )
 }

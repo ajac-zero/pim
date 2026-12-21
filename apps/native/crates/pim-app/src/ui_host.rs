@@ -31,20 +31,13 @@ pub struct PendingFetch {
 
 /// The stock OpenUI library plus Pim's `@Copy(text)` action (`packages/ui-lang/src/catalog.ts`) and `@OpenLink(url)`,
 /// which stands in for `@OpenUrl` (see [`through_open_link`]).
+/// Pim OpenUI v3 library schema (matching packages/ui-lang/src/catalog.ts), plus @Copy(text)
+/// and @OpenLink(url) (standing in for @OpenUrl).
+pub const PIM_V3_LIBRARY_JSON: &str = include_str!("../pim_v3_library.json");
+
 pub fn library() -> Arc<Library> {
     static LIBRARY: LazyLock<Arc<Library>> = LazyLock::new(|| {
-        let mut spec = OJ::parse(openui_rune::LIBRARY_JSON).expect("the stock library parses");
-        let text_action = |name: &str| {
-            OJ::parse(&format!(r#"{{ "params": {{ "type": "object", "properties": {{ "{name}": {{ "type": "string" }} }}, "required": ["{name}"] }} }}"#))
-                .expect("an action parses")
-        };
-        if let OJ::Obj(root) = &mut spec
-            && let Some(OJ::Obj(schema)) = root.get_mut("schema")
-            && let Some(OJ::Obj(actions)) = schema.get_mut("actions")
-        {
-            actions.insert("Copy".into(), text_action("text"));
-            actions.insert("OpenLink".into(), text_action("url"));
-        }
+        let spec = OJ::parse(PIM_V3_LIBRARY_JSON).expect("pim_v3_library.json parses");
         Arc::new(Library::from_ordered(&spec))
     });
     LIBRARY.clone()

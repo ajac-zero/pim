@@ -65,10 +65,10 @@ fn message(id: &str, role: &str, parts: serde_json::Value, at: i64) -> serde_jso
 }
 
 pub const FORM: &str = r#"root = Stack([header, name, plan, go])
-header = TextContent("Where should I start?", "large-heavy")
-name = FormControl("Traveller", Input("name", "Your name"))
-plan = FormControl("Style", Select("style", [SelectItem("relaxed", "Relaxed"), SelectItem("packed", "Packed")]))
-go = Buttons([Button("Plan it", Action([@ToAssistant("Plan my trip")]))])"#;
+header = Title("Where should I start?")
+name = TextInput("name", "Traveller", null, null, false, "Your name")
+plan = Select("style", "Style", ["Relaxed", "Packed"])
+go = Button("Plan it", Action([@ToAssistant("Plan my trip")]))"#;
 
 /// A chat with reasoning steps, a Markdown reply, a ```ui block, per-message cost, and optional streaming answer.
 pub fn chat(streaming: bool) -> ChatView {
@@ -211,6 +211,9 @@ pub fn canvas_notes(s: &mut Pim) {
         saving: false,
         editing: false,
         error: None,
+        web_url: None,
+        title: None,
+        reload_seq: 0,
     });
 }
 
@@ -228,6 +231,9 @@ pub fn canvas_openui(s: &mut Pim) {
         saving: false,
         editing: false,
         error: None,
+        web_url: None,
+        title: None,
+        reload_seq: 0,
     };
     let key = file.key();
     s.canvas.file = Some(file);
@@ -439,6 +445,24 @@ pub const SCENES: &[Scene] = &[
     }),
     ("canvas-notes", canvas_notes),
     ("canvas-openui", canvas_openui),
+    ("lightbox", |s| {
+        open_chat(s, false);
+        let (w, h) = (640u32, 400u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let fx = x as f32 / w as f32;
+                let fy = y as f32 / h as f32;
+                rgba[i] = (32.0 + 180.0 * fx) as u8;
+                rgba[i + 1] = (48.0 + 140.0 * (1.0 - fy)) as u8;
+                rgba[i + 2] = (92.0 + 150.0 * fy) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        s.images.insert_rgba("/workspace/renders/preview-render.png".into(), w, h, rgba);
+        s.open_lightbox("/workspace/renders/preview-render.png", Some("Preview Render · 3D Asset Study".into()));
+    }),
     ("approvals", |s| {
         open_chat(s, false);
         s.approvals = crate::hub::loaded(approvals());

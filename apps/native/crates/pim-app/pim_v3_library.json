@@ -1,0 +1,683 @@
+{
+  "id": "pim-ui-v3",
+  "version": "3",
+  "root": "Stack",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "Stack": {
+        "$ref": "#/$defs/Stack"
+      },
+      "Row": {
+        "$ref": "#/$defs/Row"
+      },
+      "Card": {
+        "$ref": "#/$defs/Card"
+      },
+      "TabItem": {
+        "$ref": "#/$defs/TabItem"
+      },
+      "Tabs": {
+        "$ref": "#/$defs/Tabs"
+      },
+      "Title": {
+        "$ref": "#/$defs/Title"
+      },
+      "Text": {
+        "$ref": "#/$defs/Text"
+      },
+      "Badge": {
+        "$ref": "#/$defs/Badge"
+      },
+      "Callout": {
+        "$ref": "#/$defs/Callout"
+      },
+      "TableRow": {
+        "$ref": "#/$defs/TableRow"
+      },
+      "Table": {
+        "$ref": "#/$defs/Table"
+      },
+      "BarChart": {
+        "$ref": "#/$defs/BarChart"
+      },
+      "LineChart": {
+        "$ref": "#/$defs/LineChart"
+      },
+      "PieChart": {
+        "$ref": "#/$defs/PieChart"
+      },
+      "Form": {
+        "$ref": "#/$defs/Form"
+      },
+      "TextInput": {
+        "$ref": "#/$defs/TextInput"
+      },
+      "NumberInput": {
+        "$ref": "#/$defs/NumberInput"
+      },
+      "Select": {
+        "$ref": "#/$defs/Select"
+      },
+      "Checkbox": {
+        "$ref": "#/$defs/Checkbox"
+      },
+      "Slider": {
+        "$ref": "#/$defs/Slider"
+      },
+      "Button": {
+        "$ref": "#/$defs/Button"
+      },
+      "AudioClip": {
+        "$ref": "#/$defs/AudioClip"
+      }
+    },
+    "$defs": {
+      "ActionExpression": {
+        "type": "object"
+      },
+      "Stack": {
+        "type": "object",
+        "description": "Things stacked one under another.",
+        "properties": {
+          "children": {
+            "type": "array",
+            "items": {}
+          },
+          "gap": {
+            "type": "string",
+            "enum": [
+              "none",
+              "sm",
+              "md",
+              "lg"
+            ]
+          }
+        },
+        "required": []
+      },
+      "Row": {
+        "type": "object",
+        "description": "Things side by side, wrapping as needed.",
+        "properties": {
+          "children": {
+            "type": "array",
+            "items": {}
+          },
+          "gap": {
+            "type": "string",
+            "enum": [
+              "none",
+              "sm",
+              "md",
+              "lg"
+            ]
+          }
+        },
+        "required": []
+      },
+      "Card": {
+        "type": "object",
+        "description": "A bordered box.",
+        "properties": {
+          "children": {
+            "type": "array",
+            "items": {}
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": []
+      },
+      "TabItem": {
+        "type": "object",
+        "description": "One tab of a Tabs.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "children": {
+            "type": "array",
+            "items": {}
+          }
+        },
+        "required": [
+          "label"
+        ]
+      },
+      "Tabs": {
+        "type": "object",
+        "description": "Tabbed pages.",
+        "properties": {
+          "tabs": {
+            "type": "array",
+            "items": {}
+          },
+          "value": {
+            "type": "number"
+          },
+          "onChange": {
+            "$ref": "#/$defs/ActionExpression"
+          }
+        },
+        "required": [
+          "tabs"
+        ]
+      },
+      "Title": {
+        "type": "object",
+        "description": "A short heading.",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "Text": {
+        "type": "object",
+        "description": "A line of text.",
+        "properties": {
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ]
+      },
+      "Badge": {
+        "type": "object",
+        "description": "A small label.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "tone": {
+            "type": "string",
+            "enum": [
+              "default",
+              "muted",
+              "good",
+              "bad",
+              "warn"
+            ]
+          }
+        },
+        "required": [
+          "label"
+        ]
+      },
+      "Callout": {
+        "type": "object",
+        "description": "A short note set apart.",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "tone": {
+            "type": "string",
+            "enum": [
+              "default",
+              "muted",
+              "good",
+              "bad",
+              "warn"
+            ]
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "TableRow": {
+        "type": "object",
+        "description": "One row of a Table.",
+        "properties": {
+          "cells": {
+            "type": "array",
+            "items": {}
+          }
+        },
+        "required": []
+      },
+      "Table": {
+        "type": "object",
+        "description": "A table.",
+        "properties": {
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rows": {
+            "type": "array",
+            "items": {}
+          }
+        },
+        "required": []
+      },
+      "BarChart": {
+        "type": "object",
+        "description": "A bar chart.",
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {}
+          },
+          "x": {
+            "type": "string"
+          },
+          "y": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ]
+      },
+      "LineChart": {
+        "type": "object",
+        "description": "A line chart.",
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {}
+          },
+          "x": {
+            "type": "string"
+          },
+          "y": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ]
+      },
+      "PieChart": {
+        "type": "object",
+        "description": "A pie chart.",
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {}
+          },
+          "x": {
+            "type": "string"
+          },
+          "y": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ]
+      },
+      "Form": {
+        "type": "object",
+        "description": "A form with optional grading.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "submitLabel": {
+            "type": "string"
+          },
+          "onSubmit": {
+            "$ref": "#/$defs/ActionExpression"
+          },
+          "children": {
+            "type": "array",
+            "items": {}
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "TextInput": {
+        "type": "object",
+        "description": "A text field.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "explain": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "placeholder": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "NumberInput": {
+        "type": "object",
+        "description": "A number field.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "number"
+          },
+          "tol": {
+            "type": "number"
+          },
+          "explain": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "Select": {
+        "type": "object",
+        "description": "A choice field.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "answer": {
+            "type": "string"
+          },
+          "explain": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "options"
+        ]
+      },
+      "Checkbox": {
+        "type": "object",
+        "description": "A tick box.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "boolean"
+          },
+          "explain": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "checked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "Slider": {
+        "type": "object",
+        "description": "Picks a number in [min, max].",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "min": {
+            "type": "number"
+          },
+          "max": {
+            "type": "number"
+          },
+          "value": {
+            "type": "number"
+          },
+          "step": {
+            "type": "number"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "number"
+          },
+          "tol": {
+            "type": "number"
+          },
+          "explain": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "min",
+          "max"
+        ]
+      },
+      "Button": {
+        "type": "object",
+        "description": "Acts on click.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "onClick": {
+            "$ref": "#/$defs/ActionExpression"
+          },
+          "variant": {
+            "type": "string",
+            "enum": [
+              "default",
+              "secondary",
+              "ghost",
+              "destructive"
+            ]
+          }
+        },
+        "required": [
+          "label"
+        ]
+      },
+      "AudioClip": {
+        "type": "object",
+        "description": "An audio clip.",
+        "properties": {
+          "src": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "src"
+        ]
+      }
+    },
+    "actions": {
+      "Copy": {
+        "params": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ]
+        }
+      },
+      "OpenLink": {
+        "params": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ]
+        }
+      }
+    }
+  },
+  "components": {
+    "Stack": {
+      "description": "Things stacked one under another.",
+      "signature": "Stack(children?: any, gap?: any)"
+    },
+    "Row": {
+      "description": "Things side by side, wrapping as needed.",
+      "signature": "Row(children?: any, gap?: any)"
+    },
+    "Card": {
+      "description": "A bordered box.",
+      "signature": "Card(children?: any, title?: any)"
+    },
+    "TabItem": {
+      "description": "One tab of a Tabs.",
+      "signature": "TabItem(label?: any, children?: any)"
+    },
+    "Tabs": {
+      "description": "Tabbed pages.",
+      "signature": "Tabs(tabs?: any, value?: $binding<any>, onChange?: any)"
+    },
+    "Title": {
+      "description": "A short heading.",
+      "signature": "Title(text?: any)"
+    },
+    "Text": {
+      "description": "A line of text.",
+      "signature": "Text(value?: $binding<any>)"
+    },
+    "Badge": {
+      "description": "A small label.",
+      "signature": "Badge(label?: any, tone?: any)"
+    },
+    "Callout": {
+      "description": "A short note set apart.",
+      "signature": "Callout(text?: any, tone?: any)"
+    },
+    "TableRow": {
+      "description": "One row of a Table.",
+      "signature": "TableRow(cells?: any)"
+    },
+    "Table": {
+      "description": "A table.",
+      "signature": "Table(headers?: any, rows?: any)"
+    },
+    "BarChart": {
+      "description": "A bar chart.",
+      "signature": "BarChart(data?: any, x?: any, y?: any, title?: any)"
+    },
+    "LineChart": {
+      "description": "A line chart.",
+      "signature": "LineChart(data?: any, x?: any, y?: any, title?: any)"
+    },
+    "PieChart": {
+      "description": "A pie chart.",
+      "signature": "PieChart(data?: any, x?: any, y?: any, title?: any)"
+    },
+    "Form": {
+      "description": "A form with optional grading.",
+      "signature": "Form(id?: any, title?: any, submitLabel?: any, onSubmit?: any, children?: any)"
+    },
+    "TextInput": {
+      "description": "A text field.",
+      "signature": "TextInput(name?: any, label?: any, answer?: any, explain?: any, required?: any, placeholder?: any, value?: $binding<any>)"
+    },
+    "NumberInput": {
+      "description": "A number field.",
+      "signature": "NumberInput(name?: any, label?: any, answer?: any, tol?: any, explain?: any, required?: any, value?: $binding<any>)"
+    },
+    "Select": {
+      "description": "A choice field.",
+      "signature": "Select(name?: any, label?: any, options?: any, answer?: any, explain?: any, required?: any, value?: $binding<any>)"
+    },
+    "Checkbox": {
+      "description": "A tick box.",
+      "signature": "Checkbox(name?: any, label?: any, answer?: any, explain?: any, required?: any, checked?: $binding<any>)"
+    },
+    "Slider": {
+      "description": "Picks a number in [min, max].",
+      "signature": "Slider(name?: any, label?: any, min?: any, max?: any, value?: $binding<any>, step?: any, unit?: any, answer?: any, tol?: any, explain?: any)"
+    },
+    "Button": {
+      "description": "Acts on click.",
+      "signature": "Button(label?: any, onClick?: any, variant?: any)"
+    },
+    "AudioClip": {
+      "description": "An audio clip.",
+      "signature": "AudioClip(src?: any, label?: any)"
+    }
+  }
+}

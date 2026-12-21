@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! The unified Liquid Glass header: a `48px` frosted strip with breathing room for the macOS traffic lights, horizontal
 //! floating capsule tabs (active = elevated crisp glass with a close `×`, inactive = translucent pills, `+` for a New
 //! Tab, drag to reorder) and, on the right, compact icon buttons: Search, the unread Bell, Canvas, Computers, Files,
@@ -262,6 +263,7 @@ pub fn page_icon(page: PageKind) -> LucideIcon {
     match page {
         PageKind::Agents => LucideIcon::Bot,
         PageKind::Files => LucideIcon::Folder,
+        PageKind::Apps => LucideIcon::LayoutGrid,
         PageKind::Coding => LucideIcon::Code2,
         PageKind::Outpost => LucideIcon::Monitor,
         PageKind::Approvals => LucideIcon::ShieldCheck,

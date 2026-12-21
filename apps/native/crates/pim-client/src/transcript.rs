@@ -49,6 +49,8 @@ pub enum Block {
         /// The text ended before the closing fence, as a message still arriving does.
         open: bool,
     },
+    /// An image part attached inline within an assistant message, kept at its exact position.
+    Image(ImageSource),
 }
 
 struct Opening {
@@ -565,6 +567,12 @@ fn embedded_image_urls(blocks: &[Block]) -> std::collections::HashSet<String> {
                     urls.insert(url);
                 }
             }
+            Block::Image(ImageSource::Url(url)) => {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    urls.insert(trimmed.to_string());
+                }
+            }
             Block::Fence { kind: FenceKind::Gallery | FenceKind::Cards, source, .. } => {
                 if let Some(items) = reply_items(source) {
                     for item in items {
@@ -710,32 +718,63 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                 last_at = last_at.max(message.timestamp);
                 steps_of(message, &mut steps);
                 let text = message.text();
-                let direct_images: Vec<ImageSource> = message
-                    .parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        MessagePart::Image { url: Some(url), .. } => Some(ImageSource::Url(url.clone())),
-                        MessagePart::Image { data: Some(data), mime_type, .. } => {
-                            Some(ImageSource::Inline { mime: mime_type.clone().unwrap_or_default(), data: data.clone() })
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                if !text.trim().is_empty() || !direct_images.is_empty() || message.error.is_some() {
+                let has_direct_images = message.parts.iter().any(|p| {
+                    matches!(p, MessagePart::Image { url: Some(_), .. } | MessagePart::Image { data: Some(_), .. })
+                });
+                if !text.trim().is_empty() || has_direct_images || message.error.is_some() {
                     // The agent's work folds into a line above the message it led to.
                     flush(&mut items, &mut steps, &mut first_at, last_at, false, &message.id);
-                    let blocks = split_blocks(&text);
+                    // Build blocks preserving exact interleaved order of Text and Image parts.
+                    let mut blocks = Vec::new();
+                    if has_direct_images {
+                        let mut text_buf = String::new();
+                        let flush_text = |buf: &mut String, out: &mut Vec<Block>| {
+                            if !buf.trim().is_empty() {
+                                out.extend(split_blocks(buf));
+                            }
+                            buf.clear();
+                        };
+                        for part in &message.parts {
+                            match part {
+                                MessagePart::Text { text: t } => {
+                                    if !text_buf.is_empty() {
+                                        text_buf.push_str("\n\n");
+                                    }
+                                    text_buf.push_str(t);
+                                }
+                                MessagePart::Image { url: Some(url), .. } => {
+                                    flush_text(&mut text_buf, &mut blocks);
+                                    blocks.push(Block::Image(ImageSource::Url(url.clone())));
+                                }
+                                MessagePart::Image { data: Some(data), mime_type, .. } => {
+                                    flush_text(&mut text_buf, &mut blocks);
+                                    blocks.push(Block::Image(ImageSource::Inline {
+                                        mime: mime_type.clone().unwrap_or_default(),
+                                        data: data.clone(),
+                                    }));
+                                }
+                                _ => {}
+                            }
+                        }
+                        flush_text(&mut text_buf, &mut blocks);
+                    } else {
+                        blocks = split_blocks(&text);
+                    }
                     let embedded = embedded_image_urls(&blocks);
+                    let has_embedded_images = !embedded.is_empty() || has_direct_images;
                     let mut seen_urls = embedded;
                     let mut sources = Vec::new();
-                    for source in direct_images.into_iter().chain(std::mem::take(&mut pending_tool_images)) {
+                    for source in std::mem::take(&mut pending_tool_images) {
                         match &source {
                             ImageSource::Url(url) => {
                                 if seen_urls.insert(url.trim().to_string()) {
                                     sources.push(source);
                                 }
                             }
-                            ImageSource::Inline { .. } => sources.push(source),
+                            // Only append raw inline base64 tool captures when the assistant did not
+                            // already embed images in its reply (otherwise tool inspections pile up at the end).
+                            ImageSource::Inline { .. } if !has_embedded_images => sources.push(source),
+                            ImageSource::Inline { .. } => {}
                         }
                     }
                     items.push(Item::Assistant {
@@ -988,6 +1027,60 @@ mod tests {
             markdown_image_urls(md),
             vec!["/workspace/images/pim-final-daylight-chat.png", "/workspace/uploads/photo(1).jpg", "/workspace/.pim/captures/shot 1.webp",]
         );
+    }
+
+    #[test]
+    fn assistant_interleaved_text_and_image_parts_preserve_order() {
+        let messages = vec![
+            msg("1", Role::User, vec![text("show me")], 10),
+            msg(
+                "2",
+                Role::Assistant,
+                vec![
+                    text("Before:"),
+                    MessagePart::Image { mime_type: Some("image/png".into()), url: Some("/workspace/a.png".into()), data: None },
+                    text("After:"),
+                    MessagePart::Image { mime_type: Some("image/png".into()), url: Some("/workspace/b.png".into()), data: None },
+                ],
+                20,
+            ),
+        ];
+        let items = build_transcript(&messages, None, &[], false);
+        let Item::Assistant { blocks, sources, .. } = &items[1] else { panic!("{items:?}") };
+        assert_eq!(
+            blocks,
+            &vec![
+                Block::Markdown("Before:".into()),
+                Block::Image(ImageSource::Url("/workspace/a.png".into())),
+                Block::Markdown("After:".into()),
+                Block::Image(ImageSource::Url("/workspace/b.png".into())),
+            ]
+        );
+        assert!(sources.is_empty());
+    }
+
+    #[test]
+    fn inline_tool_images_not_appended_when_assistant_embeds_markdown_images() {
+        let messages = vec![
+            msg("1", Role::User, vec![text("inspect")], 10),
+            msg("2", Role::Assistant, vec![call("c1", "codemode", serde_json::json!({}))], 20),
+            msg(
+                "3",
+                Role::Tool,
+                vec![MessagePart::ToolResult {
+                    id: "c1".into(),
+                    name: "codemode".into(),
+                    content: vec![serde_json::json!({ "type": "image", "mimeType": "image/png", "data": "AAAA" })],
+                    error: false,
+                    details: None,
+                }],
+                30,
+            ),
+            msg("4", Role::Assistant, vec![text("Here it is:\n\n![Shot](/workspace/shot.png)\n\nAll done.")], 40),
+        ];
+        let items = build_transcript(&messages, None, &[], false);
+        let Item::Assistant { sources, .. } = &items[2] else { panic!("{items:?}") };
+        assert!(sources.is_empty());
     }
 
     #[test]

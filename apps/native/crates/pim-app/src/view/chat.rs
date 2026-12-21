@@ -8,11 +8,9 @@
 //!   (~30% opacity) adjacent sibling peeking at the side margin.
 //! - Replying to an earlier turn dims the others while the composer targets it.
 
-use std::collections::HashMap;
-
 use pim_client::model::Approval;
-use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, markdown_image_urls, reply_items, ui_block_ids};
-use rune::{Color, El, Image as RuneImage, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
+use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
+use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage};
 
 use crate::images::{Slot, fit, inline_key};
@@ -625,6 +623,20 @@ pub(super) fn render_assistant_blocks(
                 t,
                 style,
             ),
+            Block::Image(source) => {
+                let key = match source {
+                    ImageSource::Url(url) => url.clone(),
+                    ImageSource::Inline { .. } => inline_key(&format!("{node_id}-blk"), n),
+                };
+                image_el(
+                    s,
+                    &key,
+                    format!("{key_prefix}assistant-block-image-{node_id}-{n}"),
+                    content_max_w,
+                    image_max_h,
+                    t,
+                )
+            }
             Block::Fence { kind: FenceKind::Ui, source, open, .. } => {
                 let block_id = ids.next().unwrap_or_default();
                 ui_block(s, &ui_key(node_id, &block_id), source, *open, t, k, layer)
@@ -745,46 +757,214 @@ pub(super) fn markdown_el(s: &Pim, src: &str, key: String, streaming: bool, max_
     markdown_plain_el(s, src, key, streaming, max_w, t, style)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MdPiece {
+    Markdown(String),
+    Image { alt: String, url: String },
+}
+
+/// Splits a Markdown fragment around Pim-hosted ![alt](url) images (skipping inline code spans
+/// and backslash escapes) so images always render at their exact location in the response, even
+/// inside bullet lists, numbered lists, blockquotes, links, or angle-bracketed paths with spaces.
+fn split_markdown_images(src: &str) -> Vec<MdPiece> {
+    if !src.contains("![") {
+        return vec![MdPiece::Markdown(src.to_string())];
+    }
+    let bytes = src.as_bytes();
+    let mut pieces = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Skip inline code spans (one or more backticks).
+        if bytes[i] == 0x60 {
+            let start = i;
+            while i < bytes.len() && bytes[i] == 0x60 {
+                i += 1;
+            }
+            let ticks = i - start;
+            let mut found_end = false;
+            while i < bytes.len() {
+                if bytes[i] == 0x60 {
+                    let c_start = i;
+                    while i < bytes.len() && bytes[i] == 0x60 {
+                        i += 1;
+                    }
+                    if i - c_start == ticks {
+                        found_end = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !found_end {
+                i = start + ticks;
+            }
+            continue;
+        }
+        // Skip backslash escapes.
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        // Parse ![alt](dest)
+        if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let img_start = i;
+            let alt_start = i + 2;
+            let mut j = alt_start;
+            let mut bracket_depth = 1usize;
+            while j < bytes.len() && bracket_depth > 0 {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                match bytes[j] {
+                    b'[' => bracket_depth += 1,
+                    b']' => bracket_depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if bracket_depth == 0 && j < bytes.len() && bytes[j] == b'(' {
+                let alt_end = j - 1;
+                j += 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                let parsed: Option<(&str, usize)> = if j < bytes.len() && bytes[j] == b'<' {
+                    let dst_start = j + 1;
+                    j = dst_start;
+                    while j < bytes.len() && bytes[j] != b'>' && bytes[j] != b'\n' {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if j < bytes.len() && bytes[j] == b'>' {
+                        let dst = &src[dst_start..j];
+                        let mut close = j + 1;
+                        while close < bytes.len() && bytes[close] != b')' && bytes[close] != b'\n' {
+                            close += 1;
+                        }
+                        if close < bytes.len() && bytes[close] == b')' {
+                            Some((dst, close + 1))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    let dst_start = j;
+                    let mut paren_depth = 0usize;
+                    let mut dst_end = None;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        match bytes[j] {
+                            b'(' => paren_depth += 1,
+                            b')' => {
+                                if paren_depth == 0 {
+                                    if dst_end.is_none() {
+                                        dst_end = Some(j);
+                                    }
+                                    break;
+                                }
+                                paren_depth -= 1;
+                            }
+                            b' ' | b'\t' if paren_depth == 0 => {
+                                if dst_end.is_none() {
+                                    dst_end = Some(j);
+                                }
+                            }
+                            b'\n' => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b')' {
+                        let end = dst_end.unwrap_or(j);
+                        Some((&src[dst_start..end], j + 1))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((raw_dst, img_end)) = parsed {
+                    let url = raw_dst.trim();
+                    if crate::images::api_path(url).is_some() {
+                        let before = src[seg_start..img_start].trim();
+                        if !before.trim().is_empty() {
+                            pieces.push(MdPiece::Markdown(before.to_string()));
+                        }
+                        pieces.push(MdPiece::Image {
+                            alt: src[alt_start..alt_end].trim().to_string(),
+                            url: url.to_string(),
+                        });
+                        seg_start = img_end;
+                        i = img_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if seg_start < src.len() {
+        let tail = src[seg_start..].trim_start();
+        if !tail.trim().is_empty() {
+            pieces.push(MdPiece::Markdown(tail.to_string()));
+        }
+    }
+    if pieces.is_empty() {
+        pieces.push(MdPiece::Markdown(src.to_string()));
+    }
+    pieces
+}
+
 fn markdown_plain_el(s: &Pim, src: &str, key: String, streaming: bool, max_w: f32, t: &Tokens, style: &MarkdownStyle) -> El {
-    let mut ready_images: HashMap<String, RuneImage> = HashMap::new();
-    if src.contains("![") {
-        for url in markdown_image_urls(src) {
-            if let Some(img) = s.images.rune_image(&url) {
-                ready_images.insert(url, img);
+    let pieces = split_markdown_images(src);
+    if pieces.len() == 1 {
+        if let MdPiece::Markdown(md) = &pieces[0] {
+            return render_markdown_chunk(md, key, streaming, style);
+        }
+    }
+    let img_max_w = max_w.max(200.0);
+    let img_max_h = 480.0;
+    let total = pieces.len();
+    let mut stack = col().key(format!("{key}-imgs")).w_full().min_w(0.0).gap(8.0);
+    for (idx, piece) in pieces.into_iter().enumerate() {
+        match piece {
+            MdPiece::Markdown(md) => {
+                if !md.trim().is_empty() {
+                    stack = stack.child(render_markdown_chunk(&md, format!("{key}-p{idx}"), streaming && idx + 1 == total, style));
+                }
+            }
+            MdPiece::Image { alt, url } => {
+                let caption = (!alt.is_empty()).then_some(alt);
+                stack = stack.child(image_el_captioned(
+                    s,
+                    &url,
+                    format!("md-image-{}", url.trim()),
+                    img_max_w,
+                    img_max_h,
+                    caption,
+                    t,
+                ));
             }
         }
     }
-    let border_color = t.border;
-    let img_max_w = max_w.max(200.0);
-    let img_max_h = 480.0;
+    stack
+}
+
+fn render_markdown_chunk(src: &str, key: String, streaming: bool, style: &MarkdownStyle) -> El {
     Markdown::new(src.to_string())
         .key(key)
         .streaming(streaming)
         .selectable(true)
         .missing_image(MissingImage::AltText)
-        .images(move |url| ready_images.get(url.trim()).cloned())
-        .image_frame(move |el, frame| {
-            let mut framed = if let Some([w, h]) = frame.image.size() {
-                let (dw, dh) = fit((w, h), img_max_w, img_max_h);
-                el.w(dw).h(dh).max_w(dw).pixels_fit(frame.image.pixels(), SurfaceFit::Fit)
-            } else {
-                el.max_w(img_max_w)
-            };
-            let img_key = frame.src.trim().to_string();
-            let img_alt = (!frame.alt.trim().is_empty()).then(|| frame.alt.trim().to_string());
-            framed = framed
-                .key(format!("md-image-{}", img_key))
-                .radius(12.0)
-                .continuous_corners()
-                .border(1.0, border_color)
-                .role("button")
-                .label(img_alt.clone().unwrap_or_else(|| "Inspect image".into()))
-                .help("Click to inspect image")
-                .focusable(true)
-                .hover_brightness(1.04)
-                .on_press(move |s: &mut Pim| s.open_lightbox(img_key.clone(), img_alt.clone()));
-            framed
-        })
         .on_link(|s: &mut Pim, url: &str| s.pending_open = Some(url.to_string()))
         .render(style)
 }
@@ -868,7 +1048,7 @@ pub(super) fn image_el_captioned(s: &Pim, key: &str, element_key: String, max_w:
                 .hover_brightness(1.04)
                 .on_press(move |s: &mut Pim| s.open_lightbox(lb_key.clone(), lb_cap.clone()))
         }
-        Some(Slot::Failed) => row().key(element_key).h(28.0).center_y().child(meta("Could not load this image", t.muted_foreground)),
+        Some(Slot::Failed) => row().key(format!("{element_key}-failed")).h(28.0).center_y().child(meta(caption.as_deref().filter(|c| !c.trim().is_empty()).unwrap_or("Could not load this image"), t.muted_foreground)),
         _ => row().key(element_key).w(160.0).h(96.0).radius(10.0).continuous_corners().fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
     }
 }
@@ -1107,4 +1287,39 @@ pub(super) fn strip_upload_links(body: &str) -> String {
     )
     .trim()
     .to_string()
+}
+
+#[cfg(test)]
+mod image_position_tests {
+    use super::{MdPiece, split_markdown_images};
+
+    #[test]
+    fn preserves_exact_position_of_images_between_paragraphs_and_lists() {
+        let src = "Intro text.\n\n![First](/workspace/a.png)\n\n- Bullet one\n  ![Second](</workspace/uploads/image (180).png>)\n- Bullet two\n\nClosing.";
+        let pieces = split_markdown_images(src);
+        assert_eq!(
+            pieces,
+            vec![
+                MdPiece::Markdown("Intro text.".into()),
+                MdPiece::Image { alt: "First".into(), url: "/workspace/a.png".into() },
+                MdPiece::Markdown("- Bullet one".into()),
+                MdPiece::Image { alt: "Second".into(), url: "/workspace/uploads/image (180).png".into() },
+                MdPiece::Markdown("- Bullet two\n\nClosing.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_inline_code_and_external_images() {
+        let src = "Use `![Code](/workspace/skip.png)` and ![Ext](https://example.com/x.png) then ![Real](/api/images/abc).";
+        let pieces = split_markdown_images(src);
+        assert_eq!(
+            pieces,
+            vec![
+                MdPiece::Markdown("Use `![Code](/workspace/skip.png)` and ![Ext](https://example.com/x.png) then".into()),
+                MdPiece::Image { alt: "Real".into(), url: "/api/images/abc".into() },
+                MdPiece::Markdown(".".into()),
+            ]
+        );
+    }
 }

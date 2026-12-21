@@ -84,9 +84,9 @@ fn sync_canvas_webview(s: &Pim, viewport: (f32, f32), overlay_open: bool) {
     let bezel_l = if s.sidebar_open { 0.0 } else { 8.0 };
     let stage_w = (viewport.0 - sidebar_w - bezel_l - 8.0).max(320.0);
 
-    // Canvas header is 48px + 1px hairline inside the top bezel (or collapsed top bar) and 1px card border.
-    let top_frame = if s.sidebar_open { 8.0 } else { sidebar::TOP_BAR_HEIGHT };
-    let top_inset = top_frame + 49.0;
+    // When sidebar is open, Canvas header (48px + 1px hairline) sits inside the 8px top bezel + 1px card border.
+    // When sidebar is closed, Canvas header is hoisted into collapsed_top_bar (TOP_BAR_HEIGHT), so the WebView starts at top of the inset card.
+    let top_inset = if s.sidebar_open { 8.0 + 49.0 } else { sidebar::TOP_BAR_HEIGHT + 1.0 };
     let wv_x = sidebar_w + bezel_l + 1.0;
     let wv_y = top_inset;
     let wv_w = (stage_w - 2.0).max(0.0);

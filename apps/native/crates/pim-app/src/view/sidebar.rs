@@ -62,7 +62,22 @@ pub fn collapsed_top_bar(s: &Pim, t: &Tokens, leading_inset: f32, viewport_w: f3
     let bell = unread_bell(s, t);
     let in_chat = !s.canvas_open() && matches!(s.tabs.active_tab().kind, TabKind::Chat { .. } | TabKind::NewChat { .. });
 
-    if in_chat {
+    if s.canvas_open() {
+        let bar = crate::view::canvas::canvas_header_bar(s, t, TOP_BAR_HEIGHT);
+        row()
+            .key("collapsed-top-bar")
+            .w_full()
+            .h(TOP_BAR_HEIGHT)
+            .pr(12.0)
+            .gap(6.0)
+            .center_y()
+            .fill(t.frame)
+            .window_drag()
+            .child(el().w((leading_inset - 8.0).max(6.0)).h_full().window_drag())
+            .child(expand)
+            .child(row().grow(1.0).min_w(0.0).h_full().center_y().child(bar))
+            .child(bell)
+    } else if in_chat {
         let (hdr_left, hdr_right) = crate::view::chat::chat_header_parts(s, t, (viewport_w - leading_inset - 48.0).max(320.0));
         row()
             .key("collapsed-top-bar")

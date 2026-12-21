@@ -6,22 +6,49 @@ use crate::theme::Tokens;
 use crate::view::chat;
 use crate::widgets::*;
 
-/// Full-stage Canvas inside the Arc inset card. Chat floats above it as a draggable PiP popup.
-pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _cx: &mut Cx<Pim>) -> El {
+/// Single unified Canvas header bar (tabs + file/app actions). Rendered inside the inset card when
+/// the sidebar is open, and hoisted into collapsed_top_bar when the sidebar is closed.
+pub fn canvas_header_bar(s: &Pim, t: &Tokens, bar_h: f32) -> El {
     let tabs = s.canvas_tabs.clone();
     let active = s.canvas_active.clone().unwrap_or_else(|| tabs.first().cloned().unwrap_or_default());
     let active_file = s.canvas.file.as_ref();
     let is_web = active_file.is_some_and(|f| matches!(f.kind, FileKind2::WebApp | FileKind2::Html));
     let web_url = active_file.and_then(|f| f.web_url.clone());
 
-    let mut right_actions = row().gap(4.0).center_y();
+    let mut right_actions = row().gap(6.0).center_y();
     if let Some(f) = active_file {
-        if f.kind == FileKind2::Html {
+        if f.dirty() {
+            right_actions = right_actions.child(dot(6.0, t.primary));
+        }
+        if f.kind == FileKind2::OpenUi {
+            right_actions = right_actions.child(ghost("canvas-mode", if f.editing { "Preview" } else { "Source" }, t, |s| {
+                let Some(f) = s.canvas.file.as_mut() else { return };
+                f.editing = !f.editing;
+                if !f.editing {
+                    let (key, source) = (f.key(), f.edit.text.clone());
+                    s.ui.feed(&key, &source, true);
+                    s.ui.focus(&key);
+                }
+            }));
+        } else if f.kind == FileKind2::Html {
             right_actions = right_actions.child(ghost("canvas-mode", if f.editing { "Preview" } else { "Source" }, t, |s| {
                 if let Some(f) = s.canvas.file.as_mut() {
                     f.editing = !f.editing;
                 }
             }));
+        } else if f.kind != FileKind2::Image && f.kind != FileKind2::WebApp {
+            right_actions = right_actions.child(ghost("canvas-mode", if f.editing { "Preview" } else { "Edit" }, t, |s| {
+                if let Some(f) = s.canvas.file.as_mut() {
+                    f.editing = !f.editing;
+                }
+            }));
+        }
+        if f.dirty() {
+            right_actions = right_actions.child(
+                primary("canvas-save", if f.saving { "Saving…" } else { "Save" }, t, !f.saving, |s| s.save_file())
+                    .h(28.0)
+                    .px(12.0),
+            );
         }
     }
     if is_web {
@@ -35,7 +62,7 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _c
     }
     right_actions = right_actions.child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()));
 
-    let bar_inner = if tabs.len() > 1 {
+    if tabs.len() > 1 {
         let mut inner = row().gap(2.0).h_full().center_y();
         for tab in &tabs {
             let is_active = tab == &active;
@@ -43,7 +70,7 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _c
             let close_path = tab.clone();
             let select_path = tab.clone();
             let tab_row = row()
-                .h(42.0)
+                .h((bar_h - 6.0).max(28.0))
                 .px(10.0)
                 .gap(6.0)
                 .center_y()
@@ -52,7 +79,7 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _c
                 } else {
                     t.muted_foreground
                 }))
-       .child(
+                .child(
                     row()
                         .key(format!("close-{}", tab))
                         .size(16.0, 16.0)
@@ -67,7 +94,8 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _c
             inner = inner.child(
                 col()
                     .key(format!("canvas-tab-{}", tab))
-                    .h(48.0)
+                    .h(bar_h)
+                    .justify_end()
                     .child(tab_row)
                     .child(indicator)
                     .role("button")
@@ -76,14 +104,24 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _c
                     .on_press(move |s: &mut Pim| s.select_canvas_tab(&select_path)),
             );
         }
-        row().key("canvas-tab-bar").w_full().h(48.0).px(8.0).gap(8.0).center_y().child(inner).child(spacer()).child(right_actions)
+        row()
+            .key("canvas-tab-bar")
+            .w_full()
+            .h(bar_h)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .window_drag()
+            .child(inner)
+            .child(spacer())
+            .child(right_actions)
     } else if let Some(tab) = tabs.first() {
         let name = tab_display_name(s, tab);
         row()
             .key("canvas-tab-single")
             .w_full()
-            .h(48.0)
-            .px(16.0)
+            .h(bar_h)
+            .px(14.0)
             .gap(8.0)
             .center_y()
             .window_drag()
@@ -101,28 +139,43 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _c
         row()
             .key("canvas-tab-single")
             .w_full()
-            .h(48.0)
-            .px(16.0)
+            .h(bar_h)
+            .px(14.0)
             .center_y()
             .window_drag()
             .child(text(single_name).font(font(14.0, 600.0)).color(t.foreground))
             .child(spacer())
             .child(right_actions)
-    };
-    let tab_bar = col().w_full().child(bar_inner).child(hairline_h(t));
+    }
+}
+
+/// Full-stage Canvas inside the Arc inset card. Chat floats above it as a draggable PiP popup.
+pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _cx: &mut Cx<Pim>) -> El {
+    let active_file = s.canvas.file.as_ref();
+    let full_w = (pane_w - 40.0).max(280.0);
+    let prose_w = (pane_w - 48.0).clamp(260.0, 1080.0);
 
     let body = if let Some(file) = active_file {
-        file_view(s, file, (pane_w - 48.0).clamp(260.0, 1080.0), t, k, layer)
+        let content_w = if file.kind == FileKind2::OpenUi { full_w } else { prose_w };
+        file_view(s, file, content_w, t, k, layer)
     } else if let Some(key) = &s.canvas.inline_ui_key {
-        inline_openui(s, key, (pane_w - 48.0).clamp(260.0, 1080.0), t, k, layer)
+        inline_openui(s, key, full_w, t, k, layer)
     } else {
         col().w_full().grow(1.0).center().child(meta("No file open", t.muted_foreground))
     };
 
-    col().key("canvas").w_full().grow(1.0).min_h(0.0).child(tab_bar).child(body)
+    let mut root = col().key("canvas").w_full().grow(1.0).min_h(0.0);
+    if s.sidebar_open {
+        let tab_bar = col().w_full().child(canvas_header_bar(s, t, 48.0)).child(hairline_h(t));
+        root = root.child(tab_bar);
+    }
+    root.child(body)
 }
 
 fn tab_display_name(s: &Pim, tab: &str) -> String {
+    if let Some(title) = s.canvas_titles.get(tab) {
+        return title.clone();
+    }
     if let Some(f) = s.canvas.file.as_ref() {
         if f.path == tab {
             if let Some(title) = &f.title {
@@ -133,7 +186,7 @@ fn tab_display_name(s: &Pim, tab: &str) -> String {
     tab.rsplit('/').next().unwrap_or(tab).to_string()
 }
 
-fn file_view(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+fn file_view(s: &Pim, file: &OpenFile, content_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     if file.loading {
         return col().w_full().grow(1.0).center().child(meta("Loading…", t.muted_foreground));
     }
@@ -141,36 +194,14 @@ fn file_view(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &
         return web_app_host(file, t);
     }
 
-    let mut header = row().w_full().h(34.0).px(16.0).gap(8.0).center_y();
-    let name = file.title.as_deref().unwrap_or_else(|| file.path.rsplit('/').next().unwrap_or("File"));
-    header = header.child(text(name.to_string()).font(t.meta_font(500.0)).color(t.foreground));
-    if file.dirty() {
-        header = header.child(dot(6.0, t.primary));
-    }
-    header = header.child(spacer());
-    if file.kind == FileKind2::OpenUi {
-        header = header.child(ghost("canvas-mode", if file.editing { "Preview" } else { "Source" }, t, |s| {
-            let Some(f) = s.canvas.file.as_mut() else { return };
-            f.editing = !f.editing;
-            if !f.editing {
-                let (key, source) = (f.key(), f.edit.text.clone());
-                s.ui.feed(&key, &source, true);
-                s.ui.focus(&key);
-            }
-        }));
-    } else if file.kind != FileKind2::Image && file.kind != FileKind2::Html {
-        header = header.child(ghost("canvas-mode", if file.editing { "Preview" } else { "Edit" }, t, |s| {
-            if let Some(f) = s.canvas.file.as_mut() {
-                f.editing = !f.editing;
-            }
-        }));
-    }
-    if file.dirty() {
-        header = header.child(primary("canvas-save", if file.saving { "Saving…" } else { "Save" }, t, !file.saving, |s| s.save_file()).h(28.0).px(14.0));
-    }
-    let mut body = col().w_full().max_w(max_w).px(16.0).py(16.0).gap(12.0);
+    let is_openui = file.kind == FileKind2::OpenUi && !file.editing;
+    let mut body = if is_openui {
+        col().w_full().px(20.0).py(16.0).gap(12.0)
+    } else {
+        col().w_full().max_w(content_w).px(16.0).py(16.0).gap(12.0)
+    };
     if let Some(error) = &file.error {
-        body = body.child(text(error.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap());
+ body = body.child(text(error.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap());
     }
     let editing = file.editing;
     body = body.child(if editing {
@@ -185,21 +216,26 @@ fn file_view(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &
     } else {
         match file.kind {
             FileKind2::Markdown => {
-                chat::markdown_el(s, &file.edit.text, "canvas-markdown".to_string(), false, (max_w - 32.0).max(200.0), t, &chat::markdown_style(t, k))
+                chat::markdown_el(s, &file.edit.text, "canvas-markdown".to_string(), false, (content_w - 32.0).max(200.0), t, &chat::markdown_style(t, k))
             }
-            FileKind2::OpenUi => openui(s, file, max_w, t, k, layer),
-            FileKind2::Image => chat::image_el(s, &file.path, "canvas-image".to_string(), max_w, 640.0, t),
+            FileKind2::OpenUi => openui(s, file, content_w, t, k, layer),
+            FileKind2::Image => chat::image_el(s, &file.path, "canvas-image".to_string(), content_w, 640.0, t),
             FileKind2::Text | FileKind2::Html | FileKind2::WebApp => {
                 text(file.edit.text.clone()).font(font(14.0, 400.0).mono()).color(t.foreground).wrap().selectable(true)
             }
         }
     });
+    let inner = if is_openui {
+        body
+    } else {
+        row().w_full().justify_center().child(body)
+    };
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(col().w_full().child(header).child(hairline_h(t)).child(row().w_full().justify_center().child(body)))
+        .child(inner)
 }
 
 /// Placeholder surface underneath the native macOS WKWebView (also shown in headless snapshots or on errors).
@@ -220,26 +256,26 @@ fn web_app_host(file: &OpenFile, t: &Tokens) -> El {
     col().key("canvas-webapp").w_full().grow(1.0).min_h(0.0).center().child(inner)
 }
 
-fn inline_openui(s: &Pim, key: &str, max_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+fn inline_openui(s: &Pim, key: &str, content_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.ui.is_live(key) && s.ui.has(key) {
         let controller = &s.ui.live_ref().controller;
         if controller.tree().is_none() {
             return col().key("canvas-openui").w_full().grow(1.0).center().child(meta("Loading…", t.muted_foreground));
         }
         let _ = layer;
-        let view = crate::pim_openui::render(s, max_w, t, k);
+        let view = crate::pim_openui::render(s, content_w, t, k);
         return col()
             .key("canvas-openui")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false })
-            .child(row().w_full().justify_center().child(col().w_full().max_w(max_w).px(20.0).py(20.0).child(view)));
+            .child(col().w_full().px(20.0).py(16.0).child(view));
     }
     col().w_full().grow(1.0).center().child(meta("Interactive view unavailable", t.muted_foreground))
 }
 
-fn openui(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+fn openui(s: &Pim, file: &OpenFile, content_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     let key = file.key();
     if s.ui.is_live(&key) && s.ui.has(&key) {
         let controller = &s.ui.live_ref().controller;
@@ -251,7 +287,7 @@ fn openui(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &mut
             return col().key("canvas-openui").w_full().gap(8.0).child(text(detail).font(t.meta_font(400.0)).color(t.muted_foreground).wrap());
         }
         let _ = layer;
-        let view = crate::pim_openui::render(s, max_w, t, k);
+        let view = crate::pim_openui::render(s, content_w, t, k);
         return col().key("canvas-openui").w_full().child(view);
     }
     let owned = key.clone();

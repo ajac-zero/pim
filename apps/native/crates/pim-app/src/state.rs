@@ -340,6 +340,7 @@ pub struct Pim {
     /// Files open in the Canvas, and the one showing.
     pub canvas_tabs: Vec<String>,
     pub canvas_active: Option<String>,
+    pub canvas_titles: HashMap<String, String>,
 }
 
 impl HostState for Pim {
@@ -439,6 +440,7 @@ impl Pim {
             canvas_expanded: false,
             canvas_tabs: Vec::new(),
             canvas_active: None,
+            canvas_titles: HashMap::new(),
         }
     }
 
@@ -1687,6 +1689,9 @@ impl Pim {
             move |s, app, tx| {
                 let server = s.conn.as_ref().map(|c| c.client.credentials().server.clone());
                 let title = app.get("title").and_then(|v| v.as_str()).map(str::to_string);
+                if let Some(t) = title.as_ref() {
+                    s.canvas_titles.insert(target_ok.clone(), t.clone());
+                }
                 let asset_base = app.get("assetBase").and_then(|v| v.as_str());
                 let entry = app.get("entry").and_then(|v| v.as_str()).unwrap_or("index.html");
                 if let (Some(server), Some(base)) = (server, asset_base) {
@@ -2000,6 +2005,9 @@ impl Pim {
                                         let entry = app.get("entry").and_then(|v| v.as_str()).unwrap_or("index.html");
                                         if let (Some(server), Some(base)) = (server, asset_base) {
                                             let full_url = server.join(&format!("{base}{entry}"));
+                                            if let Some(t) = app.get("title").and_then(|v| v.as_str()) {
+                                                s.canvas_titles.insert(target_path.clone(), t.to_string());
+                                            }
                                             if let Some(f) = s.canvas.file.as_mut().filter(|f| f.path == target_path) {
                                                 f.web_url = Some(full_url);
                                                 if let Some(t) = app.get("title").and_then(|v| v.as_str()) {

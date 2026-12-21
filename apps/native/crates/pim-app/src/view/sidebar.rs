@@ -227,7 +227,7 @@ fn favorites_row(s: &Pim, t: &Tokens) -> El {
         .w_full()
         .gap(6.0)
         .child(fav_tile("hd-files", LucideIcon::Folder, "Files", page == Some(PageKind::Files), None, t, |s| s.open_page(PageKind::Files)))
-        .child(fav_tile("hd-apps", LucideIcon::Sparkles, "Apps", page == Some(PageKind::Apps), None, t, |s| s.open_page(PageKind::Apps)))
+        .child(fav_tile("hd-apps", LucideIcon::LayoutGrid, "Apps", page == Some(PageKind::Apps), None, t, |s| s.open_page(PageKind::Apps)))
         .child(fav_tile("hd-schedule", LucideIcon::Clock, "Schedule", page == Some(PageKind::Triggers), None, t, |s| s.open_page(PageKind::Triggers)))
         .child(fav_tile(
             "hd-computers",

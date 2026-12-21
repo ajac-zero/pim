@@ -263,7 +263,7 @@ pub fn page_icon(page: PageKind) -> LucideIcon {
     match page {
         PageKind::Agents => LucideIcon::Bot,
         PageKind::Files => LucideIcon::Folder,
-        PageKind::Apps => LucideIcon::Sparkles,
+        PageKind::Apps => LucideIcon::LayoutGrid,
         PageKind::Coding => LucideIcon::Code2,
         PageKind::Outpost => LucideIcon::Monitor,
         PageKind::Approvals => LucideIcon::ShieldCheck,

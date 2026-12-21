@@ -16,13 +16,8 @@ pub fn apps(s: &Pim, t: &Tokens) -> El {
         .gap(12.0)
         .center_y()
         .window_drag()
-        .child(icon_el(LucideIcon::Sparkles, 18.0, t.primary))
-        .child(
-            col()
-                .gap(2.0)
-                .child(text("Apps".to_string()).font(font(16.0, 600.0)).color(t.foreground))
-                .child(meta("OpenUI apps built by your agents — launch standalone or start a fresh chat", t.muted_foreground)),
-        )
+        .child(icon_el(LucideIcon::LayoutGrid, 17.0, t.foreground))
+        .child(text("Apps".to_string()).font(font(16.0, 600.0)).color(t.foreground))
         .child(spacer())
         .child(ghost("apps-refresh", "Refresh", t, |s| s.refresh_apps()));
 
@@ -111,8 +106,7 @@ fn app_card(s: &Pim, path: &str, filename: &str, app_meta: &OpenUiMeta, t: &Toke
 
     let open_p = path.to_string();
     let open_p2 = path.to_string();
-    let chat_p = path.to_string();
-    let chat_label = format!("New chat · {author_name}");
+
 
     col()
         .key(format!("app-card-{path}"))
@@ -144,22 +138,7 @@ fn app_card(s: &Pim, path: &str, filename: &str, app_meta: &OpenUiMeta, t: &Toke
                 .child(agent_avatar(s, author, &author_name, 20.0, t))
                 .child(meta(&author_name, t.muted_foreground))
                 .child(spacer())
-                .child(
-                    row()
-                        .key(format!("app-chat-{path}"))
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(8.0)
-                        .gap(5.0)
-                        .center_y()
-                        .fill(t.background)
-                        .border(1.0, t.border)
-                        .role("button")
-                        .label(chat_label.clone())
-                        .on_press(move |s: &mut Pim| s.start_new_chat_for_app(&chat_p))
-                        .child(icon_el(LucideIcon::Plus, 12.0, t.foreground))
-                        .child(text("New Chat".to_string()).font(t.meta_font(500.0)).color(t.foreground)),
-                )
+
                 .child(
                     row()
                         .key(format!("app-open-{path}"))

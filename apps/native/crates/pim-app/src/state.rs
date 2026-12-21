@@ -361,6 +361,10 @@ pub struct Pim {
     pub standalone_canvas: bool,
     /// Continuous 0..1 rotation phase for the native loading spinner.
     pub spin_phase: f32,
+    /// Max transcript turns rendered per frame (expands via Show earlier).
+    pub transcript_window: usize,
+    /// Max sidebar chat rows rendered per frame (expands via Show more).
+    pub sidebar_limit: usize,
 }
 
 impl HostState for Pim {
@@ -466,6 +470,8 @@ impl Pim {
             apps_meta: HashMap::new(),
             standalone_canvas: false,
             spin_phase: 0.0,
+            transcript_window: 24,
+            sidebar_limit: 36,
         }
     }
 
@@ -1063,6 +1069,7 @@ impl Pim {
 
     pub fn open_chat(&mut self, id: &str) {
         self.standalone_canvas = false;
+        self.transcript_window = 24;
         self.tabs.open_chat(id);
         self.sync_active_tab();
     }

@@ -279,7 +279,23 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
                 None,
             ));
         }
-        for node in path {
+        let win = s.transcript_window.max(12);
+        let hidden = path.len().saturating_sub(win);
+        if hidden > 0 {
+            column = column.child(centered_row(
+                center_w,
+                pad_x,
+                None,
+                row().w_full().justify_center().pb(8.0).child(pill(
+                    "transcript-load-earlier",
+                    &format!("Show earlier messages ({hidden} more)"),
+                    t,
+                    |s| s.transcript_window = s.transcript_window.saturating_add(24),
+                )),
+                None,
+            ));
+        }
+        for node in path.into_iter().skip(hidden) {
             let dimmed_by_reply = target_id.is_some_and(|tid| tid != node.id);
             let is_reply_target = target_id == Some(node.id.as_str());
             column = column.child(tree_node_el(s, tree, node, is_reply_target, dimmed_by_reply, center_w, pad_x, content_max_w, peek_w, t, k, &style, layer));
@@ -659,9 +675,11 @@ pub fn markdown_style(t: &Tokens, k: &Kit) -> MarkdownStyle {
 
 pub(super) fn markdown_el(s: &Pim, src: &str, key: String, streaming: bool, max_w: f32, t: &Tokens, style: &MarkdownStyle) -> El {
     let mut ready_images: HashMap<String, RuneImage> = HashMap::new();
-    for url in markdown_image_urls(src) {
-        if let Some(img) = s.images.rune_image(&url) {
-            ready_images.insert(url, img);
+    if src.contains("![") {
+        for url in markdown_image_urls(src) {
+            if let Some(img) = s.images.rune_image(&url) {
+                ready_images.insert(url, img);
+            }
         }
     }
     let border_color = t.border;

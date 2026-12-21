@@ -337,6 +337,10 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
         .filter(|c| !c.done || active_chat.as_deref() == Some(c.id.as_str()))
         .collect();
     sessions.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+    let total_sessions = sessions.len();
+    let limit = s.sidebar_limit.max(12);
+    let remaining_sessions = total_sessions.saturating_sub(limit);
+    sessions.truncate(limit);
 
     let now = s.now();
     let mut today = Vec::new();
@@ -372,6 +376,23 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
             sec = sec.child(chat_row(s, sess, is_active, false, t));
         }
         list = list.child(sec);
+    }
+    if remaining_sessions > 0 {
+        list = list.child(
+            row()
+                .key("sidebar-show-more")
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .radius(8.0)
+                .center()
+                .role("button")
+                .label("Show more chats")
+                .focusable(true)
+                .hover_fill(t.frame_tile_hover)
+                .child(text(format!("Show more ({remaining_sessions})")).font(font(11.5, 500.0)).color(t.muted_foreground))
+                .on_press(|s: &mut Pim| s.sidebar_limit = s.sidebar_limit.saturating_add(36)),
+        );
     }
 
     col()

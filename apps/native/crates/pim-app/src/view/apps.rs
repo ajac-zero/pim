@@ -24,9 +24,9 @@ pub fn apps(s: &Pim, t: &Tokens) -> El {
                 .child(meta("OpenUI apps built by your agents — launch standalone or start a fresh chat", t.muted_foreground)),
         )
         .child(spacer())
-        .child(ghost("apps-refresh", "Refresh", t, |s| s.load_apps()));
+        .child(ghost("apps-refresh", "Refresh", t, |s| s.refresh_apps()));
 
-    let entries: Vec<_> = s
+    let mut entries: Vec<_> = s
         .apps_entries
         .data
         .as_deref()
@@ -35,6 +35,7 @@ pub fn apps(s: &Pim, t: &Tokens) -> El {
         .filter(|e| e.name.ends_with(".openui"))
         .cloned()
         .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
 
     let content = if s.apps_entries.loading && entries.is_empty() {
         col().w_full().py(48.0).center().child(meta("Loading apps…", t.muted_foreground))
@@ -100,8 +101,9 @@ fn app_card(s: &Pim, path: &str, filename: &str, app_meta: &OpenUiMeta, t: &Toke
                 .key(format!("app-card-banner-{path}"))
                 .w_full()
                 .h(92.0)
-                .radius(10.0),
-            _ => row().w_full().h(92.0).radius(10.0).fill(accent.alpha(0.14)),
+                .radius(10.0)
+                .continuous_corners(),
+            _ => row().key(format!("app-card-banner-{path}")).w_full().h(92.0).radius(10.0).continuous_corners().fill(accent.alpha(0.14)),
         }
     } else {
         row().w_full().h(10.0).radius(6.0).fill(accent.alpha(0.55))

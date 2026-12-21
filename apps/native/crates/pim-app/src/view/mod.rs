@@ -137,10 +137,20 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
     let bezel_l = if s.sidebar_open { 0.0 } else { 8.0 };
     let stage_w = (viewport.0 - sidebar_w - bezel_l - 8.0).max(320.0);
 
-    let stage_content = if s.canvas_open() {
-        inset_card(t, canvas::canvas(s, t, k, stage_w, layer, cx))
+    let stage_key = if s.canvas_open() {
+        format!("stage-canvas-{}", s.canvas_active.as_deref().unwrap_or("none"))
     } else {
-        inset_card(t, main_pane(s, t, k, (stage_w, viewport.1), layer))
+        match &s.tabs.active_tab().kind {
+            TabKind::NewTab => "stage-new-tab".to_string(),
+            TabKind::NewChat { .. } => "stage-new-chat".to_string(),
+            TabKind::Chat { chat_id } => format!("stage-chat-{chat_id}"),
+            TabKind::Page(p) => format!("stage-page-{}", p.slug()),
+        }
+    };
+    let stage_content = if s.canvas_open() {
+        inset_card(t, &stage_key, canvas::canvas(s, t, k, stage_w, layer, cx))
+    } else {
+        inset_card(t, &stage_key, main_pane(s, t, k, (stage_w, viewport.1), layer))
     };
 
     let stage = col()
@@ -184,8 +194,9 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
     frame
 }
 
-fn inset_card(t: &Tokens, child: El) -> El {
+fn inset_card(t: &Tokens, key: &str, child: El) -> El {
     col()
+        .key(key.to_string())
         .w_full()
         .h_full()
         .min_h(0.0)

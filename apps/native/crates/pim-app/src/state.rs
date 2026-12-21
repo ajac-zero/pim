@@ -1070,6 +1070,8 @@ impl Pim {
     pub fn open_page(&mut self, page: PageKind) {
         self.standalone_canvas = false;
         self.tabs.open_page(page);
+        self.tabs.active_tab_mut().canvas_open = false;
+        crate::webview::hide(true);
         self.sync_active_tab();
     }
 
@@ -2014,7 +2016,9 @@ impl Pim {
                     self.ui.feed(&key, &c.text, true);
                 }
                 self.ui.focus(&key);
+                self.watch_file(path);
             }
+            return;
         } else {
             self.canvas.file = Some(OpenFile {
                 path: path.to_string(),
@@ -2209,6 +2213,13 @@ impl Pim {
     }
 
     pub fn load_apps(&mut self) {
+        if self.apps_entries.data.is_some() {
+            return;
+        }
+        self.refresh_apps();
+    }
+
+    pub fn refresh_apps(&mut self) {
         self.apps_entries.loading = true;
         self.run_with(
             |c| c.list_files("/workspace/apps"),

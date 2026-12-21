@@ -580,10 +580,19 @@ pub(super) fn markdown_el(s: &Pim, src: &str, key: String, streaming: bool, max_
             } else {
                 el.max_w(img_max_w)
             };
-            framed = framed.key(format!("md-image-{}", frame.src.trim())).radius(12.0).continuous_corners().border(1.0, border_color);
-            if let Some(ws_path) = crate::images::canonical_workspace_path(frame.src) {
-                framed = framed.focusable(true).on_press(move |s: &mut Pim| s.open_file(&ws_path));
-            }
+            let img_key = frame.src.trim().to_string();
+            let img_alt = (!frame.alt.trim().is_empty()).then(|| frame.alt.trim().to_string());
+            framed = framed
+                .key(format!("md-image-{}", img_key))
+                .radius(12.0)
+                .continuous_corners()
+                .border(1.0, border_color)
+                .role("button")
+                .label(img_alt.clone().unwrap_or_else(|| "Inspect image".into()))
+                .help("Click to inspect image")
+                .focusable(true)
+                .hover_brightness(1.04)
+                .on_press(move |s: &mut Pim| s.open_lightbox(img_key.clone(), img_alt.clone()));
             framed
         })
         .on_link(|s: &mut Pim, url: &str| s.pending_open = Some(url.to_string()))
@@ -659,14 +668,28 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
 }
 
 pub(super) fn image_el(s: &Pim, key: &str, element_key: String, max_w: f32, max_h: f32, t: &Tokens) -> El {
+    image_el_captioned(s, key, element_key, max_w, max_h, None, t)
+}
+
+pub(super) fn image_el_captioned(s: &Pim, key: &str, element_key: String, max_w: f32, max_h: f32, caption: Option<String>, t: &Tokens) -> El {
     match s.images.get(key.trim()) {
         Some(Slot::Ready { pixels, size, .. }) => {
             let (w, h) = fit(*size, max_w, max_h);
-            let mut pic = el().key(element_key).w(w).h(h).radius(10.0).continuous_corners().border(1.0, t.border).pixels_fit(pixels, SurfaceFit::Fit);
-            if let Some(ws_path) = crate::images::canonical_workspace_path(key) {
-                pic = pic.role("image").focusable(true).on_press(move |s: &mut Pim| s.open_file(&ws_path));
-            }
-            pic
+            let lb_key = key.trim().to_string();
+            let lb_cap = caption.filter(|c| !c.trim().is_empty());
+            el().key(element_key)
+                .w(w)
+                .h(h)
+                .radius(10.0)
+                .continuous_corners()
+                .border(1.0, t.border)
+                .pixels_fit(pixels, SurfaceFit::Fit)
+                .role("button")
+                .label(lb_cap.clone().unwrap_or_else(|| "Inspect image".into()))
+                .help("Click to inspect image")
+                .focusable(true)
+                .hover_brightness(1.04)
+                .on_press(move |s: &mut Pim| s.open_lightbox(lb_key.clone(), lb_cap.clone()))
         }
         Some(Slot::Failed) => row().key(element_key).h(28.0).center_y().child(meta("Could not load this image", t.muted_foreground)),
         _ => row().key(element_key).w(160.0).h(96.0).radius(10.0).continuous_corners().fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
@@ -680,8 +703,9 @@ fn gallery(s: &Pim, source: &str, open: bool, n: usize, max_w: f32, t: &Tokens) 
     let mut list = col().key(format!("gallery-{n}")).w_full().gap(12.0);
     for (i, item) in items.iter().enumerate() {
         let mut tile = col().key(format!("gallery-item-{n}-{i}")).w_full().gap(6.0);
+        let cap = item.caption.as_ref().or(item.title.as_ref()).filter(|c| !c.trim().is_empty()).cloned();
         if let Some(image) = &item.image {
-            tile = tile.child(image_el(s, image, format!("gallery-image-{n}-{i}"), max_w, 420.0, t));
+            tile = tile.child(image_el_captioned(s, image, format!("gallery-image-{n}-{i}"), max_w, 420.0, cap.clone(), t));
         }
         if let Some(caption) = item.caption.as_ref().or(item.title.as_ref()).filter(|c| !c.trim().is_empty()) {
             tile = tile.child(meta(caption, t.muted_foreground).wrap().key(format!("gallery-caption-{n}-{i}")));
@@ -722,7 +746,7 @@ fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, max_w: f3
         let mut card =
             col().key(format!("card-{n}-{i}")).w_full().px(14.0).py(12.0).radius(16.0).continuous_corners().gap(6.0).fill(t.surface).border(1.0, t.border);
         if let Some(image) = &item.image {
-            card = card.child(image_el(s, image, format!("card-image-{n}-{i}"), (max_w - 28.0).min(480.0), 340.0, t));
+            card = card.child(image_el_captioned(s, image, format!("card-image-{n}-{i}"), (max_w - 28.0).min(480.0), 340.0, title.clone(), t));
         }
         let heading = title.clone().or_else(|| item.url.clone()).or_else(|| item.image.clone()).unwrap_or_default();
         if !heading.is_empty() {

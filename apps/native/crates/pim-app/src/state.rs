@@ -39,6 +39,13 @@ pub enum Phase {
 }
 
 /// Which header / chat-bar popover is currently open (at most one at a time).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageLightbox {
+    pub key: String,
+    pub caption: Option<String>,
+    pub zoom: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Popover {
     /// The header's Computers button: this computer's Outpost, remote Outposts and connected apps.
@@ -326,6 +333,8 @@ pub struct Pim {
     pub new_tab: NewTabPrompt,
     /// Whether the left Arc sidebar is expanded.
     pub sidebar_open: bool,
+    /// Full-window image inspector overlay opened by clicking any inline chat image.
+    pub lightbox: Option<ImageLightbox>,
     /// Whether the Canvas card is expanded to full width (hiding the chat split).
     pub canvas_expanded: bool,
     /// Files open in the Canvas, and the one showing.
@@ -426,6 +435,7 @@ impl Pim {
             detach_spawner: default_detach_spawner(),
             new_tab: NewTabPrompt::new(),
             sidebar_open: true,
+            lightbox: None,
             canvas_expanded: false,
             canvas_tabs: Vec::new(),
             canvas_active: None,
@@ -1709,6 +1719,54 @@ impl Pim {
             self.prefs.pinned_chats.push(id.to_string());
         }
         self.save_prefs();
+    }
+
+    pub fn open_lightbox(&mut self, key: impl Into<String>, caption: Option<String>) {
+        self.close_popover();
+        self.menu = None;
+        self.lightbox = Some(ImageLightbox {
+            key: key.into(),
+            caption: caption.filter(|c| !c.trim().is_empty()),
+            zoom: 1.0,
+        });
+    }
+
+    pub fn close_lightbox(&mut self) {
+        self.lightbox = None;
+    }
+
+    pub fn lightbox_zoom_in(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = match lb.zoom {
+                z if z < 1.49 => 1.5,
+                z if z < 1.99 => 2.0,
+                z if z < 2.99 => 3.0,
+                _ => 4.0,
+            };
+        }
+    }
+
+    pub fn lightbox_zoom_out(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = match lb.zoom {
+                z if z > 3.01 => 3.0,
+                z if z > 2.01 => 2.0,
+                z if z > 1.51 => 1.5,
+                _ => 1.0,
+            };
+        }
+    }
+
+    pub fn lightbox_reset_zoom(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = 1.0;
+        }
+    }
+
+    pub fn lightbox_toggle_zoom(&mut self) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.zoom = if lb.zoom > 1.01 { 1.0 } else { 2.0 };
+        }
     }
 
     pub fn toggle_canvas_expanded(&mut self) {

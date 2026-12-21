@@ -445,6 +445,24 @@ pub const SCENES: &[Scene] = &[
     }),
     ("canvas-notes", canvas_notes),
     ("canvas-openui", canvas_openui),
+    ("lightbox", |s| {
+        open_chat(s, false);
+        let (w, h) = (640u32, 400u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let fx = x as f32 / w as f32;
+                let fy = y as f32 / h as f32;
+                rgba[i] = (32.0 + 180.0 * fx) as u8;
+                rgba[i + 1] = (48.0 + 140.0 * (1.0 - fy)) as u8;
+                rgba[i + 2] = (92.0 + 150.0 * fy) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        s.images.insert_rgba("/workspace/renders/preview-render.png".into(), w, h, rgba);
+        s.open_lightbox("/workspace/renders/preview-render.png", Some("Preview Render · 3D Asset Study".into()));
+    }),
     ("approvals", |s| {
         open_chat(s, false);
         s.approvals = crate::hub::loaded(approvals());

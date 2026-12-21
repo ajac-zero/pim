@@ -898,8 +898,19 @@ fn markdown_pictures_resolve_workspace_addresses_decode_off_the_ui_thread_and_op
     assert!(h.has("assistant-image-m4-0") && !h.has("assistant-image-m4-1"));
     assert_eq!(size_of(&h, "assistant-image-m4-0"), (20.0, 10.0));
 
-    // A workspace picture opens in the canvas when pressed.
+    // Any inline chat image opens in the zoomable Lightbox inspector when pressed.
+    h.click("assistant-image-m4-0");
+    assert!(h.has("lightbox-overlay") && h.has("lightbox-image"), "non-workspace inline images open the lightbox");
+    h.click("lightbox-zoom-in");
+    assert!((h.rt.state.lightbox.as_ref().unwrap().zoom - 1.5).abs() < 0.01);
+    h.press(Key::Escape);
+    assert!(!h.has("lightbox-overlay"), "Escape dismisses the lightbox");
+
+    // A workspace picture opens in the lightbox too, with a Canvas button to open it in Canvas.
     h.click("md-image-/workspace/.pim/captures/shot.png");
+    assert!(h.has("lightbox-overlay") && h.has("lightbox-open-canvas"));
+    h.click("lightbox-open-canvas");
+    assert!(!h.has("lightbox-overlay"));
     assert!(h.rt.state.canvas_open());
     assert_eq!(h.rt.state.canvas.file.as_ref().map(|f| f.path.as_str()), Some("/workspace/.pim/captures/shot.png"));
     h.frames(3);

@@ -78,7 +78,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
     }
 
     let md_style = markdown_style(t, k);
-    let content_max_w = (w - 28.0 - 26.0).max(160.0);
+    let content_max_w = (w - 28.0).max(160.0);
     let user_max_w = (w - 64.0).max(180.0);
 
     let mut messages = col().w_full().px(14.0).py(12.0).gap(12.0);
@@ -149,14 +149,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
                         &md_style,
                         layer,
                     );
-                    messages = messages.child(
-                        row()
-                            .w_full()
-                            .items_start()
-                            .gap(7.0)
-                            .child(col().pt(2.0).child(agent_avatar(s, agent, &agent_name, 18.0, t)))
-                            .child(rendered),
-                    );
+                    messages = messages.child(rendered.w_full());
                 }
                 NodeKind::Compaction { summary, .. } => {
                     shown += 1;

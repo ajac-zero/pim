@@ -240,7 +240,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
     let max_w = if compact_width { 620.0 } else { MAX_WIDTH };
     let pad_x = if compact_width { 20.0 } else { 28.0 };
     let center_w = pane_w.min(max_w);
-    let content_max_w = (center_w - pad_x * 2.0 - 40.0).max(200.0);
+    let content_max_w = (center_w - pad_x * 2.0).max(200.0);
     let side_margin = ((pane_w - center_w) * 0.5).max(0.0);
     let peek_avail = side_margin - PEEK_GAP - PEEK_OUTER;
     let peek_w = (!compact_width && peek_avail >= PEEK_MIN_W).then(|| peek_avail.min(PEEK_MAX_W));
@@ -425,12 +425,7 @@ fn render_node_body(
                 .child(el().grow(1.0).h(1.0).fill(t.border))
         }
         NodeKind::Assistant { text: whole, blocks, sources: attached_images, error, streaming, cost_usd, activity: act } => {
-            let agent = s.current_agent();
-            let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
-
-            let mut content = col().key(format!("assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(8.0).child(
-                row().h(26.0).gap(8.0).center_y().child(text(agent_name.to_string()).font(font(13.5, 600.0)).color(t.foreground)),
-            );
+            let mut content = col().key(format!("assistant-{}", node.id)).w_full().min_w(0.0).gap(8.0).hover_group();
             if let Some(act_summary) = act {
                 content = content.child(activity(s, act_summary, t, k));
             }
@@ -490,8 +485,8 @@ fn render_node_body(
                 content = content.child(actions);
             }
 
-            // Full-width unbubbled editorial assistant layout with circular agent badge on the left.
-            row().w_full().items_start().gap(12.0).hover_group().child(col().pt(2.0).child(agent_avatar(s, agent, agent_name, 28.0, t))).child(content)
+            // Full-width unbubbled editorial assistant layout (no per-message avatar clutter).
+            content
         }
     }
 }

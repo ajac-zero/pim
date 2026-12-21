@@ -1374,13 +1374,37 @@ impl Pim {
     /// Retries a specific assistant message in place on the server (linear, no UI forks).
     pub fn retry_message(&mut self, message_id: &str) {
         let Some(chat_id) = self.active_chat_id().map(str::to_string) else { return };
-        let parent_user_id = self.trees.get(&chat_id).and_then(|t| t.nodes.get(message_id)).and_then(|n| n.parent_id.clone());
-        if let Some(user_id) = parent_user_id {
+        let target_user_id = self.trees.get(&chat_id).and_then(|t| t.nodes.get(message_id)).and_then(|n| match n.kind {
+            crate::tree::NodeKind::User { .. } => Some(n.id.clone()),
+            _ => n.parent_id.clone(),
+        });
+        if let Some(user_id) = target_user_id {
             let cid = chat_id.clone();
             self.run_with(move |c| c.retry_from_message(&cid, &user_id).or_else(|_| c.retry(&cid)), |_, _, _| {}, |s, e, _| s.say(e.message()));
         } else {
             self.run_with(move |c| c.retry(&chat_id), |_, _, _| {}, |s, e, _| s.say(e.message()));
         }
+    }
+
+    /// Forks the active chat at `message_id` and opens the new branched session.
+    pub fn fork_from_message(&mut self, message_id: &str) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else { return };
+        let at_id = message_id.to_string();
+        self.say("Forking chat…");
+        self.run_with(
+            move |c| c.fork_chat(&chat_id, &at_id),
+            |s, forked, _| {
+                s.say("Forked chat");
+                s.open_chat(&forked.id);
+            },
+            |s, e, _| {
+                if e.is_unauthorized() {
+                    s.fail(e);
+                } else {
+                    s.say(e.message());
+                }
+            },
+        );
     }
 
     /// Compacts the active chat linearly on the server (no UI forks).

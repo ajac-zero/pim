@@ -154,15 +154,54 @@ fn chat_header(s: &Pim, t: &Tokens, pane_w: f32) -> El {
             );
         }
         let gauge = context_usage_fraction(s);
+        let gauge_pct = (gauge * 100.0).round() as u32;
+        let bar_color = if gauge > 0.90 {
+            t.destructive
+        } else if gauge > 0.72 {
+            t.warning
+        } else {
+            t.primary
+        };
+        let bar_w = 48.0;
+        let fill_w = if gauge > 0.0 { (gauge * bar_w).clamp(3.0, bar_w) } else { 0.0 };
+        let ctx_active = s.popover == Some(Popover::Context);
+        let context_meter = row()
+            .key("tb-context")
+            .h(30.0)
+            .px(9.0)
+            .gap(7.0)
+            .radius(8.0)
+            .continuous_corners()
+            .center_y()
+            .role("button")
+            .label(format!("Context window · {gauge_pct}%"))
+            .help(format!("Context window · {gauge_pct}% (click for details)"))
+            .checked(ctx_active)
+            .focusable(true)
+            .fill(if ctx_active { t.secondary } else { Color::TRANSPARENT })
+            .border(1.0, t.border)
+            .hover_fill(t.secondary)
+            .child(
+                row()
+                    .w(bar_w)
+                    .h(5.0)
+                    .radius(2.5)
+                    .fill(t.secondary)
+                    .child(el().w(fill_w).h(5.0).radius(2.5).fill(bar_color)),
+            )
+            .child(text(format!("{gauge_pct}%")).font(font(11.5, 500.0)).color(t.muted_foreground))
+            .on_press(|s: &mut Pim| s.toggle_popover(Popover::Context));
+        let compact_btn = toolbar_icon_button(
+            "hd-compact",
+            LucideIcon::FoldVertical,
+            "Compact chat",
+            false,
+            t,
+            |s| s.compact_at(""),
+        );
         right = right
-            .child(toolbar_icon_button(
-                "tb-context",
-                LucideIcon::Gauge,
-                &format!("Context window · {}%", (gauge * 100.0).round() as u32),
-                s.popover == Some(Popover::Context),
-                t,
-                |s| s.toggle_popover(Popover::Context),
-            ))
+            .child(context_meter)
+            .child(compact_btn)
             .child(toolbar_icon_button("tb-info", LucideIcon::Info, "Session info", s.popover == Some(Popover::SessionInfo), t, |s| {
                 s.toggle_popover(Popover::SessionInfo)
             }));
@@ -406,10 +445,37 @@ fn render_node_body(
                     .gap(6.0)
                     .fill(t.bubble)
                     .border(1.0, t.card_border)
-                    .child(text(clean_body).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
+                    .child(text(clean_body.clone()).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
                 stack = stack.child(bubble);
             }
-            row().w_full().justify_end().items_end().child(stack)
+            let user_time = format_message_time(s.now_ms, node.timestamp);
+            let id_retry = node.id.clone();
+            let copied_user = clean_body.clone();
+            let mut user_meta = row().key(format!("user-actions-{}", node.id)).pt(2.0).gap(6.0).center_y();
+            let mut user_btns = row().gap(2.0).center_y().group_opacity(0.0, 1.0).child(action_chip(
+                &format!("retry-msg-{}", node.id),
+                LucideIcon::RotateCcw,
+                "Retry",
+                false,
+                t,
+                move |s| s.retry_message(&id_retry),
+            ));
+            if !copied_user.trim().is_empty() {
+                user_btns = user_btns.child(action_chip(
+                    &format!("copy-msg-{}", node.id),
+                    LucideIcon::Copy,
+                    "Copy",
+                    false,
+                    t,
+                    move |s| s.pending_copy = Some(copied_user.clone()),
+                ));
+            }
+            user_meta = user_meta.child(user_btns);
+            if !user_time.is_empty() {
+                user_meta = user_meta.child(text(user_time).font(font(11.0, 400.0)).color(t.muted_foreground.alpha(0.75)));
+            }
+            stack = stack.child(user_meta);
+            row().w_full().justify_end().items_end().hover_group().child(stack)
         }
         NodeKind::System { text: line } => row().key(format!("system-{}", node.id)).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
         NodeKind::Compaction { summary, .. } => {
@@ -446,32 +512,35 @@ fn render_node_body(
                 layer,
             );
 
-            // Per-message icon-only action row under each assistant response (fades in on response hover).
+            // Per-message footer under each assistant response: always-visible timestamp + hover actions (Retry, Fork, Copy) + cost.
             if !*streaming {
                 let _ = is_reply_target;
                 let id_retry = node.id.clone();
-                let id_compact = node.id.clone();
-                let mut actions = row()
-                    .key(format!("actions-{}", node.id))
-                    .w_full()
-                    .pt(4.0)
-                    .gap(4.0)
+                let id_fork = node.id.clone();
+                let asst_time = format_message_time(s.now_ms, node.timestamp);
+                let mut hover_btns = row()
+                    .gap(2.0)
                     .center_y()
                     .group_opacity(0.0, 1.0)
                     .child(action_chip(&format!("retry-msg-{}", node.id), LucideIcon::RotateCcw, "Retry", false, t, move |s| {
                         s.retry_message(&id_retry);
                     }))
-                    .child(action_chip(&format!("compact-msg-{}", node.id), LucideIcon::FoldVertical, "Compact", false, t, move |s| {
-                        s.compact_at(&id_compact);
+                    .child(action_chip(&format!("fork-msg-{}", node.id), LucideIcon::GitBranch, "Fork", false, t, move |s| {
+                        s.fork_from_message(&id_fork);
                     }));
                 if !whole.trim().is_empty() {
                     let copied = whole.clone();
-                    actions = actions.child(action_chip(&format!("copy-msg-{}", node.id), LucideIcon::Copy, "Copy", false, t, move |s| {
+                    hover_btns = hover_btns.child(action_chip(&format!("copy-msg-{}", node.id), LucideIcon::Copy, "Copy", false, t, move |s| {
                         s.pending_copy = Some(copied.clone());
                     }));
                 }
+                let mut footer = row().key(format!("actions-{}", node.id)).w_full().pt(4.0).gap(8.0).center_y();
+                if !asst_time.is_empty() {
+                    footer = footer.child(text(asst_time).font(font(11.0, 400.0)).color(t.muted_foreground.alpha(0.75)));
+                }
+                footer = footer.child(hover_btns);
                 if let Some(cost) = cost_usd {
-                    actions = actions.child(spacer()).child(
+                    footer = footer.child(spacer()).child(
                         row()
                             .key(format!("cost-msg-{}", node.id))
                             .h(22.0)
@@ -482,7 +551,7 @@ fn render_node_body(
                             .child(text(format_cost(*cost)).font(font(11.5, 500.0)).color(t.muted_foreground)),
                     );
                 }
-                content = content.child(actions);
+                content = content.child(footer);
             }
 
             // Full-width unbubbled editorial assistant layout (no per-message avatar clutter).

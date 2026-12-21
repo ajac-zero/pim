@@ -344,6 +344,70 @@ pub fn ahead(now_ms: i64, at_ms: i64) -> String {
 }
 
 /// User initial letter (`A`, fallback `P`).
+
+/// Compact local wall-clock timestamp for chat messages (e.g. "8:42 PM", or "Dec 19, 8:42 PM" on earlier days).
+pub fn format_message_time(now_ms: Option<i64>, at_ms: i64) -> String {
+    let now_ms = now_ms.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    });
+    if at_ms <= 0 {
+        return String::new();
+    }
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const i8,
+        }
+        unsafe extern "C" {
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let at_sec = at_ms / 1000;
+        let now_sec = now_ms / 1000;
+        let mut at_tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        let mut now_tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        unsafe {
+            if localtime_r(&at_sec, at_tm.as_mut_ptr()).is_null() {
+                return ago(now_ms, at_ms);
+            }
+            let at = at_tm.assume_init();
+            let same_day = !localtime_r(&now_sec, now_tm.as_mut_ptr()).is_null() && {
+                let now = now_tm.assume_init();
+                now.tm_year == at.tm_year && now.tm_yday == at.tm_yday
+            };
+            let (hour12, ampm) = match at.tm_hour {
+                0 => (12, "AM"),
+                1..=11 => (at.tm_hour, "AM"),
+                12 => (12, "PM"),
+                h => (h - 12, "PM"),
+            };
+            if same_day {
+                return format!("{hour12}:{:02} {ampm}", at.tm_min);
+            }
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let mon = MONTHS.get(at.tm_mon as usize).copied().unwrap_or("");
+            return format!("{mon} {}, {hour12}:{:02} {ampm}", at.tm_mday, at.tm_min);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ago(now_ms, at_ms)
+    }
+}
+
 pub fn account_initial(s: &Pim) -> String {
     s.account
         .as_ref()

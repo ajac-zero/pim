@@ -290,9 +290,12 @@ fn render_stack(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El 
     let kids = prop_children(el, "children");
     let keys = sibling_keys(key, &kids);
     let mut c = col().key(key.to_string()).w_full().gap(gap_px(el, 16.0));
+    let prev_w = ctx.max_w;
+    ctx.max_w = (ctx.max_w - 40.0).max(180.0);
     for (child, ck) in kids.into_iter().zip(keys) {
         c = c.child(render_node(child, ui, &ck, ctx));
     }
+    ctx.max_w = prev_w;
     c
 }
 
@@ -725,42 +728,108 @@ fn render_select(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
         }
     };
 
-    let mut pills = row().w_full().min_w(0.0).wrap().gap(8.0);
-    for (idx, opt) in options.iter().enumerate() {
-        let selected = opt == &cur;
-        let opt_val = opt.clone();
-        let nm = name.clone();
-        let bd = bind.clone();
-        let fm = form.clone();
-        pills = pills.child(
-            row()
-                .key(format!("{key}/opt-{idx}"))
-                .px(11.0)
-                .py(6.5)
-                .radius(9.0)
-                .fill(if selected { ctx.accent } else { ctx.t.background })
-                .border(1.0, if selected { ctx.accent } else { ctx.t.border })
-                .role("button")
-                .on_press(move |st: &mut Pim| {
-                    let v = Value::Str(opt_val.clone());
-                    if let Some(b) = &bd {
-                        st.openui().controller.write(b, v.clone());
-                    }
-                    st.openui().controller.set_field(fm.as_deref(), "Select", &nm, v);
-                })
-                .child(
-                    text(opt.clone())
-                        .font(ctx.t.meta_font(500.0))
-                        .color(if selected { ctx.accent_fg } else { ctx.t.foreground }),
-                ),
-        );
-    }
+    let long_options = options.iter().any(|o| o.chars().count() > 22);
+    let options_el = if long_options {
+        let mut list = col().w_full().min_w(0.0).gap(6.0);
+        for (idx, opt) in options.iter().enumerate() {
+            let selected = opt == &cur;
+            let opt_val = opt.clone();
+            let nm = name.clone();
+            let bd = bind.clone();
+            let fm = form.clone();
+            let radio = rune::el()
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .shrink()
+                .fill(if selected { ctx.accent_fg } else { Color::TRANSPARENT })
+                .border(1.5, if selected { ctx.accent_fg } else { ctx.t.muted_foreground.alpha(0.6) });
+            list = list.child(
+                row()
+                    .key(format!("{key}/opt-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .radius(10.0)
+                    .center_y()
+                    .fill(if selected { ctx.accent } else { ctx.t.background })
+                    .border(1.0, if selected { ctx.accent } else { ctx.t.border })
+                    .role("button")
+                    .on_press(move |st: &mut Pim| {
+                        let v = Value::Str(opt_val.clone());
+                        if let Some(b) = &bd {
+                            st.openui().controller.write(b, v.clone());
+                        }
+                        st.openui().controller.set_field(fm.as_deref(), "Select", &nm, v);
+                    })
+                    .child(radio)
+                    .child(
+                        col().grow(1.0).min_w(0.0).child(
+                            text(opt.clone())
+                                .font(ctx.t.meta_font(500.0))
+                                .color(if selected { ctx.accent_fg } else { ctx.t.foreground })
+                                .wrap(),
+                        ),
+                    ),
+            );
+        }
+        list
+    } else {
+        let avail_w = (ctx.max_w - 8.0).max(180.0);
+        let mut rows_col = col().w_full().min_w(0.0).gap(8.0);
+        let mut cur_row = row().w_full().min_w(0.0).gap(8.0);
+        let mut cur_w = 0.0f32;
+        let mut in_row = 0usize;
+        for (idx, opt) in options.iter().enumerate() {
+            let est_w = opt.chars().count() as f32 * 8.2 + 26.0;
+            if in_row > 0 && cur_w + 8.0 + est_w > avail_w {
+                rows_col = rows_col.child(cur_row);
+                cur_row = row().w_full().min_w(0.0).gap(8.0);
+                cur_w = 0.0;
+                in_row = 0;
+            }
+            let selected = opt == &cur;
+            let opt_val = opt.clone();
+            let nm = name.clone();
+            let bd = bind.clone();
+            let fm = form.clone();
+            cur_row = cur_row.child(
+                row()
+                    .key(format!("{key}/opt-{idx}"))
+                    .px(11.0)
+                    .py(6.5)
+                    .radius(9.0)
+                    .fill(if selected { ctx.accent } else { ctx.t.background })
+                    .border(1.0, if selected { ctx.accent } else { ctx.t.border })
+                    .role("button")
+                    .on_press(move |st: &mut Pim| {
+                        let v = Value::Str(opt_val.clone());
+                        if let Some(b) = &bd {
+                            st.openui().controller.write(b, v.clone());
+                        }
+                        st.openui().controller.set_field(fm.as_deref(), "Select", &nm, v);
+                    })
+                    .child(
+                        text(opt.clone())
+                            .font(ctx.t.meta_font(500.0))
+                            .color(if selected { ctx.accent_fg } else { ctx.t.foreground }),
+                    ),
+            );
+            cur_w += if in_row == 0 { est_w } else { 8.0 + est_w };
+            in_row += 1;
+        }
+        if in_row > 0 {
+            rows_col = rows_col.child(cur_row);
+        }
+        rows_col
+    };
 
     let mut c = col().key(format!("{key}/wrap")).w_full().min_w(0.0).gap(6.0);
     if !label.is_empty() {
         c = c.child(text(label).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground).wrap());
     }
-    c.child(pills)
+    c.child(options_el)
 }
 
 fn render_checkbox(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
@@ -828,15 +897,18 @@ fn render_form(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
     let keys = sibling_keys(key, &kids);
 
     let prev_form = ctx.form.replace(id.clone());
+    let prev_w = ctx.max_w;
+    ctx.max_w = (ctx.max_w - 40.0).max(180.0);
     let mut c = col()
         .key(key.to_string())
         .w_full()
+        .min_w(0.0)
         .px(20.0)
         .py(18.0)
         .radius(16.0)
         .gap(14.0)
         .fill(ctx.t.surface)
-        .border(1.0, ctx.t.border);
+        .border(1.0, ctx.card_border);
     if !title.is_empty() {
         c = c.child(text(title).font(font(16.0, 600.0)).color(ctx.t.foreground).wrap());
     }
@@ -844,6 +916,7 @@ fn render_form(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
         c = c.child(render_node(child, ui, &ck, ctx));
     }
     ctx.form = prev_form;
+    ctx.max_w = prev_w;
 
     let lbl_act = submit_label.clone();
     let form_id = id.clone();

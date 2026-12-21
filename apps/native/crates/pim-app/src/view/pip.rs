@@ -40,12 +40,13 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
         .center_y()
         .child(agent_avatar(s, agent, &agent_name, 24.0, t))
         .child(
-            col()
+            text(chat_title)
+                .font(font(13.0, 600.0))
+                .color(t.foreground)
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(1.0)
-                .child(text(agent_name.clone()).font(font(12.5, 600.0)).color(t.foreground).truncate().shrink())
-                .child(text(chat_title).font(font(11.0, 400.0)).color(t.muted_foreground).truncate().shrink()),
+                .truncate()
+                .shrink(),
         )
         .child(icon_button(
             "pip-minimize",
@@ -160,9 +161,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
             }
         }
     }
-    if shown == 0 {
-        messages = messages.child(meta("Messages will appear here.", t.muted_foreground));
-    }
+    let _ = shown;
 
     let has_text = !s.pip.input.text.trim().is_empty();
     let input = text_input(&s.pip.input, font(13.0, 400.0))
@@ -181,11 +180,11 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
         .center()
         .role("button")
         .label("Send")
-        .fill(if has_text { t.primary } else { t.secondary })
+        .fill(if has_text { t.foreground } else { t.secondary })
         .child(icon_el(
             LucideIcon::ArrowUp,
             14.0,
-            if has_text { t.primary_foreground } else { t.muted_foreground },
+            if has_text { t.background } else { t.muted_foreground },
         ));
     if has_text {
         send_btn = send_btn

@@ -36,12 +36,11 @@ pub fn new_tab(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), lay
             .child(el().absolute(0.0, 0.0).w_full().h_full().fill(if dark_backdrop { Color::BLACK.alpha(0.32) } else { Color::WHITE.alpha(0.36) }));
     }
 
+    let _ = muted;
     let hero = col()
         .key("new-tab-hero")
         .center()
-        .gap(10.0)
-        .child(crate::icons::pim_logo_el(44.0))
-        .child(text("What are we working on?".to_string()).font(font(14.5, 400.0)).color(muted));
+        .child(crate::icons::pim_logo_el(44.0));
 
     let top_pad = (viewport.1 * 0.085).clamp(24.0, 76.0);
     let column = col()

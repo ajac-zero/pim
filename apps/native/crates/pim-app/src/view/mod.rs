@@ -34,7 +34,6 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
         Phase::SignedOut => auth::auth(s, &t),
         Phase::Ready => shell(s, &t, &k, viewport, cx, &mut layer),
     };
-    let mut root = col().w_full().h_full().fill(t.frame).child(body);
     let active_pop = if s.phase == Phase::Ready { popovers::active_popover(s, &t) } else { None };
     let active_pal = if s.phase == Phase::Ready { palette::palette(s, &t) } else { None };
     let active_lb = if s.phase == Phase::Ready { lightbox_overlay(s, &t, viewport) } else { None };
@@ -42,9 +41,17 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
 
     sync_canvas_webview(s, viewport, overlay_open);
 
+    let mut pop_host = el()
+        .key("popover-host")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .hover_passes_below()
+        .wheel_passes_below();
     if let Some(pop) = active_pop {
-        root = root.child(pop);
+        pop_host = pop_host.child(pop);
     }
+    let mut root = col().key("app-root").w_full().h_full().fill(t.frame).child(body).child(pop_host);
     if let Some(line) = &s.notice {
         root = root.child(notice(line, &t));
     }

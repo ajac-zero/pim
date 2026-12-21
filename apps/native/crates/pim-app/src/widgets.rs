@@ -236,6 +236,7 @@ pub fn agent_avatar(s: &Pim, agent: Option<&Agent>, fallback_name: &str, size: f
         AgentAvatarKind::Image { key } => {
             if let Some(Slot::Ready { pixels, .. }) = s.images.get(&key) {
                 return el()
+                    .key(format!("av-{key}-{size:.0}"))
                     .size(size, size)
                     .radius(size / 2.0)
                     .pixels_fit(pixels, SurfaceFit::Fill)

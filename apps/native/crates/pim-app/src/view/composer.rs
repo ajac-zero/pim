@@ -155,9 +155,9 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let stop = running && !has_text;
     let (icon, fill, ink, label) = if stop {
-        (LucideIcon::Square, t.primary, t.primary_foreground, "Stop")
+        (LucideIcon::Square, t.foreground, t.background, "Stop")
     } else if has_text {
-        (LucideIcon::ArrowUp, t.primary, t.primary_foreground, if running { "Queue" } else { "Send" })
+        (LucideIcon::ArrowUp, t.foreground, t.background, if running { "Queue" } else { "Send" })
     } else {
         (LucideIcon::ArrowUp, t.secondary, t.muted_foreground, "Send")
     };

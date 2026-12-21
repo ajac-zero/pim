@@ -745,31 +745,18 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
         }
     };
     let toggle_id = act.id.clone();
+    let _ = k;
     let mut head = row()
         .key(format!("activity-{}", act.id))
-        .h(28.0)
-        .px(11.0)
-        .gap(7.0)
-        .radius(14.0)
-        .continuous_corners()
+        .h(24.0)
+        .gap(5.0)
         .center_y()
-        .fill(t.frame_tile)
-        .border(1.0, t.border)
-        .hover_fill(t.frame_tile_hover)
         .role("button")
         .label(label.clone())
         .expanded(open)
-        .focusable(true);
-    if act.running {
-        let _ = k;
-        head = head.child(crate::icons::thinking_brain_el(Some("high"), 14.0, t.primary));
-    } else {
-        head = head.child(dot(6.0, t.muted_foreground.alpha(0.5)));
-    }
-    head = head.child(text(label.clone()).font(font(12.0, 500.0)).color(t.muted_foreground));
-    if !act.running {
-        head = head.child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 12.5, t.muted_foreground));
-    }
+        .focusable(true)
+        .child(text(label.clone()).font(font(12.5, 500.0)).color(t.muted_foreground))
+        .child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 12.5, t.muted_foreground));
     if !act.running {
         head = head.on_press(move |s: &mut Pim| {
             if !s.expanded.remove(&toggle_id) {
@@ -777,13 +764,13 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
             }
         });
     }
-    let mut column = col().w_full().gap(8.0).child(row().child(head));
+    let mut column = col().w_full().gap(6.0).child(row().child(head));
     if open {
-        let mut list = col().w_full().pl(16.0).py(6.0).gap(10.0).border_sides([1.0, 0.0, 0.0, 0.0], t.border);
+        let mut list = col().w_full().pl(14.0).py(2.0).gap(8.0).border_sides([0.0, 0.0, 0.0, 1.0], t.border);
         for step in &act.steps {
             let running_step = matches!(step, Step::Tool { status: StepStatus::Running, .. });
             let (mark_el, ink) = match step {
-                Step::Thinking { .. } => (crate::icons::thinking_brain_el(Some("medium"), 14.0, t.primary), t.muted_foreground),
+                Step::Thinking { .. } => (crate::icons::thinking_brain_el(Some("medium"), 13.5, t.muted_foreground), t.muted_foreground),
                 Step::Tool { status: StepStatus::Failed, .. } => (icon_el(LucideIcon::Wrench, 13.0, t.destructive), t.destructive),
                 Step::Tool { .. } => (icon_el(LucideIcon::Wrench, 13.0, t.muted_foreground), t.muted_foreground),
             };

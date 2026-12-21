@@ -107,7 +107,7 @@ nats("JetStreamEventLog", () => {
 		expect(await log.read(ADA, TOPIC, 0, 10)).toEqual([]);
 		await log.append(ADA, event(2));
 		expect((await log.read(ADA, TOPIC, 0, 10)).map((e) => e.seq)).toEqual([2]);
-	});
+	}, 20_000);
 
 	describeWith(!!POSTGRES)("with PostgreSQL heads", () => {
 		let db: Database;

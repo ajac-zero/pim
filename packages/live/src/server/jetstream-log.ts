@@ -21,6 +21,8 @@ export const LIVE_STREAM = "PIM_LIVE";
 export const LIVE_SUBJECT_ROOT = "pim.live.evt";
 export const MAX_EVENTS_PER_TOPIC = 500;
 const MAX_AGE_NANOS = 3_600_000_000_000;
+/** How long one JetStream request may take: short, so a lost stream is noticed and recreated quickly. */
+const REQUEST_TIMEOUT_MS = 1_500;
 const MAX_BYTES = 128 * 1_048_576;
 
 /** A subject token for any text: bytes outside `[A-Za-z0-9_-]` become `%HH`, so `.`, `*`, `>`, spaces and `%` itself never reach NATS as syntax and the mapping is injective. */
@@ -56,7 +58,8 @@ const uniqueBySeq = (events: LiveEvent[]): LiveEvent[] => [...new Map(events.map
 
 const isMissingStream = (error: unknown): boolean => {
 	const text = `${(error as { name?: string })?.name ?? ""} ${(error as { message?: string })?.message ?? ""}`.toLowerCase();
-	return text.includes("no responders") || text.includes("stream not found") || text.includes("noresponders");
+	// A server that lost the stream answers a direct get with no responders, a 503, "stream not found", or (while it reconnects or before the stream is back) not at all.
+	return text.includes("no responders") || text.includes("stream not found") || text.includes("noresponders") || text.includes("timeout") || text.includes("503") || text.includes("not found") || text.includes("connection");
 };
 
 export class JetStreamEventLog implements EventLog {
@@ -72,7 +75,7 @@ export class JetStreamEventLog implements EventLog {
 	constructor(nc: NatsConnection, options: JetStreamEventLogOptions & { owned?: boolean } = {}) {
 		this.#nc = nc;
 		this.#owned = options.owned ?? false;
-		this.#js = jetstream(nc);
+		this.#js = jetstream(nc, { timeout: REQUEST_TIMEOUT_MS });
 		this.#heads = options.pool ? new StreamHeads(options.pool) : undefined;
 		this.#warn = options.warn ?? ((message, error) => console.warn(`[live] ${message}`, error instanceof Error ? error.message : error));
 	}
@@ -87,7 +90,7 @@ export class JetStreamEventLog implements EventLog {
 	/** Creates the stream, or brings an existing one to this configuration: safe to call from every replica. */
 	ensureStream(): Promise<JetStreamManager> {
 		this.#ready ??= (async () => {
-			const manager = await jetstreamManager(this.#nc);
+			const manager = await jetstreamManager(this.#nc, { timeout: REQUEST_TIMEOUT_MS });
 			const config = { subjects: [`${LIVE_SUBJECT_ROOT}.>`], max_age: MAX_AGE_NANOS, max_bytes: MAX_BYTES, max_msgs_per_subject: MAX_EVENTS_PER_TOPIC, discard: DiscardPolicy.Old, allow_direct: true };
 			let exists = true;
 			try {
@@ -114,15 +117,16 @@ export class JetStreamEventLog implements EventLog {
 		return this.#ready;
 	}
 
-	/** Runs a JetStream call, ensuring the stream first and once more if the server lost it (a NATS restart empties a memory stream). */
+	/** Runs a JetStream call, ensuring the stream first and again (a few times, briefly apart) if the server lost it: a NATS restart empties a memory stream. */
 	async #run<T>(task: (manager: JetStreamManager) => Promise<T>): Promise<T> {
-		const manager = await this.ensureStream();
-		try {
-			return await task(manager);
-		} catch (error) {
-			if (!isMissingStream(error)) throw error;
-			this.#ready = null;
-			return task(await this.ensureStream());
+		for (let attempt = 1; ; attempt++) {
+			try {
+				return await task(await this.ensureStream());
+			} catch (error) {
+				if (attempt >= 3 || !isMissingStream(error)) throw error;
+				this.#ready = null;
+				await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+			}
 		}
 	}
 

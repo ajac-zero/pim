@@ -170,7 +170,7 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
             .h_full()
             .min_h(0.0)
             .fill(t.frame)
-            .child(sidebar::collapsed_top_bar(s, t, leading))
+            .child(sidebar::collapsed_top_bar(s, t, leading, viewport.0))
             .child(stage)
     };
     if s.canvas_open() && s.active_chat_id().is_some() {

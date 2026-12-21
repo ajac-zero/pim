@@ -6,7 +6,7 @@ use pim_client::model::Session;
 use rune::{Color, El, ScrollSpec, col, el, row, text};
 
 use crate::state::{Pim, Popover};
-use crate::tabs::PageKind;
+use crate::tabs::{PageKind, TabKind};
 use crate::theme::Tokens;
 use crate::widgets::*;
 
@@ -42,8 +42,9 @@ pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
 }
 
 /// Top frame bar rendered above the inset card when the sidebar is collapsed so the UI clears
-/// the macOS traffic lights and keeps the sidebar toggle and unread bell accessible.
-pub fn collapsed_top_bar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
+/// the macOS traffic lights and keeps the sidebar toggle, active chat header, and unread bell
+/// unified in a single headbar.
+pub fn collapsed_top_bar(s: &Pim, t: &Tokens, leading_inset: f32, viewport_w: f32) -> El {
     let expand = row()
         .key("sidebar-toggle")
         .size(28.0, 28.0)
@@ -59,19 +60,48 @@ pub fn collapsed_top_bar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
         .on_press(|s: &mut Pim| s.toggle_sidebar());
 
     let bell = unread_bell(s, t);
+    let in_chat = !s.canvas_open() && matches!(s.tabs.active_tab().kind, TabKind::Chat { .. } | TabKind::NewChat { .. });
 
-    row()
-        .key("collapsed-top-bar")
-        .w_full()
-        .h(TOP_BAR_HEIGHT)
-        .pr(10.0)
-        .center_y()
-        .fill(t.frame)
-        .window_drag()
-        .child(el().w(leading_inset.max(10.0)).h_full().window_drag())
-        .child(expand)
-        .child(el().grow(1.0).h_full().window_drag())
-        .child(bell)
+    if in_chat {
+        let (hdr_left, hdr_right) = crate::view::chat::chat_header_parts(s, t, (viewport_w - leading_inset - 48.0).max(320.0));
+        row()
+            .key("collapsed-top-bar")
+            .w_full()
+            .h(TOP_BAR_HEIGHT)
+            .pr(12.0)
+            .gap(8.0)
+            .center_y()
+            .fill(t.frame)
+            .window_drag()
+            .child(el().w((leading_inset - 8.0).max(6.0)).h_full().window_drag())
+            .child(expand)
+            .child(
+                row()
+                    .key("chat-header")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .gap(8.0)
+                    .center_y()
+                    .window_drag()
+                    .child(hdr_left)
+                    .child(hdr_right),
+            )
+            .child(bell)
+    } else {
+        row()
+            .key("collapsed-top-bar")
+            .w_full()
+            .h(TOP_BAR_HEIGHT)
+            .pr(10.0)
+            .center_y()
+            .fill(t.frame)
+            .window_drag()
+            .child(el().w(leading_inset.max(10.0)).h_full().window_drag())
+            .child(expand)
+            .child(el().grow(1.0).h_full().window_drag())
+            .child(bell)
+    }
 }
 
 fn unread_bell(s: &Pim, t: &Tokens) -> El {

@@ -163,4 +163,7 @@ fn sidebar_polish_icon_favorites_collapsed_clearance_footer_and_pinned_chats() {
     let (_, top_y) = h.rt.find("collapsed-top-bar").expect("collapsed-top-bar");
     let (_, body_y) = h.rt.find("body").expect("body");
     assert!(body_y > top_y + 40.0, "body must sit below collapsed top bar");
+    assert_eq!(h.rt.find_all_by_role("button", "Show sidebar").len(), 1, "only one sidebar button when collapsed");
+    let (_, title_y) = h.rt.find("chat-title").expect("chat-title in collapsed headbar");
+    assert!(title_y < body_y, "chat header should move into the collapsed top headbar");
 }

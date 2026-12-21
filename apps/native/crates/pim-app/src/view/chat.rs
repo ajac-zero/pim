@@ -36,7 +36,6 @@ const PEEK_MIN_W: f32 = 112.0;
 const PEEK_MAX_W: f32 = 180.0;
 
 pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
-    let header = chat_header(s, t, pane_w);
     let body = match &s.tabs.active_tab().kind {
         TabKind::NewChat { .. } => new_chat_body(s, t),
         TabKind::Chat { .. } => transcript_linear(s, t, k, pane_w, layer),
@@ -44,34 +43,42 @@ pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>)
     };
     // The transcript fills the pane edge to edge; the Liquid Glass composer pill floats over its bottom.
     let stage = col().key("chat-stage").w_full().grow(1.0).min_h(0.0).child(body).child(composer::composer_overlay(s, t, k, layer));
-    col().key("chat-pane").w_full().h_full().min_h(0.0).child(header).child(stage)
+    let mut pane = col().key("chat-pane").w_full().h_full().min_h(0.0);
+    if s.sidebar_open {
+        pane = pane.child(chat_header(s, t, pane_w));
+    }
+    pane.child(stage)
 }
 
-/// Arc-style inset card header: chat title and compact agent pill on the left; Canvas, Done and subtle info controls on the right.
+/// Arc-style inset card header: agent avatar and chat title on the left; Canvas, Done, Pin, Context, Compact and Info on the right.
 fn chat_header(s: &Pim, t: &Tokens, pane_w: f32) -> El {
+    let (left, right) = chat_header_parts(s, t, pane_w);
+    row()
+        .key("chat-header")
+        .w_full()
+        .h(52.0)
+        .px(22.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        .window_drag()
+        .child(left)
+        .child(right)
+}
+
+/// Reusable (left, right) chat header controls, rendered inside the inset card when the sidebar is
+/// open and hoisted directly into the collapsed top headbar when the sidebar is closed.
+pub fn chat_header_parts(s: &Pim, t: &Tokens, pane_w: f32) -> (El, El) {
     let is_chat = s.tabs.active_tab().kind.is_chat();
     let title = s.active_chat_id().and_then(|id| s.session(id)).map(|sess| sess.display_title().to_string()).unwrap_or_else(|| "New chat".into());
     let agent = s.current_agent();
     let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
-    let mut left = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
-    if !s.sidebar_open {
-        left = left.child(
-            row()
-                .key("sidebar-toggle")
-                .size(28.0, 28.0)
-                .radius(8.0)
-                .continuous_corners()
-                .center()
-                .role("button")
-                .label("Show sidebar")
-                .help(format!("Show sidebar ({})", shortcut("\\")))
-                .focusable(true)
-                .hover_fill(t.secondary)
-                .child(icon_el(LucideIcon::PanelLeft, 15.5, t.muted_foreground))
-                .on_press(|s: &mut Pim| s.toggle_sidebar()),
-        );
-    }
-    left = left
+    let left = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
+        .window_drag()
         .child(agent_avatar(s, agent, agent_name, 22.0, t))
         .child(text(title).key("chat-title").font(font(14.5, 600.0)).color(t.foreground).truncate().shrink());
 
@@ -206,17 +213,7 @@ fn chat_header(s: &Pim, t: &Tokens, pane_w: f32) -> El {
                 s.toggle_popover(Popover::SessionInfo)
             }));
     }
-    row()
-        .key("chat-header")
-        .w_full()
-        .h(52.0)
-        .px(22.0)
-        .gap(8.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .window_drag()
-        .child(left)
-        .child(right)
+    (left, right)
 }
 
 fn transcript_linear(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {

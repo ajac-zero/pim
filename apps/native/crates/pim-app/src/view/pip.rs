@@ -22,11 +22,12 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
     let (w, h) = s.pip.size();
     let agent = s.current_agent();
     let agent_name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
+    let is_new_chat = s.active_chat_id().is_none();
     let chat_title = s
         .active_chat_id()
         .and_then(|id| s.session(id))
         .map(|c| c.display_title().to_string())
-        .unwrap_or_else(|| agent_name.clone());
+        .unwrap_or_else(|| "New chat".into());
     let minimized = s.pip.minimized;
 
     let vp = viewport;
@@ -167,7 +168,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
     let input = text_input(&s.pip.input, font(13.0, 400.0))
         .key("pip-input")
         .label("Reply")
-        .placeholder(format!("Reply to {agent_name}…"), t.muted_foreground)
+        .placeholder(if is_new_chat { format!("Ask {agent_name}…") } else { format!("Reply to {agent_name}…") }, t.muted_foreground)
         .color(t.foreground)
         .grow(1.0)
         .on_edit(|s: &mut Pim| &mut s.pip.input)

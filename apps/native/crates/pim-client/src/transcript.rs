@@ -617,6 +617,17 @@ pub fn latest_canvas_open_in_messages(messages: &[Message]) -> Option<(String, S
     found
 }
 
+/// Extracts the readable Markdown body of a compaction notice, stripping any <summary>...</summary> wrapper.
+fn extract_compaction_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.find("<summary>") {
+        let after = &trimmed[start + "<summary>".len()..];
+        let body = after.find("</summary>").map(|end| &after[..end]).unwrap_or(after);
+        return body.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
 /// The transcript's lines from a chat's messages, the answer being written and what waits behind the run.
 pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: &[Queued], running: bool) -> Vec<Item> {
     let mut items = Vec::new();
@@ -672,8 +683,13 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
             Role::Notice => {
                 flush(&mut items, &mut steps, &mut first_at, last_at, false, &message.id);
                 pending_tool_images.clear();
-                let text = message.text();
-                let text = if message.compaction { "Earlier messages were summarized.".to_string() } else { text };
+                let raw = message.text();
+                let text = if message.compaction {
+                    let cleaned = extract_compaction_summary(&raw);
+                    if cleaned.is_empty() { "Earlier messages were summarized.".to_string() } else { cleaned }
+                } else {
+                    raw
+                };
                 if !text.trim().is_empty() {
                     items.push(Item::System { id: message.id.clone(), text, compaction: message.compaction });
                 }

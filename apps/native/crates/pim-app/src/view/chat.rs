@@ -461,15 +461,61 @@ fn render_node_body(
         NodeKind::System { text: line } => row().key(format!("system-{}", node.id)).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
         NodeKind::Compaction { summary, .. } => {
             let _ = is_reply_target;
-            let label = if summary.trim().is_empty() { "Chat compacted".to_string() } else { summary.trim().to_string() };
-            row()
-                .key(format!("compaction-{}", node.id))
+            let raw_summary = summary.trim();
+            let has_body = !raw_summary.is_empty() && raw_summary != "Earlier messages were summarized.";
+            let expand_key = format!("compaction-{}", node.id);
+            let open = has_body && s.expanded.contains(&expand_key);
+            let toggle_key = expand_key.clone();
+            let mut pill = row()
+                .key(format!("compaction-toggle-{}", node.id))
+                .px(10.0)
+                .py(4.0)
+                .gap(5.0)
+                .radius(999.0)
+                .center_y()
+                .child(meta("Earlier messages were summarized", t.muted_foreground));
+            if has_body {
+                pill = pill
+                    .role("button")
+                    .label(if open { "Hide compaction summary" } else { "Show compaction summary" })
+                    .help(if open { "Hide compaction summary" } else { "Show compaction summary" })
+                    .focusable(true)
+                    .hover_fill(t.muted)
+                    .child(icon_el(
+                        if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight },
+                        12.0,
+                        t.muted_foreground,
+                    ))
+                    .on_press(move |s: &mut Pim| {
+                        if !s.expanded.remove(&toggle_key) {
+                            s.expanded.insert(toggle_key.clone());
+                        }
+                    });
+            }
+            let divider = row()
                 .w_full()
                 .gap(10.0)
                 .center_y()
                 .child(el().grow(1.0).h(1.0).fill(t.border))
-                .child(meta(&label, t.muted_foreground))
-                .child(el().grow(1.0).h(1.0).fill(t.border))
+                .child(pill)
+                .child(el().grow(1.0).h(1.0).fill(t.border));
+            let mut box_col = col().key(expand_key).w_full().gap(8.0).child(divider);
+            if open {
+                let body = markdown_el(s, raw_summary, format!("compaction-body-{}", node.id), false, 700.0, t, style);
+                box_col = box_col.child(
+                    col()
+                        .key(format!("compaction-card-{}", node.id))
+                        .w_full()
+                        .px(14.0)
+                        .py(12.0)
+                        .radius(10.0)
+                        .continuous_corners()
+                        .fill(t.muted.alpha(0.55))
+                        .border(1.0, t.border)
+                        .child(body),
+                );
+            }
+            box_col
         }
         NodeKind::Assistant { text: whole, blocks, sources: attached_images, error, streaming, cost_usd, activity: act } => {
             let mut content = col().key(format!("assistant-{}", node.id)).w_full().min_w(0.0).gap(8.0).hover_group();
@@ -674,6 +720,32 @@ pub fn markdown_style(t: &Tokens, k: &Kit) -> MarkdownStyle {
 }
 
 pub(super) fn markdown_el(s: &Pim, src: &str, key: String, streaming: bool, max_w: f32, t: &Tokens, style: &MarkdownStyle) -> El {
+    if crate::math::contains_math(src) {
+        let segments = crate::math::split_and_format(src);
+        if segments.len() == 1 {
+            if let crate::math::Segment::Markdown(formatted) = &segments[0] {
+                return markdown_plain_el(s, formatted, key, streaming, max_w, t, style);
+            }
+        }
+        let mut stack = col().key(format!("{key}-math")).w_full().min_w(0.0).gap(8.0);
+        for (idx, seg) in segments.into_iter().enumerate() {
+            match seg {
+                crate::math::Segment::Markdown(md) => {
+                    if !md.trim().is_empty() {
+                        stack = stack.child(markdown_plain_el(s, &md, format!("{key}-s{idx}"), streaming, max_w, t, style));
+                    }
+                }
+                crate::math::Segment::DisplayMath(expr) => {
+                    stack = stack.child(crate::math::render_display_math(&expr, format!("{key}-eq{idx}"), t));
+                }
+            }
+        }
+        return stack;
+    }
+    markdown_plain_el(s, src, key, streaming, max_w, t, style)
+}
+
+fn markdown_plain_el(s: &Pim, src: &str, key: String, streaming: bool, max_w: f32, t: &Tokens, style: &MarkdownStyle) -> El {
     let mut ready_images: HashMap<String, RuneImage> = HashMap::new();
     if src.contains("![") {
         for url in markdown_image_urls(src) {

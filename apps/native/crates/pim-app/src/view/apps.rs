@@ -19,7 +19,21 @@ pub fn apps(s: &Pim, t: &Tokens) -> El {
         .child(icon_el(LucideIcon::LayoutGrid, 17.0, t.foreground))
         .child(text("Apps".to_string()).font(font(16.0, 600.0)).color(t.foreground))
         .child(spacer())
-        .child(ghost("apps-refresh", "Refresh", t, |s| s.refresh_apps()));
+        .child(
+            row()
+                .key("apps-refresh")
+                .size(30.0, 30.0)
+                .radius(8.0)
+                .continuous_corners()
+                .center()
+                .role("button")
+                .label("Refresh apps")
+                .help("Refresh apps")
+                .focusable(true)
+                .hover_fill(t.muted)
+                .child(icon_el(LucideIcon::RotateCcw, 15.0, t.muted_foreground))
+                .on_press(|s: &mut Pim| s.refresh_apps()),
+        );
 
     let mut entries: Vec<_> = s
         .apps_entries

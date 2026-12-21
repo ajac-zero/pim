@@ -7,6 +7,7 @@ mod hub;
 mod icons;
 mod images;
 mod keys;
+mod math;
 mod notify;
 mod webview;
 mod outpost;

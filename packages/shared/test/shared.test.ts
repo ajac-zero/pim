@@ -214,6 +214,29 @@ describe("transcript", () => {
 	});
 });
 
+describe("pictures in a projected transcript", () => {
+	const sha = "a".repeat(64);
+	const entry = (id: number, message: object) => ({ id, kind: "pi.message", model: [message] }) as never;
+
+	it("shows a stored picture by its address, with no bytes, in a person's message and in a tool's result", () => {
+		const [user, tool] = projectEntries([
+			entry(1, { role: "user", content: [{ type: "text", text: "look" }, { type: "image", mimeType: "image/png", mediaRef: { sha256: sha, bytes: 12 } }], timestamp: 1 }),
+			entry(2, { role: "toolResult", toolCallId: "c", toolName: "codemode", content: [{ type: "image", mimeType: "image/jpeg", mediaRef: { sha256: sha, bytes: 12 } }], isError: false, timestamp: 2 }),
+		]);
+		const picture = { type: "image", mimeType: "image/png", url: `/api/media/${sha}`, sha256: sha, bytes: 12 };
+		expect(user!.parts).toEqual([{ type: "text", text: "look" }, picture]);
+		expect(tool!.parts[0]).toMatchObject({ type: "tool-result", content: [{ ...picture, mimeType: "image/jpeg" }] });
+		expect(JSON.stringify([user, tool])).not.toContain('"data"');
+	});
+
+	it("still shows a picture an entry holds inline as it was, and leaves a malformed reference alone", () => {
+		const inline = { type: "image", data: "QUJD", mimeType: "image/png" };
+		const odd = { type: "image", mimeType: "image/png", mediaRef: { sha256: "../../etc", bytes: 1 } };
+		const [shown] = projectEntries([entry(1, { role: "user", content: [inline, odd], timestamp: 1 })]);
+		expect(shown!.parts).toEqual([inline, odd]);
+	});
+});
+
 describe("the notices of a model that was asked again or replaced", () => {
 	const retry = { kind: "retry", model: "gemini-4-neon" };
 	const fallback = { kind: "fallback", from: "gemini-4-neon", to: "gpt-6.1-sol", cause: "stalled" };

@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { Projector } from "@pim/live/projections/projector";
 import { PartitionDirectory } from "@pim/runtime/directory";
 import { Db as RuntimeDb } from "@pim/runtime/db";
+import { entryMedia } from "@pim/runtime/entry-media";
 import { Runner } from "@pim/runtime/runner";
 import { PartitionInbox } from "@pim/runtime/signals";
 import { createAgentHost } from "@pim/server/agent-host";
@@ -172,6 +173,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 				const runner = new Runner({
 					db,
 					...(ownerId ? { ownerId } : {}),
+					entryMedia: entryMedia(app.objects.objectStore),
 					harnessOptions: host.harnessOptions,
 					homeRoot: host.homeRoot,
 					chatAgent: host.chatAgent,

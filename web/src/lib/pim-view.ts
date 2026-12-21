@@ -421,6 +421,26 @@ function withoutPrefix(
   });
 }
 
+/**
+ * Where an image part of a message is shown from: its URL when it has one, else the address Pim serves a picture it keeps in its object store from
+ * (an entry names it by `mediaRef`, as `/api/media/<sha256>`), else the picture itself, still inline, as one written before pictures moved out is.
+ */
+export function imageSrc(part: {
+  mimeType: string;
+  data?: string;
+  url?: unknown;
+  mediaRef?: { sha256?: unknown };
+}): string {
+  if (typeof part.url === "string") return part.url;
+  if (
+    typeof part.data !== "string" &&
+    typeof part.mediaRef?.sha256 === "string" &&
+    /^[0-9a-f]{64}$/.test(part.mediaRef.sha256)
+  )
+    return `/api/media/${part.mediaRef.sha256}`;
+  return `data:${part.mimeType};base64,${part.data}`;
+}
+
 /** What the person sent, as an item: its text, then its images. */
 export function userItem(
   content: UserMessage["content"],
@@ -438,11 +458,7 @@ export function userItem(
           ? [
               {
                 type: "input_image" as const,
-                // A sent image is kept by URL; one not yet sent is still inline.
-                image_url:
-                  "url" in part && typeof part.url === "string"
-                    ? part.url
-                    : `data:${part.mimeType};base64,${part.data}`,
+                image_url: imageSrc(part),
               },
             ]
           : [],

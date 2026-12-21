@@ -229,6 +229,11 @@ describe("snapshot", () => {
                     data: "iVBORw0KGgo=",
                     mimeType: "image/png",
                   },
+                  {
+                    type: "image",
+                    mimeType: "image/png",
+                    mediaRef: { sha256: "b".repeat(64), bytes: 9 },
+                  },
                 ],
                 timestamp: 0,
               },
@@ -250,6 +255,7 @@ describe("snapshot", () => {
             type: "input_image",
             image_url: "data:image/png;base64,iVBORw0KGgo=",
           },
+          { type: "input_image", image_url: `/api/media/${"b".repeat(64)}` },
         ],
       },
     });

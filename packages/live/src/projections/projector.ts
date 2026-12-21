@@ -101,7 +101,9 @@ export class Projector {
 			for (const commit of commits) {
 				// Gapless: the next commit is the next number. A hole is a commit not visible yet; it is waited for.
 				if (Number(commit.commitSeq) !== expected + 1) return applied;
+				this.#applying.set(partitionId, commit.commitSeq);
 				const status = await this.#applyCommit(ownerId, partitionId, commit, expected);
+				this.#applying.delete(partitionId);
 				if (status === "reset") return applied;
 				if (status === "applied") applied++;
 				expected++;
@@ -148,6 +150,7 @@ export class Projector {
 				const retryAt = this.#now() + backoffDelay(attempts);
 				this.#backoff.set(partitionId, { attempts, retryAt });
 				console.warn(JSON.stringify({ level: "warn", msg: "projector: partition commit failed, backing off", partitionId, commitSeq: String(this.#applying.get(partitionId) ?? mark + 1), attempts, nextRetryAt: new Date(retryAt).toISOString(), error: error instanceof Error ? error.message : String(error) }));
+				this.#applying.delete(partitionId);
 				failures.push(error);
 			}
 		}

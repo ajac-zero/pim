@@ -1,6 +1,6 @@
 /**
  * Live's core, independent of any socket library: the bridge from Pulse hints to gap-free, replayable
- * delivery from PostgreSQL, one authenticated connection at a time.
+ * delivery from the event log (and PostgreSQL snapshots when a cursor has left it), one authenticated connection at a time.
  *
  * Nothing here is owned by a Harness and nothing is sticky: a connection's whole state is its cursors, so any
  * replica can serve a reconnect. Clients speak the canonical frames and cursors of @pim/contracts; a cursor
@@ -21,7 +21,7 @@ import { ForbiddenError } from "@pim/contracts/authz";
 import { type PulseHint, ClientFrame, parseCursor } from "@pim/contracts/live-seam";
 import { type Authorizer, CLOSE_SLOW, CLOSE_UNAUTHORIZED, type LiveEvent, type Principal, type ServerFrame, parseTopic, serializeCursor } from "../contracts.ts";
 import { type LiveIdentity, sessionKey } from "./identity.ts";
-import { type LogStore } from "./log-store.ts";
+import type { EventLog } from "./log-store.ts";
 import { OutboundQueue } from "./outbound-queue.ts";
 import type { Pulse } from "./pulse.ts";
 
@@ -57,14 +57,14 @@ const DEFAULTS = { heartbeatMs: 1_000, revalidateMs: 5_000, maxReplay: 5_000, re
 
 export class LiveHub {
 	readonly options: Required<HubOptions>;
-	readonly log: LogStore;
+	readonly log: EventLog;
 	readonly pulse: Pulse;
 	readonly identity: LiveIdentity;
 	readonly authorizer: Authorizer;
 	readonly #connections = new Set<LiveConnection>();
 	readonly #stopRevocations: () => void;
 
-	constructor(log: LogStore, pulse: Pulse, identity: LiveIdentity, authorizer: Authorizer, options: HubOptions = {}) {
+	constructor(log: EventLog, pulse: Pulse, identity: LiveIdentity, authorizer: Authorizer, options: HubOptions = {}) {
 		this.log = log;
 		this.pulse = pulse;
 		this.identity = identity;
@@ -461,14 +461,10 @@ class Bridge {
 					this.#latest = serializeCursor(cursor as never);
 					const seen = this.#seen.get(cursor.partitionId) ?? -1n;
 					if (cursor.commitSeq > seen) this.#seen.set(cursor.partitionId, cursor.commitSeq);
-					this.connection.deliver({
-						topic: this.topic,
-						seq: inline.seq,
-						cursor: cursor as never,
-						kind: inline.kind,
-						replaceableKey: inline.replaceableKey ?? null,
-						data: inline.data as never,
-					});
+					const event: LiveEvent = { topic: this.topic, seq: inline.seq, cursor: cursor as never, kind: inline.kind, replaceableKey: inline.replaceableKey ?? null, data: inline.data as never };
+					// A host with no shared log (a Durable Object's own memory) learns its replay window from the hints it hears.
+					if (this.hub.log.learnsFromHints) void this.hub.log.append(this.connection.ownerId, event).catch(() => undefined);
+					this.connection.deliver(event);
 					return;
 				}
 				await this.#catchUp();

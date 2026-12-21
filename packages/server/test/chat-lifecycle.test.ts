@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { fauxProvider } from "./support/faux.ts";
+import { JetStreamEventLog } from "@pim/live/server/jetstream-log";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -22,6 +23,8 @@ real("a chat over its life", () => {
 	let live: Process;
 	let web: Client;
 	let app: App;
+	/** Live's replay window, read the way Live reads it: events are in NATS, not PostgreSQL. */
+	let events: JetStreamEventLog;
 	let ownerId: string;
 	let n = 0;
 	// A modest context window, so that two long messages together exceed pi's compaction threshold (the window less 16,384 reserved tokens), with something
@@ -72,6 +75,7 @@ real("a chat over its life", () => {
 	beforeAll(async () => {
 		const stack = await createStack();
 		d = { stack, nats: await startNats(), s3: await startS3(), gatePort: await freePort(), ingressSecret: "ingress" };
+		events = await JetStreamEventLog.connect(d.nats.url, { pool: stack.live });
 		app = new App(connectApp(stack.url("gate"), 4), new MemoryObjectStore());
 		gate = await start(d, "gate", {}, { PIM_DEFAULT_MODEL: "faux/m" });
 		web = new Client(base(gate), d.ingressSecret);
@@ -85,6 +89,7 @@ real("a chat over its life", () => {
 	afterAll(async () => {
 		await Promise.allSettled([runner?.close(), live?.close(), gate?.close()]);
 		await app?.db.end();
+		await events?.close();
 		d?.nats.stop();
 		await d?.s3.stop();
 		await d?.stack.drop();
@@ -128,8 +133,8 @@ real("a chat over its life", () => {
 		// The newest sidebar row Live sent for the chat, which is what the app puts in its list whatever else it knew of the chat before.
 		const sent = async (until: (row: { title: string | null; summary: { done?: boolean; archived?: boolean; agent: unknown } }) => boolean) =>
 			waitFor("the sidebar row", async () => {
-				const { rows } = await d.stack.admin.query("SELECT payload AS data FROM pim_projection.live_event_log WHERE topic = 'sidebar' AND event_kind = 'sidebar.summary' AND payload->>'chatId' = $1 ORDER BY stream_seq DESC LIMIT 1", [chat]);
-				return rows[0] && until(rows[0].data) ? rows[0].data : undefined;
+				const row = (await events.read(ownerId, "sidebar", 0, 500)).filter((e) => e.kind === "sidebar.summary" && (e.data as { chatId?: string }).chatId === chat).at(-1)?.data as Parameters<typeof until>[0] | undefined;
+				return row && until(row) ? row : undefined;
 			}, 30_000);
 		expect(await sent((row) => row.title === "Shelved")).toMatchObject({ summary: { done: false, archived: false } });
 		expect((await web.call("PUT", `/api/sessions/${chat}`, { title: "Renamed" })).status).toBe(200);

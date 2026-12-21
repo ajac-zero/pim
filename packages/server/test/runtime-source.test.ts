@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DIRECT_REPLY, projectEntries } from "@pim/shared/transcript";
 import { Projector } from "@pim/live/projections/projector";
+import { MemoryEventLog } from "@pim/live/server/log-store";
 import { transcriptPage } from "@pim/live/projections/snapshots";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import type { EntryRecord } from "@earendil-works/pi-durable";
@@ -16,12 +17,14 @@ describe("Live's projector over the runtime's own tables", () => {
 	let stack: Stack;
 	let rig: Rig;
 	let projector: Projector;
+	let events: MemoryEventLog;
 	let stopLoop: (() => Promise<void>) | undefined;
 
 	beforeAll(async () => {
 		stack = await createStack();
 		rig = await createTurnRig(stack);
-		projector = new Projector(stack.live, { source: runtimeOutboxSource(stack.live) });
+		events = new MemoryEventLog({ pool: stack.live });
+		projector = new Projector(stack.live, { log: events, source: runtimeOutboxSource(stack.live) });
 		let running = true;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let inflight: Promise<void> = Promise.resolve();
@@ -55,17 +58,17 @@ describe("Live's projector over the runtime's own tables", () => {
 		await waitFor("the projector to catch up", async () => ((await projector.lag()).every((l) => l.lagCommits === 0) ? true : undefined));
 
 		// What the log says happened: partials of one answer that grow, then the answer, which names the partial it replaces.
-		const log = (await stack.admin.query("SELECT event_kind, payload FROM pim_projection.live_event_log WHERE topic = $1 ORDER BY stream_seq", [`chat:${chat}`])).rows;
-		const events = log.flatMap((row) => (row.event_kind === "batch" ? row.payload.events : [{ kind: row.event_kind, data: row.payload }])) as { kind: string; data: { message: { role: string; parts: { text?: string }[] }; partial: boolean; replaces?: string } }[];
-		const partialTexts = events.filter((e) => e.kind === "message.partial").map((e) => e.data.message.parts.map((p) => p.text ?? "").join(""));
+		const log = await events.read(ADA, `chat:${chat}`, 0, 1_000);
+		const flat = log.flatMap((row) => (row.kind === "batch" ? (row.data as { events: unknown[] }).events : [{ kind: row.kind, data: row.data }])) as { kind: string; data: { message: { role: string; parts: { text?: string }[] }; partial: boolean; replaces?: string } }[];
+		const partialTexts = flat.filter((e) => e.kind === "message.partial").map((e) => e.data.message.parts.map((p) => p.text ?? "").join(""));
 		// The scripted answer streams in steps: its partials are ever longer prefixes of it, and never ahead of it.
 		const steps = partialTexts.filter((t) => t.length > 0 && LEAD.startsWith(t)).map((t) => t.length);
 		expect(steps.length).toBeGreaterThan(1);
 		expect(steps).toEqual([...steps].sort((x, y) => x - y));
 		expect(new Set(steps).size).toBeGreaterThan(1);
-		const finals = events.filter((e) => e.kind === "message" && e.data.message.role !== "user").map((e) => e.data.message.role);
+		const finals = flat.filter((e) => e.kind === "message" && e.data.message.role !== "user").map((e) => e.data.message.role);
 		expect(finals).toEqual(["assistant", "assistant", "tool", "assistant"]);
-		expect(events.filter((e) => e.kind === "message" && e.data.replaces !== undefined)).toHaveLength(3);
+		expect(flat.filter((e) => e.kind === "message" && e.data.replaces !== undefined)).toHaveLength(3);
 		expect(rig.echoRuns).toEqual(["ping"]);
 
 		// The sidebar row says how large the context is and who answered, without bumping updated_at from intermediate runtime commits.

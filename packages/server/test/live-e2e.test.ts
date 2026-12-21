@@ -9,7 +9,7 @@ import type { Principal } from "@pim/contracts/identity";
 import { Projector } from "@pim/live/projections/projector";
 import { transcriptPage } from "@pim/live/projections/snapshots";
 import { LiveHub } from "@pim/live/server/hub";
-import { LogStore } from "@pim/live/server/log-store";
+import { MemoryEventLog } from "@pim/live/server/log-store";
 import { NatsPulse } from "@pim/live/server/pulse";
 import { startLiveServer, type LiveServer } from "@pim/live/server/ws-server";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
@@ -51,9 +51,10 @@ real("a turn from the Runner to a LiveClient", () => {
 		nats = await startNats();
 		pulse = await NatsPulse.connect(nats.url);
 		rig = await createTurnRig(stack);
-		projector = new Projector(stack.live, { pulse, source: runtimeOutboxSource(stack.live) });
+		const log = new MemoryEventLog({ pool: stack.live });
+		projector = new Projector(stack.live, { pulse, log, source: runtimeOutboxSource(stack.live) });
 		loop = setInterval(() => void projector.drainAll().catch(() => {}), 40);
-		hub = new LiveHub(new LogStore(stack.live), pulse, identity, allow, { heartbeatMs: 200, revalidateMs: 1_000, pumpMs: 2 });
+		hub = new LiveHub(log, pulse, identity, allow, { heartbeatMs: 200, revalidateMs: 1_000, pumpMs: 2 });
 		server = await startLiveServer(hub, stack.live);
 		client = new LiveClient({
 			openSocket: () => new WebSocket(`ws://127.0.0.1:${server.port}/live`, { headers: cookie }) as unknown as LiveSocket,

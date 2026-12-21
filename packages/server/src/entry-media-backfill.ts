@@ -68,11 +68,11 @@ async function inOwner<T>(pool: Pool, owner: string, fn: (client: PoolClient) =>
 }
 
 /** Runs the backfill over every owner and returns what it did per table. */
-export async function backfillEntryMedia(options: BackfillOptions): Promise<{ entries: BackfillTotals; transcripts: BackfillTotals; events: BackfillTotals; /** New objects written (none in a dry run). */ stored: number }> {
+export async function backfillEntryMedia(options: BackfillOptions): Promise<{ entries: BackfillTotals; transcripts: BackfillTotals; /** New objects written (none in a dry run). */ stored: number }> {
 	const { pool, owners, dryRun = false } = options;
 	const batch = Math.max(1, options.batchSize ?? 50);
 	const log = options.log ?? (() => undefined);
-	const result = { entries: zero(), transcripts: zero(), events: zero(), stored: 0 };
+	const result = { entries: zero(), transcripts: zero(), stored: 0 };
 	// Every write goes through here, so `stored` counts the objects that were new.
 	const objects: ObjectStore = {
 		put: async (key, body, put) => {
@@ -117,10 +117,9 @@ export async function backfillEntryMedia(options: BackfillOptions): Promise<{ en
 			if (done) break;
 		}
 
-		// The projections: what Live and the transcript read. Their messages hold the same pictures, shown by address.
+		// The projection the transcript reads (Live's event log is bounded and held outside PostgreSQL, so it holds no pictures to move). Their messages hold the same pictures, shown by address.
 		const projections = [
 			{ totals: result.transcripts, select: "SELECT stream_kind, chat_id, entry_id, message AS body FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND (stream_kind, chat_id, entry_id) > ($2, $3, $4) AND jsonb_path_exists(message, '$.** ? (@.type == \"image\" && exists(@.data))') ORDER BY stream_kind, chat_id, entry_id LIMIT $5", keys: ["stream_kind", "chat_id", "entry_id"], update: "UPDATE pim_projection.chat_transcript_projection SET message = $5::jsonb WHERE owner_id = $1 AND stream_kind = $2 AND chat_id = $3 AND entry_id = $4" },
-			{ totals: result.events, select: "SELECT topic, stream_seq::text AS stream_seq, payload AS body FROM pim_projection.live_event_log WHERE owner_id = $1 AND (topic, stream_seq) > ($2, $3::bigint) AND jsonb_path_exists(payload, '$.** ? (@.type == \"image\" && exists(@.data))') ORDER BY topic, stream_seq LIMIT $4", keys: ["topic", "stream_seq"], update: "UPDATE pim_projection.live_event_log SET payload = $4::jsonb WHERE owner_id = $1 AND topic = $2 AND stream_seq = $3::bigint" },
 		];
 		for (const projection of projections) {
 			let last: string[] = projection.keys.length === 3 ? ["", "", ""] : ["", "0"];

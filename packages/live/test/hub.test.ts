@@ -1,8 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveHub } from "../src/server/hub.ts";
-import { LogStore } from "../src/server/log-store.ts";
+import { MemoryEventLog } from "../src/server/log-store.ts";
 import { MemoryPulse } from "../src/server/pulse.ts";
 import { Projector } from "../src/projections/projector.ts";
+import { transcriptPage } from "../src/projections/snapshots.ts";
 import { type Database, POSTGRES, seeded, startPostgres, until, describeWith } from "./support/infra.ts";
 import { ADA, C1, FakeTransport, FixtureAuthorizer, FixtureIdentity, GRACE, Outbox, P1, P3, addSession, assistant, principal, reset } from "./support/fixtures.ts";
 
@@ -16,7 +17,7 @@ live("Live bridge over PostgreSQL", () => {
 	let pulse: MemoryPulse;
 	let hub: LiveHub;
 	let projector: Projector;
-	let log: LogStore;
+	let log: MemoryEventLog;
 	let identity: FixtureIdentity;
 	let authorizer: FixtureAuthorizer;
 	let entryId = 0;
@@ -32,8 +33,8 @@ live("Live bridge over PostgreSQL", () => {
 		outbox.reset();
 		entryId = 0;
 		pulse = new MemoryPulse({ random: seeded(7) });
-		log = new LogStore(db.pool);
-		projector = new Projector(db.pool, { pulse });
+		log = new MemoryEventLog({ pool: db.pool });
+		projector = new Projector(db.pool, { pulse, log });
 		identity = new FixtureIdentity(db.admin);
 		authorizer = new FixtureAuthorizer();
 		hub = hubWith();
@@ -180,20 +181,44 @@ live("Live bridge over PostgreSQL", () => {
 	});
 
 	it("tells a client whose cursor cannot be served to take a snapshot, with the canonical reason", async () => {
+		// A window that keeps three events per topic: retention removes what the client had.
+		log = new MemoryEventLog({ pool: db.pool, maxEventsPerTopic: 3 });
+		projector = new Projector(db.pool, { pulse, log });
+		hub = hubWith();
 		for (let i = 0; i < 6; i++) await say(`m${i}`);
 		expect((await open(TOPIC, `${P1}:1:99`)).transport.of("snapshot_required")[0]).toEqual({ type: "snapshot_required", topic: TOPIC, reason: "expired" });
 		expect((await open(TOPIC, `${P1}:2:3`)).transport.of("snapshot_required")[0]).toEqual({ type: "snapshot_required", topic: TOPIC, reason: "projection_version" });
-		// Retention removed what the client had.
-		await db.admin.query("DELETE FROM pim_projection.live_event_log WHERE stream_seq <= 3");
 		expect((await open(TOPIC, `${P1}:1:1`)).transport.of("snapshot_required")[0]).toMatchObject({ reason: "expired" });
 		expect((await open(TOPIC, `${P1}:1:4`)).transport.commits(TOPIC)).toEqual([5, 6]);
 		// A hole in the middle of what would be replayed.
-		await db.admin.query("DELETE FROM pim_projection.live_event_log WHERE stream_seq = 5");
-		const holed = await open(TOPIC, `${P1}:1:4`);
+		class Holey extends MemoryEventLog {
+			override async read(ownerId: string, topic: string, after: number, limit: number) {
+				return (await super.read(ownerId, topic, after, limit)).filter((event) => event.seq !== 5);
+			}
+		}
+		const holey = new Holey({ pool: db.pool, maxEventsPerTopic: 3 });
+		for (const event of await log.read(ADA, TOPIC, 0, 10)) await holey.append(ADA, event);
+		const holed = await open(TOPIC, `${P1}:1:4`, principal(ADA, "s1"), new LiveHub(holey, pulse, identity, authorizer, FAST));
 		expect(holed.transport.of("snapshot_required")[0]).toMatchObject({ reason: "gap" });
 		const narrow = hubWith({ maxReplay: 1 });
 		expect((await open(TOPIC, `${P1}:1:4`, principal(ADA, "s1"), narrow)).transport.of("snapshot_required")[0]).toMatchObject({ reason: "expired" });
 		await narrow.close();
+	});
+
+	it("serves the cursor a snapshot hands out even when the log restarted empty, and sends a client with an older cursor to a snapshot", async () => {
+		for (let i = 0; i < 3; i++) await say(`m${i}`);
+		const snapshot = await transcriptPage(db.pool, ADA, C1);
+		expect(snapshot.liveCursor).toBe(`${P1}:1:3`);
+		// The log lost everything (a NATS restart), but PostgreSQL still knows the head.
+		const empty = new MemoryEventLog({ pool: db.pool });
+		const restarted = new LiveHub(empty, pulse, identity, authorizer, FAST);
+		const resumed = await open(TOPIC, snapshot.liveCursor!, principal(ADA, "s1"), restarted);
+		expect(resumed.transport.of("snapshot_required")).toEqual([]);
+		expect(resumed.transport.of("ack")).toHaveLength(1);
+		await say("after");
+		await until(() => resumed.transport.commits(TOPIC).length === 1, "live after the restart");
+		expect((await open(TOPIC, `${P1}:1:1`, principal(ADA, "s1"), restarted)).transport.of("snapshot_required")[0]).toMatchObject({ reason: "expired" });
+		await restarted.close();
 	});
 
 	it("coalesces replaceable partials for a slow client into one coalesced_progress and still delivers the canonical message", async () => {

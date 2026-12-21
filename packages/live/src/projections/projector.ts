@@ -1,5 +1,5 @@
 /**
- * Idempotent projection of committed runtime truth into the read models and the live event log.
+ * Idempotent projection of committed runtime truth into the read models, and (after each commit) the live event log.
  *
  * The projector reads `pim_runtime.runtime_outbox` (one `RuntimeOutboxEvent` per commit, `commitSeq` gapless per
  * partition) and writes only `pim_projection`. It has no handle on tools, models or billing, so replaying history
@@ -12,18 +12,21 @@ import type { JsonValue } from "@earendil-works/pi-ai";
 import { projectEntries, withProvenance } from "@pim/shared/transcript";
 import { type PulseHintRow, serializeCursor } from "@pim/contracts/live-seam";
 import type { PoolClient, Pool } from "pg";
-import { type OutboxPayloads, type OwnerId, type RuntimeOutboxEvent, SIDEBAR_TOPIC, PROJECTED_KINDS, chatTopic, codingTopic } from "../contracts.ts";
+import { type LiveEvent, type OutboxPayloads, type OwnerId, type RuntimeOutboxEvent, SIDEBAR_TOPIC, PROJECTED_KINDS, chatTopic, codingTopic } from "../contracts.ts";
 import { withOwner } from "../owner-tx.ts";
 import { type CommitUnit, type OutboxSource, tableOutboxSource } from "./outbox-source.ts";
+import { type EventLog, MemoryEventLog } from "../server/log-store.ts";
 import type { Pulse } from "../server/pulse.ts";
 
 /** Inline row payload cap on Pulse hints: larger rows fall back to a PostgreSQL read in LiveHub. */
 const MAX_INLINE_PULSE_BYTES = 65_536;
-const TABLES = ["projection_watermarks", "projection_applied", "chat_transcript_projection", "chat_fork_links", "sidebar_session_projection", "coding_thread_projection", "live_event_log", "live_stream_heads"];
+const TABLES = ["projection_watermarks", "projection_applied", "chat_transcript_projection", "chat_fork_links", "sidebar_session_projection", "coding_thread_projection", "live_stream_heads"];
 
 export type ProjectorOptions = {
 	/** Announces new events after they commit. Optional: a Live service finds them in PostgreSQL either way. */
 	pulse?: Pulse;
+	/** Where emitted events go after their transaction commits: what Live replays. PostgreSQL keeps only each topic's head and newest cursor. Default: a memory log of this projector's own, which only a test reads. */
+	log?: EventLog;
 	/** Project only this owner's commits; unset projects any owner's, as a shared projector does. A per-owner shard (a Worker `RunnerDO` for one owner) sets it so its drains never project another owner's commits. */
 	ownerId?: string;
 	/** The projection's version: the outbox events it projects are those stamped with it. Bumped when a projection's logic changes. */
@@ -60,6 +63,7 @@ export class Projector {
 	readonly version: number;
 	readonly #pool: Pool;
 	readonly #pulse: Pulse | undefined;
+	readonly #events: EventLog;
 	readonly #source: OutboxSource;
 	readonly #now: () => number;
 	readonly #ownerId: string | undefined;
@@ -71,6 +75,7 @@ export class Projector {
 	constructor(pool: Pool, options: ProjectorOptions = {}) {
 		this.#pool = pool;
 		this.#pulse = options.pulse;
+		this.#events = options.log ?? new MemoryEventLog({ pool });
 		this.version = options.projectionVersion ?? 1;
 		this.#source = options.source ?? tableOutboxSource(pool);
 		this.#now = options.now ?? Date.now;
@@ -169,7 +174,7 @@ export class Projector {
 	async #applyCommit(ownerId: string, partitionId: string, commit: CommitUnit, expectedPredecessor: number | null): Promise<"applied" | "skipped" | "reset"> {
 		const events = commit.events.filter((event) => event.projectionVersion === this.version);
 		if (events.length === 0 && commit.events.length > 0) return "skipped";
-		const hints: { topic: string; cursor: string; row?: PulseHintRow }[] = [];
+		const hints: { topic: string; cursor: string; row?: PulseHintRow; event: LiveEvent }[] = [];
 		const status = await withOwner(this.#pool, ownerId, async (client) => {
 			// Serialize against an owner-wide rebuild (exclusive) while letting partitions of the same owner project concurrently (shared).
 			await client.query("SELECT pg_advisory_xact_lock_shared(hashtext('pim_projection'), hashtext($1))", [ownerId]);
@@ -190,7 +195,11 @@ export class Projector {
 			await client.query("UPDATE pim_projection.projection_watermarks SET projected_seq = greatest(projected_seq, $3), updated_at = now() WHERE partition_id = $1 AND projection_version = $2", [partitionId, this.version, commit.commitSeq.toString()]);
 			return "applied" as const;
 		});
-		// After the commit, and only a hint: if this is lost, Live finds the rows in PostgreSQL.
+		if (status === "applied" && hints.length > 0) {
+			// After the commit, before the hint: the log is a bounded cache of what PostgreSQL committed. If it cannot be written now, the commit stands and clients that miss the event take a snapshot.
+			await Promise.all(hints.map(({ event }) => this.#events.append(ownerId, event).catch((error) => console.warn(`[live] could not append ${event.topic}#${event.seq} to the event log; clients will resync from snapshots`, error instanceof Error ? error.message : error))));
+		}
+		// Only a hint: if this is lost, Live finds the events in the log, or takes a snapshot.
 		if (status === "applied" && this.#pulse && hints.length > 0) {
 			await Promise.all(hints.map(({ topic, cursor, row }) => this.#pulse!.publish(topic, { ownerId: ownerId as OwnerId, cursor, ...(row ? { row } : {}) }).catch(() => {})));
 		}
@@ -359,23 +368,21 @@ export class Projector {
 	 * Writes what a commit emitted to one topic as the topic's single row for that commit (a cursor names one row per
 	 * topic). Several events fold into one `batch`, in the order they were emitted; one goes out as it is.
 	 */
-	async #log(client: PoolClient, ownerId: string, partitionId: string, commitSeq: bigint, topic: string, list: Emitted[]): Promise<{ topic: string; cursor: string; row?: PulseHintRow }> {
+	async #log(client: PoolClient, ownerId: string, partitionId: string, commitSeq: bigint, topic: string, list: Emitted[]): Promise<{ topic: string; cursor: string; row?: PulseHintRow; event: LiveEvent }> {
 		const only = list.length === 1 ? list[0]! : undefined;
 		const kind = only ? only.kind : "batch";
 		const data = only ? only.data : ({ events: list.map((e) => ({ kind: e.kind, data: e.data })) } as JsonValue);
 		const key = only ? only.replaceableKey : null;
 		const serialized = JSON.stringify(data);
 		const { rows } = await client.query<{ head_seq: string }>(
-			"INSERT INTO pim_projection.live_stream_heads (owner_id, topic, head_seq) VALUES ($1, $2, 1) ON CONFLICT (owner_id, topic) DO UPDATE SET head_seq = live_stream_heads.head_seq + 1 RETURNING head_seq",
-			[ownerId, topic],
+			"INSERT INTO pim_projection.live_stream_heads (owner_id, topic, head_seq, partition_id, projection_version, commit_seq) VALUES ($1, $2, 1, $3, $4, $5) ON CONFLICT (owner_id, topic) DO UPDATE SET head_seq = live_stream_heads.head_seq + 1, partition_id = EXCLUDED.partition_id, projection_version = EXCLUDED.projection_version, commit_seq = EXCLUDED.commit_seq RETURNING head_seq",
+			[ownerId, topic, partitionId, this.version, commitSeq.toString()],
 		);
 		const seq = num(rows[0]!.head_seq);
-		await client.query(
-			"INSERT INTO pim_projection.live_event_log (owner_id, topic, stream_seq, partition_id, commit_seq, projection_version, replaceable_key, event_kind, payload) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-			[ownerId, topic, rows[0]!.head_seq, partitionId, commitSeq.toString(), this.version, key, kind, serialized],
-		);
+		const cursor = { partitionId: partitionId as never, projectionVersion: this.version, commitSeq };
+		const event: LiveEvent = { topic, seq, cursor, kind, replaceableKey: key, data };
 		const row: PulseHintRow | undefined = serialized.length <= MAX_INLINE_PULSE_BYTES ? { seq, kind, data, replaceableKey: key } : undefined;
-		return { topic, cursor: serializeCursor({ partitionId: partitionId as never, projectionVersion: this.version, commitSeq }), ...(row ? { row } : {}) };
+		return { topic, cursor: serializeCursor(cursor), event, ...(row ? { row } : {}) };
 	}
 
 	/**
@@ -388,6 +395,8 @@ export class Projector {
 			await client.query("SELECT pg_advisory_xact_lock(hashtext('pim_projection'), hashtext($1))", [ownerId]);
 			for (const table of TABLES) await client.query(`DELETE FROM pim_projection.${table}`);
 		});
+		// The owner's seqs start again, so what the log holds of them no longer names anything.
+		await this.#events.clearOwner?.(ownerId).catch((error) => console.warn("[live] could not clear the owner's event log", error instanceof Error ? error.message : error));
 		let applied = 0;
 		for (const partitionId of await this.#source.partitionsOf(ownerId, this.version)) applied += await this.drain(ownerId, partitionId);
 		return applied;

@@ -4,7 +4,7 @@ import { Db } from "@pim/app/db";
 import { KeyringCrypto, sealString, openString } from "@pim/app/crypto";
 import type { EnvelopeCrypto } from "@pim/contracts/platform";
 import { LiveHub } from "@pim/live/server/hub";
-import { LogStore } from "@pim/live/server/log-store";
+import { MemoryEventLog } from "@pim/live/server/log-store";
 import type { Pulse } from "@pim/live/server/pulse";
 import { RelayNobody, type RelayBus, type RelayRequest, type RelayStreamMessage } from "@pim/app/relay";
 import { AppLiveIdentity, LiveAuthorizer, publishRevocations } from "@pim/server/identity";
@@ -130,7 +130,7 @@ export function runtimeOf(env: WorkerEnv): IsolateRuntime {
 /** The Live hub over a pool and a pulse: what the snapshot reads authenticate against, and what the relay object serves sockets from. */
 export function hubOf(env: WorkerEnv, pool: Pool, pulse: Pulse): LiveHub {
 	const secure = publicUrlOf(env).startsWith("https:");
-	return new LiveHub(new LogStore(pool), pulse, new AppLiveIdentity(pool, secure), new LiveAuthorizer());
+	return new LiveHub(new MemoryEventLog({ pool }), pulse, new AppLiveIdentity(pool, secure), new LiveAuthorizer());
 }
 
 /** The `LiveRelayDO`'s pulse: subscribers in the object hear publishes made to its internal endpoints and in the object itself. */

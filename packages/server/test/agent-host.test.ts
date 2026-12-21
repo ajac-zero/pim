@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
+import { JetStreamEventLog } from "@pim/live/server/jetstream-log";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -32,6 +33,7 @@ real("the default agent host", () => {
 	let live: Process;
 	let web: Client;
 	let app: App;
+	let events: JetStreamEventLog;
 	let ownerId: string;
 	let chatId: string;
 	let n = 0;
@@ -65,6 +67,7 @@ real("the default agent host", () => {
 	beforeAll(async () => {
 		const stack = await createStack();
 		d = { stack, nats: await startNats(), s3: await startS3(), gatePort: await freePort(), ingressSecret: "ingress" };
+		events = await JetStreamEventLog.connect(d.nats.url, { pool: stack.live });
 		app = new App(connectApp(stack.url("gate"), 4), new MemoryObjectStore());
 		gate = await start(d, "gate", {}, KEK);
 		web = new Client(base(gate), d.ingressSecret);
@@ -112,6 +115,7 @@ real("the default agent host", () => {
 	afterAll(async () => {
 		await Promise.allSettled([live?.close(), maintenance?.close(), runner?.close(), gate?.close()]);
 		await app?.db.end();
+		await events?.close();
 		d?.nats.stop();
 		await d?.s3.stop();
 		await d?.stack.drop();
@@ -431,7 +435,7 @@ real("the default agent host", () => {
 		const listed = await web.call("GET", `/api/sessions/${chat}/messages`);
 		expect(JSON.stringify(listed.json.messages)).not.toContain("A3");
 		// Open apps are told which messages went, and the chat goes on from there.
-		expect((await d.stack.admin.query("SELECT 1 FROM pim_projection.live_event_log WHERE topic = $1 AND event_kind = 'message.removed'", [`chat:${chat}`])).rowCount).toBeGreaterThan(0);
+		expect((await events.read(ownerId, `chat:${chat}`, 0, 500)).filter((e) => e.kind === "message.removed").length).toBeGreaterThan(0);
 		await turn("four", "A4");
 		// A chat at work is refused, and nothing leaves it: the person stops it first.
 		let release!: () => void;

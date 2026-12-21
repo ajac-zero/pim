@@ -86,10 +86,8 @@ export function transcriptPage(pool: Pool, ownerId: string, id: string, options:
 				),
 				cursor_row AS (
 					SELECT partition_id, projection_version, commit_seq
-					FROM pim_projection.live_event_log
-					WHERE owner_id = $1 AND topic = $6
-					ORDER BY stream_seq DESC
-					LIMIT 1
+					FROM pim_projection.live_stream_heads
+					WHERE owner_id = $1 AND topic = $6 AND partition_id IS NOT NULL
 				)
 				SELECT
 					coalesce(
@@ -143,10 +141,8 @@ export function sidebarPage(pool: Pool, ownerId: string, options: { after?: stri
 				),
 				cursor_row AS (
 					SELECT partition_id, projection_version, commit_seq
-					FROM pim_projection.live_event_log
-					WHERE owner_id = $1 AND topic = $7
-					ORDER BY stream_seq DESC
-					LIMIT 1
+					FROM pim_projection.live_stream_heads
+					WHERE owner_id = $1 AND topic = $7 AND partition_id IS NOT NULL
 				)
 				SELECT
 					coalesce(

@@ -1,4 +1,4 @@
-# NATS Core cluster: fanout of commit events between Runners and Live. No JetStream and no source of truth: a lost message is recovered from PostgreSQL by cursor.
+# NATS Core cluster: fanout of commit events between Runners and Live, plus one bounded in-memory JetStream stream (PIM_LIVE) holding Live's replay window. No source of truth: a lost message or window is recovered from PostgreSQL by cursor and snapshot.
 apiVersion: v1
 kind: ConfigMap
 metadata: { name: pim-nats }
@@ -9,6 +9,11 @@ data:
     server_name: $POD_NAME
     max_payload: 8388608
     write_deadline: "5s"
+    # Memory-only: nothing is persisted. store_dir sits on an emptyDir because the root filesystem is read-only.
+    jetstream {
+      max_mem_store: 128MB
+      store_dir: "/data/jetstream"
+    }
     cluster {
       name: pim
       port: 6222
@@ -65,8 +70,8 @@ spec:
           livenessProbe: { httpGet: { path: /healthz, port: monitor }, periodSeconds: 10, failureThreshold: 6 }
           resources: { requests: { cpu: 100m, memory: 128Mi }, limits: { cpu: "1", memory: 512Mi } }
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
-          volumeMounts: [{ name: config, mountPath: /etc/nats, readOnly: true }]
-      volumes: [{ name: config, configMap: { name: pim-nats } }]
+          volumeMounts: [{ name: config, mountPath: /etc/nats, readOnly: true }, { name: jetstream, mountPath: /data/jetstream }]
+      volumes: [{ name: config, configMap: { name: pim-nats } }, { name: jetstream, emptyDir: { sizeLimit: 64Mi } }]
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

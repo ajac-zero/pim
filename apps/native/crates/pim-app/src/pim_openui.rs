@@ -203,9 +203,31 @@ fn render_stack(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El 
     c
 }
 
+fn is_panel_component(name: &str) -> bool {
+    matches!(
+        name,
+        "Card" | "Stack" | "BarChart" | "LineChart" | "PieChart" | "Table" | "Form" | "Callout" | "Tabs"
+    )
+}
+
 fn render_row(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
     let kids = prop_children(el, "children");
     let keys = sibling_keys(key, &kids);
+    let gap = gap_px(el, 12.0);
+    let has_panels = kids.len() > 1 && kids.iter().any(|c| is_panel_component(&c.name));
+    if has_panels && ctx.max_w >= 560.0 {
+        let n = kids.len() as f32;
+        let col_w = ((ctx.max_w - gap * (n - 1.0)) / n).max(200.0);
+        let prev_w = ctx.max_w;
+        ctx.max_w = col_w;
+        let mut r = row().key(key.to_string()).w_full().items_start().gap(gap);
+        for (child, ck) in kids.into_iter().zip(keys) {
+            let rendered = render_node(child, ui, &ck, ctx);
+            r = r.child(col().grow(1.0).min_w(0.0).child(rendered));
+        }
+        ctx.max_w = prev_w;
+        return r;
+    }
     let mut r = row().key(key.to_string()).w_full().wrap().center_y().gap(gap_px(el, 10.0));
     for (child, ck) in kids.into_iter().zip(keys) {
         r = r.child(render_node(child, ui, &ck, ctx));
@@ -855,15 +877,24 @@ fn render_bar_chart(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El 
     if !title.is_empty() {
         c = c.child(text(title).font(font(14.5, 600.0)).color(ctx.t.foreground));
     }
-    for (lbl, val) in pts {
+    let palette = [
+        ctx.t.primary,
+        Color::srgba(0x28B87DFF),
+        Color::srgba(0xF2A62EFF),
+        Color::srgba(0x9E75F5FF),
+        Color::srgba(0x2EBDD9FF),
+        Color::srgba(0xEB5C85FF),
+    ];
+    for (idx, (lbl, val)) in pts.into_iter().enumerate() {
         let w = ((val.abs() / max_v) as f32 * bar_max_w).max(4.0);
+        let fill = palette[idx % palette.len()];
         c = c.child(
             row()
                 .w_full()
                 .gap(10.0)
                 .center_y()
-                .child(col().w(90.0).child(text(lbl).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground)))
-                .child(row().grow(1.0).child(col().h(16.0).w(w).radius(6.0).fill(ctx.t.primary)))
+                .child(col().w(96.0).child(text(lbl).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground).truncate()))
+                .child(row().grow(1.0).child(col().h(16.0).w(w).radius(6.0).fill(fill)))
                 .child(text(format_num(val)).font(ctx.t.meta_font(600.0)).color(ctx.t.foreground)),
         );
     }
@@ -871,7 +902,82 @@ fn render_bar_chart(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El 
 }
 
 fn render_line_chart(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
-    render_bar_chart(el, ui, key, ctx)
+    let title = prop_str(el, "title");
+    let pts = extract_chart_points(el, ui);
+    let min_v = pts.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min);
+    let max_v = pts.iter().map(|(_, v)| *v).fold(f64::NEG_INFINITY, f64::max);
+    let span = (max_v - min_v).abs().max(1e-6);
+    let first = pts.first().map(|(_, v)| *v).unwrap_or(0.0);
+    let last = pts.last().map(|(_, v)| *v).unwrap_or(0.0);
+    let up = last >= first;
+    let trend_color = if up { Color::srgba(0x28C280FF) } else { Color::srgba(0xEB5C6BFF) };
+    let area_color = trend_color.alpha(0.24);
+    let chart_h = 132.0f32;
+
+    let mut hdr = row().w_full().center_y().gap(8.0);
+    if !title.is_empty() {
+        hdr = hdr.child(text(title).font(font(14.5, 600.0)).color(ctx.t.foreground).truncate().shrink());
+    }
+    hdr = hdr.child(rune::spacer());
+    if !pts.is_empty() {
+        let pct = if first.abs() > 1e-6 { (last - first) / first * 100.0 } else { 0.0 };
+        hdr = hdr.child(
+            row()
+                .px(8.0)
+                .py(3.0)
+                .radius(999.0)
+                .fill(trend_color.alpha(0.14))
+                .border(1.0, trend_color.alpha(0.35))
+                .child(text(format!("{}{:.1}%", if pct >= 0.0 { "+" } else { "" }, pct)).font(ctx.t.meta_font(600.0)).color(trend_color)),
+        );
+    }
+
+    let mut cols = row().w_full().h(chart_h + 24.0).gap(6.0).items_end();
+    for (lbl, val) in &pts {
+        let norm = ((*val - min_v) / span) as f32;
+        let bar_h = (norm * (chart_h - 18.0) + 18.0).clamp(10.0, chart_h);
+        cols = cols.child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(5.0)
+                .child(
+                    col()
+                        .w_full()
+                        .h(bar_h)
+                        .radius(5.0)
+                        .fill(area_color)
+                        .border_sides([3.0, 0.0, 0.0, 0.0], trend_color),
+                )
+                .child(text(lbl.clone()).font(font(10.5, 500.0)).color(ctx.t.muted_foreground).truncate()),
+        );
+    }
+
+    let range_line = if !pts.is_empty() {
+        row()
+            .w_full()
+            .child(text(format!("Low {}", format_num(min_v))).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground))
+            .child(rune::spacer())
+            .child(text(format!("Latest {}", format_num(last))).font(ctx.t.meta_font(600.0)).color(ctx.t.foreground))
+            .child(rune::spacer())
+            .child(text(format!("High {}", format_num(max_v))).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground))
+    } else {
+        row()
+    };
+
+    col()
+        .key(key.to_string())
+        .w_full()
+        .px(18.0)
+        .py(16.0)
+        .radius(14.0)
+        .gap(12.0)
+        .fill(ctx.t.surface)
+        .border(1.0, ctx.t.border)
+        .child(hdr)
+        .child(cols)
+        .child(range_line)
 }
 
 fn render_pie_chart(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {

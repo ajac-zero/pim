@@ -343,11 +343,66 @@ fn render_table(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El 
         .fill(ctx.t.surface)
         .border(1.0, ctx.t.border);
 
+    let col_count = headers
+        .len()
+        .max(
+            rows.iter()
+                .map(|r| match r.props.get("cells") {
+                    Some(Value::List(xs)) => xs.len(),
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0),
+        )
+        .max(1);
+
+    // Content-aware column weights so long text (Thread/Role) gets room while numbers/badges stay compact.
+    let mut weights = vec![1.0f32; col_count];
+    for c_idx in 0..col_count {
+        let mut max_len = headers.get(c_idx).map(|h| h.chars().count()).unwrap_or(4);
+        let mut has_row_actions = false;
+        let mut all_badges = !rows.is_empty();
+        for r_el in &rows {
+            if let Some(Value::List(xs)) = r_el.props.get("cells") {
+                match xs.get(c_idx) {
+                    Some(Value::Element(child)) => {
+                        if child.name == "Row" || child.name == "Button" {
+                            has_row_actions = true;
+                            all_badges = false;
+                        } else if child.name != "Badge" {
+                            all_badges = false;
+                        }
+                    }
+                    Some(val) => {
+                        all_badges = false;
+                        let s = val_to_string(&eval_value(ui, val));
+                        max_len = max_len.max(s.chars().count());
+                    }
+                    None => {}
+                }
+            }
+        }
+        weights[c_idx] = if has_row_actions {
+            1.45
+        } else if all_badges {
+            0.95
+        } else if max_len > 36 {
+            2.6
+        } else if max_len > 20 {
+            1.7
+        } else if max_len <= 10 {
+            0.7
+        } else {
+            1.0
+        };
+    }
+
     if !headers.is_empty() {
-        let mut hrow = row().w_full().px(18.0).py(12.0).gap(12.0).center_y();
-        for h in &headers {
+        let mut hrow = row().w_full().px(18.0).py(11.0).gap(12.0).center_y();
+        for (c_idx, h) in headers.iter().enumerate() {
+            let w = weights.get(c_idx).copied().unwrap_or(1.0);
             hrow = hrow.child(
-                col().grow(1.0).min_w(0.0).child(text(h.clone()).font(ctx.t.body_font(600.0)).color(ctx.t.foreground).wrap()),
+                col().grow(w).min_w(0.0).items_start().child(text(h.clone()).font(ctx.t.meta_font(600.0)).color(ctx.t.muted_foreground).wrap()),
             );
         }
         box_el = box_el.child(hrow);
@@ -373,9 +428,9 @@ fn render_table(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El 
             Some(Value::List(xs)) => xs.as_slice(),
             _ => &[],
         };
-        let mut r_view = row().key(format!("{key}/row-{r_idx}")).w_full().px(18.0).py(12.0).gap(12.0).center_y();
-        let col_count = headers.len().max(cells.len()).max(1);
+        let mut r_view = row().key(format!("{key}/row-{r_idx}")).w_full().px(18.0).py(11.0).gap(12.0).center_y();
         for c_idx in 0..col_count {
+            let w = weights.get(c_idx).copied().unwrap_or(1.0);
             let cell_el = match cells.get(c_idx) {
                 Some(Value::Element(child)) => render_node(child, ui, &format!("{key}/r{r_idx}c{c_idx}"), ctx),
                 Some(val) => {
@@ -384,7 +439,7 @@ fn render_table(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El 
                 }
                 None => rune_el(),
             };
-            r_view = r_view.child(col().grow(1.0).min_w(0.0).child(cell_el));
+            r_view = r_view.child(col().grow(w).min_w(0.0).items_start().child(cell_el));
         }
         box_el = box_el.child(r_view);
     }
@@ -729,10 +784,10 @@ fn render_button(el: &Element, key: &str, ctx: &Ctx) -> El {
     let lbl_a11y = label.clone();
     row()
         .key(key.to_string())
-        .w_full()
-        .py(10.0)
-        .px(18.0)
-        .radius(999.0)
+        .py(6.5)
+        .px(13.0)
+        .radius(9.0)
+        .continuous_corners()
         .center()
         .fill(fill)
         .border(1.0, border)
@@ -742,7 +797,7 @@ fn render_button(el: &Element, key: &str, ctx: &Ctx) -> El {
             sync_drafts(st.openui());
             st.openui().controller.act(&lbl_act, form.as_deref(), on_click.as_ref());
         })
-        .child(text(label).font(ctx.t.body_font(600.0)).color(fg))
+        .child(text(label).font(ctx.t.meta_font(600.0)).color(fg))
 }
 
 fn extract_chart_points(el: &Element, ui: &OpenUiState) -> Vec<(String, f64)> {

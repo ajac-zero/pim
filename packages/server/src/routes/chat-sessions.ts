@@ -58,10 +58,10 @@ export async function sessionView(app: App, p: Principal, id: string) {
  */
 async function forkPoint(app: App, p: Principal, chat: string, message: string, before: boolean): Promise<string | null | undefined> {
 	return app.db.owner(p.ownerId, async (tx) => {
-		const rows = (sql: string, ...values: unknown[]) => tx.query(`SELECT entry_id, message FROM pim_projection.chat_transcript_projection WHERE stream_kind = 'chat' AND chat_id = $1 AND NOT partial AND ${sql}`, [chat, ...values]).then((r) => r.rows);
+		const rows = (sql: string, ...values: unknown[]) => tx.query(`SELECT entry_id, message FROM pim_projection.chat_transcript_resolved(public.pim_current_owner_id(), $1) WHERE NOT partial AND ${sql}`, [chat, ...values]).then((r) => r.rows);
 		const found = (await rows("entry_id = $2", message))[0];
 		if (!found || found.message.role !== (before ? "user" : "assistant")) return undefined;
-		const after = `position ${before ? "<" : ">"} (SELECT position FROM pim_projection.chat_transcript_projection WHERE stream_kind = 'chat' AND chat_id = $1 AND entry_id = $2)`;
+		const after = `position ${before ? "<" : ">"} (SELECT position FROM pim_projection.chat_transcript_resolved(public.pim_current_owner_id(), $1) WHERE entry_id = $2)`;
 		if (before) return (await rows(`${after} ORDER BY position DESC LIMIT 1`, message))[0]?.entry_id ?? null;
 		const calls = new Set<string>((found.message.parts as { type: string; id?: string }[]).flatMap((part) => (part.type === "tool-call" ? [part.id!] : [])));
 		let end = message;

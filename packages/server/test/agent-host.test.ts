@@ -461,7 +461,7 @@ real("the default agent host", () => {
 	}, 180_000);
 
 	it("forks a chat at a message of the agent's, or before one of the person's so it can be sent again changed", async () => {
-		const shown = async (chat: string) => (await d.stack.admin.query("SELECT entry_id, message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position", [chat])).rows as { entry_id: string; message: { role: string; parts: { text?: string }[] } }[];
+		const shown = async (chat: string) => (await d.stack.admin.query("SELECT entry_id, message FROM pim_projection.chat_transcript_resolved((SELECT owner_id FROM pim_app.conversations WHERE public_chat_id = $1::uuid), $1::text) WHERE NOT partial ORDER BY position", [chat])).rows as { entry_id: string; message: { role: string; parts: { text?: string }[] } }[];
 		const texts = async (chat: string) => JSON.stringify((await shown(chat)).map((r) => r.message));
 		const turn = async (chat: string, text: string, answer: string) => {
 			faux.setResponses([fauxAssistantMessage(answer)] as never);

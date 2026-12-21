@@ -22,7 +22,7 @@ import type { RuntimeOutboxEvent } from "@pim/contracts/runtime-seam";
 import { Db } from "@pim/runtime/db";
 import { PgPiStorage } from "@pim/runtime/storage";
 import type { Provenance } from "@pim/shared/transcript";
-import { onlyNative, provenanceOfEntry } from "./send-provenance.ts";
+import { provenanceOfEntry } from "./send-provenance.ts";
 import { withOwner } from "@pim/live/owner-tx";
 import type { CommitUnit, OutboxSource } from "@pim/live/projections/outbox-source";
 import type { Pool } from "pg";
@@ -149,21 +149,18 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 		const { calls, reply } = await provenanceOfEntry(read, ownerId, conversation, entry, partial);
 		return { ...(Object.keys(calls).length > 0 ? { provenance: calls } : {}), ...(reply === undefined ? {} : { replyProvenance: reply }) };
 	};
-	// A fork starts with what its parent said up to the entry it forked at, which is none of its own entries: the transcript it shows is made of them.
+	// A fork starts with what its parent said up to the entry it forked at, which is none of its own entries: the transcript it shows is read along this link, not copied.
 	if (changes.some((c) => c.type === "conversation")) {
 		const forked = await withOwner(pool, ownerId, (client) =>
-			client.query<{ parent_at: string }>("SELECT parent_at FROM pim_runtime.conversations WHERE owner_id = $1 AND partition_id = $2 AND id = $3 AND parent_conversation_id IS NOT NULL", [ownerId, partitionId, conversationId]),
+			client.query<{ parent_at: string; parent_chat_id: string }>(
+				`SELECT c.parent_at, p.public_chat_id AS parent_chat_id FROM pim_runtime.conversations c
+				 JOIN pim_runtime.conversation_partitions p ON p.owner_id = c.owner_id AND p.conversation_id = c.parent_conversation_id
+				 WHERE c.owner_id = $1 AND c.partition_id = $2 AND c.id = $3 AND c.parent_conversation_id IS NOT NULL AND c.parent_at IS NOT NULL`,
+				[ownerId, partitionId, conversationId],
+			),
 		);
-		if (forked.rows[0]) {
-			let cursor: never | undefined;
-			do {
-				const page = await storage.scanEntries({ conversationId: conversationId as never, order: "ascending", maxEntryId: Number(forked.rows[0].parent_at) as never }, 500, cursor, BACKGROUND_CONTEXT);
-				// What the parent's entries recorded is kept only for those the runtime committed itself: an imported entry's model is not known to be the one that answered.
-				const own = await onlyNative((sql, params) => withOwner(pool, ownerId, (client) => client.query(sql, params)), ownerId, page.items);
-				for (const entry of own) events.push(event("chat.entry", { entry, ...(await provenanceOf(entry, Number(entry.conversationId))) }));
-				cursor = page.next as never;
-			} while (cursor !== undefined);
-		}
+		const link = forked.rows[0];
+		if (link) events.push(event("chat.fork", { parentChatId: link.parent_chat_id, parentAt: Number(link.parent_at) }));
 	}
 	const entryIds = changes.filter((c) => c.type === "entry").map((c) => c.id);
 	const written: EntryRecord[] = [];

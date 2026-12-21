@@ -24,9 +24,11 @@ export type OutboxPayloads = {
 	"chat.ui_state": { entryId: string; block: string; state: JsonValue };
 	/** A chat was deleted: its sidebar and transcript projections are removed, and open clients are told. The chat is `publicChatId`. */
 	"chat.deleted": Record<string, never>;
+	/** A fork of `parentChatId`, which shows the parent's entries up to `parentAt` (an entry id) without copying them. */
+	"chat.fork": { parentChatId: string; parentAt: number };
 	"coding.thread": { threadId: string; title?: string | null; harness?: string; state?: string; running?: boolean; unread?: boolean; updatedAt?: number; summary?: Record<string, JsonValue> };
 };
-export const PROJECTED_KINDS: readonly string[] = ["chat.entry", "chat.meta", "chat.ui_state", "chat.deleted", "coding.thread"];
+export const PROJECTED_KINDS: readonly string[] = ["chat.entry", "chat.meta", "chat.ui_state", "chat.deleted", "chat.fork", "coding.thread"];
 
 /** A topic of the Live WebSocket: `sidebar`, `chat:<public chat id>` or `coding:<thread id>`. Ids are restricted so a topic can't carry a NATS wildcard or separator. */
 export const SIDEBAR_TOPIC = "sidebar";

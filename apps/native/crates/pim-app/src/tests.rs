@@ -222,7 +222,7 @@ impl Harness {
     fn open_menu_page(&mut self, slug: &str) {
         match slug {
             "files" => self.click("hd-files"),
-            "coding" => self.click("hd-coding"),
+            "coding" => { self.rt.update(|s, _| s.open_page(crate::tabs::PageKind::Coding)); self.frames(2); },
             "triggers" => self.click("hd-schedule"),
             "settings" => self.click("hd-settings"),
             other => {

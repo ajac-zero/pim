@@ -215,3 +215,54 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
         .child(reply_bar);
     card
 }
+
+/// Floating bottom-right action pill when an OpenUI app is opened standalone from the Apps tab:
+/// instead of surfacing an unrelated previous chat, offers a fresh chat with the app's author agent.
+pub fn standalone_app_pip(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
+    let path = s.canvas.file.as_ref().map(|f| f.path.clone()).unwrap_or_default();
+    let author = s.app_author_agent(&path);
+    let author_name = author.map(|a| a.name.clone()).unwrap_or_else(|| "Groves".into());
+    let app_title = s
+        .apps_meta
+        .get(&path)
+        .and_then(|m| m.title.clone())
+        .or_else(|| s.canvas.file.as_ref().and_then(|f| f.title.clone()))
+        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("this app").to_string());
+    let w = 276.0f32;
+    let h = 48.0f32;
+    let x = (viewport.0 - w - 20.0).max(16.0);
+    let y = (viewport.1 - h - 20.0).max(56.0);
+    let open_p = path.clone();
+    row()
+        .key("pip-standalone-new-chat")
+        .absolute(x, y)
+        .size(w, h)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .radius(24.0)
+        .continuous_corners()
+        .fill(t.background)
+        .border(1.0, t.card_border)
+        .shadow(6.0, 24.0, t.shadow_color)
+        .role("button")
+        .label(format!("New chat with {author_name}"))
+        .on_press(move |s: &mut Pim| s.start_new_chat_for_app(&open_p))
+        .child(agent_avatar(s, author, &author_name, 26.0, t))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(format!("New chat · {author_name}")).font(font(12.5, 600.0)).color(t.foreground).truncate().shrink())
+                .child(text(format!("Ask about {app_title}")).font(font(11.0, 400.0)).color(t.muted_foreground).truncate().shrink()),
+        )
+        .child(
+            row()
+                .size(26.0, 26.0)
+                .radius(13.0)
+                .center()
+                .fill(t.primary)
+                .child(icon_el(LucideIcon::Plus, 13.0, t.primary_foreground)),
+        )
+}

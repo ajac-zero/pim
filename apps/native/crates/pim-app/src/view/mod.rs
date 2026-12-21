@@ -1,3 +1,4 @@
+mod apps;
 mod auth;
 mod canvas;
 mod chat;
@@ -173,8 +174,12 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
             .child(sidebar::collapsed_top_bar(s, t, leading, viewport.0))
             .child(stage)
     };
-    if s.canvas_open() && s.active_chat_id().is_some() {
-        frame = frame.child(pip::pip_chat(s, t, k, viewport, layer));
+    if s.canvas_open() {
+        if s.standalone_canvas {
+            frame = frame.child(pip::standalone_app_pip(s, t, viewport));
+        } else if s.active_chat_id().is_some() {
+            frame = frame.child(pip::pip_chat(s, t, k, viewport, layer));
+        }
     }
     frame
 }
@@ -199,6 +204,7 @@ fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), layer
         TabKind::Page(page) => match page {
             PageKind::Agents => lists::agents(s, t, k, layer),
             PageKind::Files => pages::files(s, t),
+            PageKind::Apps => apps::apps(s, t),
             PageKind::Coding => coding::coding(s, t, k, layer),
             PageKind::Outpost => pages::outposts(s, t),
             PageKind::Approvals => lists::approvals(s, t),

@@ -208,6 +208,16 @@ pub struct OpenFile {
     pub reload_seq: u64,
 }
 
+#[derive(Clone)]
+pub struct CachedCanvasFile {
+    pub path: String,
+    pub kind: FileKind2,
+    pub text: String,
+    pub sha256: Option<String>,
+    pub title: Option<String>,
+    pub web_url: Option<String>,
+}
+
 impl OpenFile {
     pub fn dirty(&self) -> bool {
         self.edit.text != self.saved
@@ -341,6 +351,14 @@ pub struct Pim {
     pub canvas_tabs: Vec<String>,
     pub canvas_active: Option<String>,
     pub canvas_titles: HashMap<String, String>,
+    /// Instant in-memory cache of loaded workspace files so switching Canvas tabs is 0ms with no Loading flash.
+    pub canvas_file_cache: HashMap<String, CachedCanvasFile>,
+    /// Listing of OpenUI apps in /workspace/apps for the Apps tab.
+    pub apps_entries: Loadable<Vec<FileEntry>>,
+    /// Parsed metadata (@title, @subtitle, @author, @theme, @banner) for OpenUI apps.
+    pub apps_meta: HashMap<String, crate::pim_openui::OpenUiMeta>,
+    /// True when the active Canvas app was opened standalone from the Apps tab (PiP offers New Chat with author).
+    pub standalone_canvas: bool,
 }
 
 impl HostState for Pim {
@@ -441,6 +459,10 @@ impl Pim {
             canvas_tabs: Vec::new(),
             canvas_active: None,
             canvas_titles: HashMap::new(),
+            canvas_file_cache: HashMap::new(),
+            apps_entries: Loadable::default(),
+            apps_meta: HashMap::new(),
+            standalone_canvas: false,
         }
     }
 
@@ -961,7 +983,8 @@ impl Pim {
                             self.load_approvals();
                         }
                     }
-                    PageKind::Coding => self.load_coding(),
+                    PageKind::Apps => self.load_apps(),
+            PageKind::Coding => self.load_coding(),
                     PageKind::Files => self.load_files(),
                     PageKind::Settings => {}
                 }
@@ -1032,17 +1055,20 @@ impl Pim {
     }
 
     pub fn open_chat(&mut self, id: &str) {
+        self.standalone_canvas = false;
         self.tabs.open_chat(id);
         self.sync_active_tab();
     }
 
     pub fn new_chat(&mut self, agent: Option<String>) {
+        self.standalone_canvas = false;
         let chosen = agent.or_else(|| self.agents.iter().find(|a| a.default).or(self.agents.first()).map(|a| a.id.clone()));
         self.tabs.open_new_chat(chosen);
         self.sync_active_tab();
     }
 
     pub fn open_page(&mut self, page: PageKind) {
+        self.standalone_canvas = false;
         self.tabs.open_page(page);
         self.sync_active_tab();
     }
@@ -1940,20 +1966,71 @@ impl Pim {
         self.canvas.inline_ui_title = None;
         self.tabs.active_tab_mut().canvas_open = true;
         self.reply_mode = None;
-        self.canvas.file = Some(OpenFile {
-            path: path.to_string(),
-            kind,
-            edit: TextEdit::new(""),
-            saved: String::new(),
-            sha256: None,
-            loading: true,
-            saving: false,
-            editing: false,
-            error: None,
-            web_url: None,
-            title: None,
-            reload_seq: 0,
-        });
+        // Save current loaded file to cache before switching so going back is 0ms.
+        if let Some(cur) = self.canvas.file.as_ref() {
+            if !cur.loading && cur.kind != FileKind2::Image {
+                self.canvas_file_cache.insert(
+                    cur.path.clone(),
+                    CachedCanvasFile {
+                        path: cur.path.clone(),
+                        kind: cur.kind,
+                        text: cur.saved.clone(),
+                        sha256: cur.sha256.clone(),
+                        title: cur.title.clone(),
+                        web_url: cur.web_url.clone(),
+                    },
+                );
+            }
+        }
+        let cached = self.canvas_file_cache.get(path).cloned();
+        if let Some(c) = cached {
+            let key = format!("file:{}", c.path);
+            let meta = if c.kind == FileKind2::OpenUi { Some(crate::pim_openui::parse_meta(&c.text)) } else { None };
+            if let Some(m) = meta.as_ref() {
+                if let Some(title) = m.title.as_ref() {
+                    self.canvas_titles.insert(c.path.clone(), title.clone());
+                }
+                if let Some(banner) = m.banner.as_ref() {
+                    self.request_image(banner);
+                }
+                self.apps_meta.insert(c.path.clone(), m.clone());
+            }
+            self.canvas.file = Some(OpenFile {
+                path: c.path.clone(),
+                kind: c.kind,
+                edit: TextEdit::new(c.text.clone()),
+                saved: c.text.clone(),
+                sha256: c.sha256.clone(),
+                loading: false,
+                saving: false,
+                editing: false,
+                error: None,
+                web_url: c.web_url.clone(),
+                title: c.title.clone().or_else(|| meta.and_then(|m| m.title)),
+                reload_seq: 0,
+            });
+            if c.kind == FileKind2::OpenUi {
+                if !self.ui.has(&key) {
+                    self.ui.feed(&key, &c.text, true);
+                }
+                self.ui.focus(&key);
+            }
+        } else {
+            self.canvas.file = Some(OpenFile {
+                path: path.to_string(),
+                kind,
+                edit: TextEdit::new(""),
+                saved: String::new(),
+                sha256: None,
+                loading: true,
+                saving: false,
+                editing: false,
+                error: None,
+                web_url: None,
+                title: None,
+                reload_seq: 0,
+            });
+        }
         if kind == FileKind2::Image {
             if let Some(file) = self.canvas.file.as_mut() {
                 file.loading = false;
@@ -1973,13 +2050,42 @@ impl Pim {
             {
                 let target = target.clone();
                 move |s, read, tx| {
-                    let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target) else { return };
                     let text = read.text();
+                    let new_sha = read.sha256.clone();
+                    let meta = if target.ends_with(".openui") { Some(crate::pim_openui::parse_meta(&text)) } else { None };
+                    if let Some(m) = meta.as_ref() {
+                        if let Some(title) = m.title.as_ref() {
+                            s.canvas_titles.insert(target.clone(), title.clone());
+                        }
+                        if let Some(banner) = m.banner.as_ref() {
+                            s.request_image(banner);
+                        }
+                        s.apps_meta.insert(target.clone(), m.clone());
+                    }
+                    s.canvas_file_cache.insert(
+                        target.clone(),
+                        CachedCanvasFile {
+                            path: target.clone(),
+                            kind,
+                            text: text.clone(),
+                            sha256: new_sha.clone(),
+                            title: meta.as_ref().and_then(|m| m.title.clone()),
+                            web_url: None,
+                        },
+                    );
+                    let Some(file) = s.canvas.file.as_mut().filter(|f| f.path == target) else { return };
+                    let unchanged = !file.loading && file.sha256.is_some() && file.sha256 == new_sha;
+                    if unchanged {
+                        return;
+                    }
                     file.edit = TextEdit::new(text.clone());
                     file.saved = text;
-                    file.sha256 = read.sha256;
+                    file.sha256 = new_sha;
                     file.loading = false;
                     file.editing = false;
+                    if let Some(t) = meta.and_then(|m| m.title) {
+                        file.title = Some(t);
+                    }
                     if file.kind == FileKind2::OpenUi {
                         let (key, source) = (file.key(), file.saved.clone());
                         s.ui.feed(&key, &source, true);
@@ -2100,6 +2206,87 @@ impl Pim {
                 }
             },
         );
+    }
+
+    pub fn load_apps(&mut self) {
+        self.apps_entries.loading = true;
+        self.run_with(
+            |c| c.list_files("/workspace/apps"),
+            |s, listing, _| {
+                let openui_paths: Vec<String> = listing
+                    .entries
+                    .iter()
+                    .filter(|e| e.name.ends_with(".openui"))
+                    .map(|e| e.path.clone())
+                    .collect();
+                s.apps_entries = Loadable { data: Some(listing.entries), loading: false, error: None };
+                for path in openui_paths {
+                    let p = path.clone();
+                    s.run_with(
+                        move |c| c.read_file(&p),
+                        move |s, read, tx| {
+                            let txt = read.text();
+                            let meta = crate::pim_openui::parse_meta(&txt);
+                            if let Some(title) = meta.title.as_ref() {
+                                s.canvas_titles.insert(path.clone(), title.clone());
+                            }
+                            if let Some(banner) = meta.banner.as_ref() {
+                                s.request_image(banner);
+                            }
+                            s.apps_meta.insert(path.clone(), meta.clone());
+                            s.canvas_file_cache.insert(
+                                path.clone(),
+                                CachedCanvasFile {
+                                    path: path.clone(),
+                                    kind: FileKind2::OpenUi,
+                                    text: txt,
+                                    sha256: read.sha256,
+                                    title: meta.title,
+                                    web_url: None,
+                                },
+                            );
+                            tx.instant();
+                        },
+                        |_, _, _| {},
+                    );
+                }
+            },
+            |s, e, _| {
+                s.apps_entries.loading = false;
+                if e.is_unauthorized() {
+                    s.fail(e);
+                } else {
+                    s.apps_entries.error = Some(e.message());
+                }
+            },
+        );
+    }
+
+    pub fn app_author_agent(&self, path: &str) -> Option<&Agent> {
+        let wanted = self.apps_meta.get(path).and_then(|m| m.author.as_deref());
+        if let Some(name) = wanted {
+            if let Some(a) = self.agents.iter().find(|a| a.name.eq_ignore_ascii_case(name)) {
+                return Some(a);
+            }
+        }
+        self.agents.iter().find(|a| a.default).or_else(|| self.agents.first())
+    }
+
+    pub fn open_standalone_app(&mut self, path: &str) {
+        self.standalone_canvas = true;
+        self.open_canvas_tab(path);
+    }
+
+    pub fn start_new_chat_for_app(&mut self, path: &str) {
+        let agent_id = self.app_author_agent(path).map(|a| a.id.clone());
+        self.standalone_canvas = false;
+        self.new_chat(agent_id);
+        let app_title = self
+            .apps_meta
+            .get(path)
+            .and_then(|m| m.title.clone())
+            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
+        self.composer = TextEdit::new(format!("Let's work on {app_title} ({path}): "));
     }
 
     pub fn load_coding(&mut self) {

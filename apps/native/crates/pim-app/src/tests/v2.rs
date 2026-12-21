@@ -4,7 +4,7 @@ use super::*;
 fn arc_shell_sidebar_and_new_tab_work_together() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
     assert!(h.has("arc-shell") && h.has("sidebar") && h.has("sidebar-favorites") && h.has("sidebar-chats"));
-    assert!(h.has("hd-search") && h.has("hd-files") && h.has("hd-coding") && h.has("hd-schedule") && h.has("hd-computers"));
+    assert!(h.has("hd-search") && h.has("hd-files") && h.has("hd-apps") && h.has("hd-schedule") && h.has("hd-computers"));
 
     // Collapsing and re-expanding the sidebar via toggle button works cleanly.
     h.click("sidebar-toggle");
@@ -134,7 +134,7 @@ fn sidebar_polish_icon_favorites_collapsed_clearance_footer_and_pinned_chats() {
 
     // 2. Favorites are a single horizontal row of 4 icon-only buttons.
     let (fx, fy) = h.rt.find("hd-files").expect("hd-files");
-    let (cx, cy) = h.rt.find("hd-coding").expect("hd-coding");
+    let (cx, cy) = h.rt.find("hd-apps").expect("hd-apps");
     let (sx, sy) = h.rt.find("hd-schedule").expect("hd-schedule");
     let (mx, my) = h.rt.find("hd-computers").expect("hd-computers");
     assert!((fy - cy).abs() < 1.0 && (fy - sy).abs() < 1.0 && (fy - my).abs() < 1.0);

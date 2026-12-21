@@ -15,20 +15,113 @@ use crate::state::Pim;
 use crate::theme::Tokens;
 use crate::widgets::{BODY, font};
 
+/// Optional metadata parsed from leading @key: value comment pragmas in .openui files.
+#[derive(Clone, Default, Debug)]
+pub struct OpenUiMeta {
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub author: Option<String>,
+    pub theme: Option<String>,
+    pub banner: Option<String>,
+}
+
+pub fn parse_meta(source: &str) -> OpenUiMeta {
+    let mut m = OpenUiMeta::default();
+    for line in source.lines().take(24) {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("//")
+            .or_else(|| trimmed.strip_prefix('#'))
+            .map(str::trim);
+        let Some(rest) = rest else {
+            if !trimmed.is_empty() {
+                break;
+            }
+            continue;
+        };
+        if let Some((k, v)) = rest.strip_prefix('@').and_then(|r| r.split_once(':')) {
+            let val = v.trim().to_string();
+            if val.is_empty() {
+                continue;
+            }
+            match k.trim().to_ascii_lowercase().as_str() {
+                "title" => m.title = Some(val),
+                "subtitle" | "description" => m.subtitle = Some(val),
+                "author" | "agent" => m.author = Some(val),
+                "theme" | "accent" => m.theme = Some(val.to_ascii_lowercase()),
+                "banner" | "image" => m.banner = Some(val),
+                _ => {}
+            }
+        }
+    }
+    m
+}
+
+pub fn theme_accent(theme: Option<&str>, fallback: Color) -> Color {
+    match theme {
+        Some("emerald") | Some("green") => Color::srgba(0x24C986FF),
+        Some("amber") | Some("gold") | Some("orange") => Color::srgba(0xF2A62EFF),
+        Some("violet") | Some("purple") | Some("indigo") => Color::srgba(0x9B74F5FF),
+        Some("cyan") | Some("sky") | Some("teal") => Color::srgba(0x2ABCE0FF),
+        Some("rose") | Some("pink") | Some("coral") => Color::srgba(0xEB5C85FF),
+        _ => fallback,
+    }
+}
+
 /// Render the live Pim v3 OpenUI document tree into a Rune El.
 pub fn render(s: &Pim, max_w: f32, t: &Tokens, k: &Kit) -> El {
     let ui = s.openui_ref();
     let Some(root) = ui.controller.tree() else {
         return rune_el().size(1.0, 1.0);
     };
-    let mut ctx = Ctx { max_w, t, k, form: None };
-    render_node(root, ui, "root", &mut ctx)
+    let meta = s
+        .canvas
+        .file
+        .as_ref()
+        .map(|f| parse_meta(&f.saved))
+        .unwrap_or_default();
+    let accent = theme_accent(meta.theme.as_deref(), t.primary);
+    let accent_fg = if matches!(meta.theme.as_deref(), Some("amber" | "gold" | "orange" | "emerald" | "green" | "cyan" | "sky")) {
+        Color::srgba(0x0B0F14FF)
+    } else {
+        t.primary_foreground
+    };
+    let card_border = if meta.theme.is_some() {
+        accent.alpha(0.24)
+    } else {
+        t.border
+    };
+    let mut ctx = Ctx { max_w, t, k, accent, accent_fg, card_border, form: None };
+    let tree = render_node(root, ui, "root", &mut ctx);
+    if let Some(banner_path) = meta.banner.as_deref() {
+        let banner_h = 116.0f32;
+        let banner_el = match s.images.get(banner_path.trim()) {
+            Some(crate::images::Slot::Ready { pixels, .. }) => rune_el().pixels_fit(pixels, rune::SurfaceFit::Fill)
+                .key(format!("openui-banner-{banner_path}"))
+                .w_full()
+                .h(banner_h)
+                .radius(14.0)
+                .border(1.0, accent.alpha(0.35)),
+            _ => row()
+                .key(format!("openui-banner-ph-{banner_path}"))
+                .w_full()
+                .h(banner_h)
+                .radius(14.0)
+                .fill(accent.alpha(0.10))
+                .border(1.0, accent.alpha(0.25)),
+        };
+        return col().w_full().min_w(0.0).gap(14.0).child(banner_el).child(tree);
+    }
+    tree
 }
 
 struct Ctx<'a> {
     max_w: f32,
     t: &'a Tokens,
     k: &'a Kit,
+    accent: Color,
+    accent_fg: Color,
+    card_border: Color,
     form: Option<String>,
 }
 
@@ -242,12 +335,13 @@ fn render_card(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
     let mut c = col()
         .key(key.to_string())
         .w_full()
+        .min_w(0.0)
         .px(20.0)
         .py(18.0)
         .radius(16.0)
         .gap(14.0)
         .fill(ctx.t.surface)
-        .border(1.0, ctx.t.border);
+        .border(1.0, ctx.card_border);
     if !title.is_empty() {
         c = c.child(text(title).font(font(15.5, 600.0)).color(ctx.t.foreground).wrap());
     }
@@ -597,9 +691,9 @@ fn render_text_input(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx, numer
             st.openui().controller.set_field(fm.as_deref(), comp, &nm, val);
         });
 
-    let mut c = col().key(format!("{key}/wrap")).w_full().gap(6.0);
+    let mut c = col().key(format!("{key}/wrap")).w_full().min_w(0.0).gap(6.0);
     if !label.is_empty() {
-        c = c.child(text(label).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground));
+        c = c.child(text(label).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground).wrap());
     }
     c.child(
         row()
@@ -631,7 +725,7 @@ fn render_select(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
         }
     };
 
-    let mut pills = row().w_full().wrap().gap(8.0);
+    let mut pills = row().w_full().min_w(0.0).wrap().gap(8.0);
     for (idx, opt) in options.iter().enumerate() {
         let selected = opt == &cur;
         let opt_val = opt.clone();
@@ -641,11 +735,11 @@ fn render_select(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
         pills = pills.child(
             row()
                 .key(format!("{key}/opt-{idx}"))
-                .px(12.0)
-                .py(7.0)
-                .radius(10.0)
-                .fill(if selected { ctx.t.primary } else { ctx.t.background })
-                .border(1.0, if selected { ctx.t.primary } else { ctx.t.border })
+                .px(11.0)
+                .py(6.5)
+                .radius(9.0)
+                .fill(if selected { ctx.accent } else { ctx.t.background })
+                .border(1.0, if selected { ctx.accent } else { ctx.t.border })
                 .role("button")
                 .on_press(move |st: &mut Pim| {
                     let v = Value::Str(opt_val.clone());
@@ -657,14 +751,14 @@ fn render_select(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
                 .child(
                     text(opt.clone())
                         .font(ctx.t.meta_font(500.0))
-                        .color(if selected { ctx.t.primary_foreground } else { ctx.t.foreground }),
+                        .color(if selected { ctx.accent_fg } else { ctx.t.foreground }),
                 ),
         );
     }
 
-    let mut c = col().key(format!("{key}/wrap")).w_full().gap(6.0);
+    let mut c = col().key(format!("{key}/wrap")).w_full().min_w(0.0).gap(6.0);
     if !label.is_empty() {
-        c = c.child(text(label).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground));
+        c = c.child(text(label).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground).wrap());
     }
     c.child(pills)
 }
@@ -690,20 +784,23 @@ fn render_checkbox(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
     let fm = form.clone();
     let box_ui = row()
         .size(18.0, 18.0)
+        
         .radius(5.0)
         .center()
-        .fill(if checked { ctx.t.primary } else { ctx.t.background })
-        .border(1.5, if checked { ctx.t.primary } else { ctx.t.border })
+        .fill(if checked { ctx.accent } else { ctx.t.background })
+        .border(1.5, if checked { ctx.accent } else { ctx.t.border })
         .child(if checked {
-            text("\u{2713}").font(font(12.0, 700.0)).color(ctx.t.primary_foreground)
+            text("\u{2713}").font(font(12.0, 700.0)).color(ctx.accent_fg)
         } else {
             rune_el()
         });
 
     row()
         .key(key.to_string())
+        .w_full()
+        .min_w(0.0)
         .gap(10.0)
-        .center_y()
+        .items_start()
         .role("checkbox")
         .on_press(move |st: &mut Pim| {
             let next = Value::Bool(!checked);
@@ -712,8 +809,13 @@ fn render_checkbox(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
             }
             st.openui().controller.set_field(fm.as_deref(), "Checkbox", &nm, next);
         })
-        .child(box_ui)
-        .child(text(label).font(ctx.t.body_font(400.0)).color(ctx.t.foreground).wrap())
+        .child(col().py(2.0).child(box_ui))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(label).font(ctx.t.body_font(400.0)).color(ctx.t.foreground).wrap()),
+        )
 }
 
 fn render_form(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
@@ -752,14 +854,14 @@ fn render_form(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
         .px(16.0)
         .radius(999.0)
         .center()
-        .fill(ctx.t.primary)
+        .fill(ctx.accent)
         .role("button")
         .label(submit_label.clone())
         .on_press(move |st: &mut Pim| {
             sync_drafts(st.openui());
             st.openui().controller.act(&lbl_act, Some(&form_id), on_submit.as_ref());
         })
-        .child(text(submit_label).font(ctx.t.body_font(600.0)).color(ctx.t.primary_foreground));
+        .child(text(submit_label).font(ctx.t.body_font(600.0)).color(ctx.accent_fg));
 
     c.child(submit_btn)
 }
@@ -799,7 +901,7 @@ fn render_button(el: &Element, key: &str, ctx: &Ctx) -> El {
         "secondary" => (ctx.t.surface, ctx.t.border, ctx.t.foreground),
         "ghost" => (Color::TRANSPARENT, Color::TRANSPARENT, ctx.t.foreground),
         "destructive" => (ctx.t.destructive, ctx.t.destructive, Color::WHITE),
-        _ => (ctx.t.primary, ctx.t.primary, ctx.t.primary_foreground),
+        _ => (ctx.accent, ctx.accent, ctx.accent_fg),
     };
 
     let lbl_act = label.clone();
@@ -868,12 +970,13 @@ fn render_bar_chart(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El 
     let mut c = col()
         .key(key.to_string())
         .w_full()
+        .min_w(0.0)
         .px(18.0)
         .py(16.0)
         .radius(14.0)
         .gap(10.0)
         .fill(ctx.t.surface)
-        .border(1.0, ctx.t.border);
+        .border(1.0, ctx.card_border);
     if !title.is_empty() {
         c = c.child(text(title).font(font(14.5, 600.0)).color(ctx.t.foreground));
     }
@@ -984,25 +1087,48 @@ fn render_pie_chart(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El 
     let title = prop_str(el, "title");
     let pts = extract_chart_points(el, ui);
     let total: f64 = pts.iter().map(|(_, v)| v.max(0.0)).sum::<f64>().max(1e-6);
+    let palette = [
+        ctx.accent,
+        Color::srgba(0x28B87DFF),
+        Color::srgba(0xF2A62EFF),
+        Color::srgba(0x9E75F5FF),
+        Color::srgba(0x2EBDD9FF),
+        Color::srgba(0xEB5C85FF),
+    ];
     let mut c = col()
         .key(key.to_string())
         .w_full()
+        .min_w(0.0)
         .px(18.0)
         .py(16.0)
         .radius(14.0)
-        .gap(8.0)
+        .gap(10.0)
         .fill(ctx.t.surface)
-        .border(1.0, ctx.t.border);
+        .border(1.0, ctx.card_border);
     if !title.is_empty() {
         c = c.child(text(title).font(font(14.5, 600.0)).color(ctx.t.foreground));
     }
-    for (lbl, val) in pts {
+    let mut seg_bar = row().w_full().h(12.0).gap(3.0);
+    for (idx, (_, val)) in pts.iter().enumerate() {
+        let w = (*val).max(0.0) as f32;
+        if w <= 0.0 {
+            continue;
+        }
+        let col_c = palette[idx % palette.len()];
+        seg_bar = seg_bar.child(col().grow(w).min_w(4.0).h(12.0).radius(6.0).fill(col_c));
+    }
+    c = c.child(seg_bar);
+    for (idx, (lbl, val)) in pts.into_iter().enumerate() {
         let pct = (val.max(0.0) / total) * 100.0;
+        let col_c = palette[idx % palette.len()];
         c = c.child(
             row()
                 .w_full()
-                .justify_between()
-                .child(text(lbl).font(ctx.t.body_font(400.0)).color(ctx.t.foreground))
+                .center_y()
+                .gap(8.0)
+                .child(col().size(9.0, 9.0).radius(5.0).fill(col_c))
+                .child(text(lbl).font(ctx.t.body_font(400.0)).color(ctx.t.foreground).truncate().shrink())
+                .child(rune::spacer())
                 .child(text(format!("{} ({:.0}%)", format_num(val), pct)).font(ctx.t.meta_font(600.0)).color(ctx.t.muted_foreground)),
         );
     }

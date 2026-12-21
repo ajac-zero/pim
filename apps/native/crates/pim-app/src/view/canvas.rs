@@ -231,6 +231,7 @@ fn file_view(s: &Pim, file: &OpenFile, content_w: f32, t: &Tokens, k: &Kit, laye
         row().w_full().justify_center().child(body)
     };
     col()
+        .key(format!("canvas-scroll-{}", file.path))
         .w_full()
         .grow(1.0)
         .min_h(0.0)

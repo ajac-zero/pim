@@ -431,6 +431,44 @@ pub fn agent_avatar_with_status(s: &Pim, agent: Option<&pim_client::model::Agent
     row().size(size, size).shrink().child(base).child(badge)
 }
 
+
+/// Crisp native rotating arc spinner (subtle ring track + bright 115-degree rounded arc).
+pub fn spinner_el(phase: f32, size: f32, t: &Tokens) -> El {
+    let r = (size * 0.5 - 2.5).max(4.0);
+    let cx = size * 0.5;
+    let cy = size * 0.5;
+    let segs = 28usize;
+    let track_pts: Vec<[f32; 2]> = (0..=segs)
+        .map(|i| {
+            let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            [cx + r * a.cos(), cy + r * a.sin()]
+        })
+        .collect();
+    let arc_segs = 14usize;
+    let start = phase * std::f32::consts::TAU;
+    let sweep = std::f32::consts::TAU * 0.32;
+    let arc_pts: Vec<[f32; 2]> = (0..=arc_segs)
+        .map(|i| {
+            let a = start + (i as f32 / arc_segs as f32) * sweep;
+            [cx + r * a.cos(), cy + r * a.sin()]
+        })
+        .collect();
+    let shape = Shape::new()
+        .stroke_with(track_pts, false, 2.4, LineCap::Round, t.border.alpha(0.55))
+        .stroke_with(arc_pts, false, 2.6, LineCap::Round, t.primary);
+    canvas(shape).size(size, size)
+}
+
+/// Centered full-pane loading spinner.
+pub fn centered_spinner(phase: f32, t: &Tokens) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(120.0)
+        .center()
+        .child(spinner_el(phase, 28.0, t))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

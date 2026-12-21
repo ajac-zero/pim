@@ -359,6 +359,8 @@ pub struct Pim {
     pub apps_meta: HashMap<String, crate::pim_openui::OpenUiMeta>,
     /// True when the active Canvas app was opened standalone from the Apps tab (PiP offers New Chat with author).
     pub standalone_canvas: bool,
+    /// Continuous 0..1 rotation phase for the native loading spinner.
+    pub spin_phase: f32,
 }
 
 impl HostState for Pim {
@@ -463,6 +465,7 @@ impl Pim {
             apps_entries: Loadable::default(),
             apps_meta: HashMap::new(),
             standalone_canvas: false,
+            spin_phase: 0.0,
         }
     }
 
@@ -562,6 +565,7 @@ impl Pim {
         self.load_approvals();
         self.load_notifications();
         self.load_mcp_servers();
+        self.load_apps();
         if let Some(kind) = self.launch_tab.take() {
             self.open_tab_kind(kind);
         }
@@ -2281,6 +2285,18 @@ impl Pim {
             }
         }
         self.agents.iter().find(|a| a.default).or_else(|| self.agents.first())
+    }
+
+    pub fn is_view_loading(&self) -> bool {
+        self.canvas.file.as_ref().is_some_and(|f| f.loading)
+            || self.apps_entries.loading
+            || self.canvas.entries.loading
+            || self.coding.loading
+            || self.outposts.loading
+            || self.approvals.loading
+            || self.triggers.list.loading
+            || self.notifications.loading
+            || (self.active_chat_id().is_some() && self.active_tree().is_none())
     }
 
     pub fn open_standalone_app(&mut self, path: &str) {

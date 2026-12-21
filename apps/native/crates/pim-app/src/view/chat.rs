@@ -269,7 +269,7 @@ fn centered_row(center_w: f32, pad_x: f32, left: Option<El>, center: El, right: 
 
 fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: bool, pane_w: f32) -> El {
     let Some(chat) = &s.chat else {
-        return col().w_full().grow(1.0).min_h(0.0).center().child(meta("Loading…", t.muted_foreground));
+        return centered_spinner(s.spin_phase, t);
     };
     let tree = s.active_tree();
     let style = markdown_style(t, k);

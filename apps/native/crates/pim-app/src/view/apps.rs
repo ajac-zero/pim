@@ -33,7 +33,18 @@ pub fn apps(s: &Pim, t: &Tokens) -> El {
     entries.sort_by(|a, b| a.name.cmp(&b.name));
 
     let content = if s.apps_entries.loading && entries.is_empty() {
-        col().w_full().py(48.0).center().child(meta("Loading apps…", t.muted_foreground))
+        {
+            let mut grid = col().w_full().gap(16.0);
+            for row_i in 0..2 {
+                let mut r = row().w_full().gap(16.0);
+                for col_i in 0..2 {
+                    let idx = row_i * 2 + col_i;
+                    r = r.child(col().grow(1.0).min_w(0.0).child(skeleton_app_card(idx, t)));
+                }
+                grid = grid.child(r);
+            }
+            grid
+        }
     } else if entries.is_empty() {
         col()
             .w_full()
@@ -152,5 +163,32 @@ fn app_card(s: &Pim, path: &str, filename: &str, app_meta: &OpenUiMeta, t: &Toke
                         .on_press(move |s: &mut Pim| s.open_standalone_app(&open_p2))
                         .child(text("Open".to_string()).font(t.meta_font(600.0)).color(rune::Color::srgba(0x0B0F14FF))),
                 ),
+        )
+}
+
+fn skeleton_app_card(idx: usize, t: &Tokens) -> El {
+    col()
+        .key(format!("app-skel-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(14.0)
+        .radius(14.0)
+        .continuous_corners()
+        .gap(10.0)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .child(row().w_full().h(92.0).radius(10.0).continuous_corners().fill(t.muted.alpha(0.55)))
+        .child(row().w(180.0).h(16.0).radius(6.0).fill(t.muted.alpha(0.65)))
+        .child(row().w_full().h(12.0).radius(5.0).fill(t.muted.alpha(0.40)))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(row().size(20.0, 20.0).radius(10.0).fill(t.muted.alpha(0.55)))
+                .child(row().w(64.0).h(12.0).radius(5.0).fill(t.muted.alpha(0.40)))
+                .child(spacer())
+                .child(row().w(58.0).h(26.0).radius(8.0).fill(t.muted.alpha(0.55))),
         )
 }

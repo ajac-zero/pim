@@ -188,7 +188,7 @@ fn tab_display_name(s: &Pim, tab: &str) -> String {
 
 fn file_view(s: &Pim, file: &OpenFile, content_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     if file.loading {
-        return col().w_full().grow(1.0).center().child(meta("Loading…", t.muted_foreground));
+        return centered_spinner(s.spin_phase, t);
     }
     if file.kind == FileKind2::WebApp || (file.kind == FileKind2::Html && !file.editing) {
         return web_app_host(file, t);
@@ -261,7 +261,7 @@ fn inline_openui(s: &Pim, key: &str, content_w: f32, t: &Tokens, k: &Kit, layer:
     if s.ui.is_live(key) && s.ui.has(key) {
         let controller = &s.ui.live_ref().controller;
         if controller.tree().is_none() {
-            return col().key("canvas-openui").w_full().grow(1.0).center().child(meta("Loading…", t.muted_foreground));
+            return centered_spinner(s.spin_phase, t).key("canvas-openui");
         }
         let _ = layer;
         let view = crate::pim_openui::render(s, content_w, t, k);
@@ -282,7 +282,7 @@ fn openui(s: &Pim, file: &OpenFile, content_w: f32, t: &Tokens, k: &Kit, layer: 
         let controller = &s.ui.live_ref().controller;
         if controller.tree().is_none() {
             if controller.pending_fetch_count() > 0 {
-                return col().key("canvas-openui").w_full().py(24.0).center().child(meta("Loading data…", t.muted_foreground));
+                return centered_spinner(s.spin_phase, t).key("canvas-openui");
             }
             let detail = controller.problems().first().map(|p| p.message.clone()).unwrap_or_else(|| "No root".into());
             return col().key("canvas-openui").w_full().gap(8.0).child(text(detail).font(t.meta_font(400.0)).color(t.muted_foreground).wrap());

@@ -53,19 +53,6 @@ fn chat_header(s: &Pim, t: &Tokens, pane_w: f32) -> El {
     let title = s.active_chat_id().and_then(|id| s.session(id)).map(|sess| sess.display_title().to_string()).unwrap_or_else(|| "New chat".into());
     let agent = s.current_agent();
     let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
-    let agent_pill = row()
-        .h(24.0)
-        .pl(4.0)
-        .pr(9.0)
-        .gap(6.0)
-        .radius(12.0)
-        .continuous_corners()
-        .center_y()
-        .fill(t.frame_tile)
-        .border(1.0, t.border)
-        .child(agent_avatar(s, agent, agent_name, 16.0, t))
-        .child(text(agent_name.to_string()).font(font(12.0, 500.0)).color(t.muted_foreground));
-
     let mut left = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
     if !s.sidebar_open {
         left = left.child(
@@ -85,8 +72,8 @@ fn chat_header(s: &Pim, t: &Tokens, pane_w: f32) -> El {
         );
     }
     left = left
-        .child(text(title).key("chat-title").font(font(14.5, 600.0)).color(t.foreground).truncate().shrink())
-        .child(agent_pill);
+        .child(agent_avatar(s, agent, agent_name, 22.0, t))
+        .child(text(title).key("chat-title").font(font(14.5, 600.0)).color(t.foreground).truncate().shrink());
 
     let mut right = row().gap(6.0).center_y();
     let narrow = pane_w < 640.0;
@@ -145,6 +132,27 @@ fn chat_header(s: &Pim, t: &Tokens, pane_w: f32) -> El {
             right = right.child(done_btn);
         }
 
+        if let Some(chat_id) = s.active_chat_id().map(str::to_string) {
+            let pinned = s.is_chat_pinned(&chat_id);
+            let pin_id = chat_id.clone();
+            right = right.child(
+                row()
+                    .key(format!("pin-chat-{chat_id}"))
+                    .size(30.0, 30.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .center()
+                    .role("button")
+                    .label(if pinned { "Unpin chat" } else { "Pin chat" })
+                    .help(if pinned { "Unpin chat" } else { "Pin chat" })
+                    .checked(pinned)
+                    .focusable(true)
+                    .fill(if pinned { t.secondary } else { Color::TRANSPARENT })
+                    .hover_fill(t.secondary)
+                    .child(icon_el(LucideIcon::Pin, 14.5, if pinned { t.primary } else { t.muted_foreground }))
+                    .on_press(move |s: &mut Pim| s.toggle_pin_chat(&pin_id)),
+            );
+        }
         let gauge = context_usage_fraction(s);
         right = right
             .child(toolbar_icon_button(

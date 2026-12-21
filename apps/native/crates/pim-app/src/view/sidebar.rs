@@ -338,13 +338,17 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
         .child(list)
 }
 
-fn chat_row(s: &Pim, sess: &Session, active: bool, pinned: bool, t: &Tokens) -> El {
+fn chat_row(s: &Pim, sess: &Session, active: bool, _pinned: bool, t: &Tokens) -> El {
     let id = sess.id.clone();
-    let pin_id = sess.id.clone();
     let title = sess.display_title().to_string();
     let waiting = s.approvals_for(&sess.id).count() > 0;
     let running = sess.busy;
     let unread = !active && sess.unread;
+    let agent = sess.agent.as_ref().and_then(|r| s.agents.iter().find(|a| a.id == r.id));
+    let agent_name = agent
+        .map(|a| a.name.as_str())
+        .or_else(|| sess.agent.as_ref().map(|r| r.name.as_str()))
+        .unwrap_or("Pim");
 
     let indicator = if waiting {
         Some(t.warning)
@@ -356,32 +360,13 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, pinned: bool, t: &Tokens) -> 
         None
     };
 
-    let pin_btn = row()
-        .key(format!("pin-chat-{}", sess.id))
-        .size(22.0, 22.0)
-        .radius(6.0)
-        .continuous_corners()
-        .center()
-        .role("button")
-        .label(if pinned { "Unpin chat" } else { "Pin chat" })
-        .help(if pinned { "Unpin chat" } else { "Pin chat" })
-        .checked(pinned)
-        .focusable(true)
-        .hover_fill(t.frame_active)
-        .child(icon_el(
-            LucideIcon::Pin,
-            12.0,
-            if pinned { t.primary } else { t.muted_foreground.alpha(0.55) },
-        ))
-        .on_press(move |s: &mut Pim| s.toggle_pin_chat(&pin_id));
-
     let mut r = row()
         .key(format!("sb-chat-{}", sess.id))
         .w_full()
         .h(32.0)
-        .pl(9.0)
-        .pr(5.0)
-        .gap(6.0)
+        .pl(8.0)
+        .pr(8.0)
+        .gap(8.0)
         .radius(8.0)
         .continuous_corners()
         .center_y()
@@ -392,6 +377,7 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, pinned: bool, t: &Tokens) -> 
         .focusable(true)
         .fill(if active { t.frame_active } else { Color::TRANSPARENT })
         .hover_fill(if active { t.frame_active } else { t.frame_tile_hover })
+        .child(agent_avatar(s, agent, agent_name, 18.0, t))
         .child(
             text(title)
                 .font(font(13.0, if active { 600.0 } else { 400.0 }))
@@ -405,7 +391,7 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, pinned: bool, t: &Tokens) -> 
         r = r.child(dot(6.0, c));
     }
 
-    r.child(pin_btn).on_press(move |s: &mut Pim| s.open_chat(&id))
+    r.on_press(move |s: &mut Pim| s.open_chat(&id))
 }
 
 fn sidebar_footer(s: &Pim, t: &Tokens) -> El {

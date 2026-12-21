@@ -14,7 +14,7 @@ use crate::widgets::*;
 /// Widest the pill grows: the reading column.
 pub const PILL_MAX_WIDTH: f32 = 760.0;
 /// Room the transcript keeps clear at its end so the last message is never under the floating pill.
-pub const CLEARANCE: f32 = 104.0;
+pub const CLEARANCE: f32 = 188.0;
 
 /// The floating composer, drawn in an overlay that lets the transcript beneath keep scrolling.
 pub fn composer_overlay(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {

@@ -144,8 +144,9 @@ fn sidebar_polish_icon_favorites_collapsed_clearance_footer_and_pinned_chats() {
     assert!(h.has("hd-menu"));
     assert!(h.rt.find_all_by_role("button", "Account and pages").len() == 1);
 
-    // 4. Pinning a chat shows the PINNED section; unpinning hides it again.
+    // 4. Pinning a chat from the chat header shows the PINNED section; unpinning hides it again.
     let chat_id = h.rt.state.sidebar.sessions[0].id.clone();
+    h.click(&format!("sb-chat-{chat_id}"));
     let pin_key = format!("pin-chat-{chat_id}");
     assert!(h.has(&pin_key));
     h.click(&pin_key);

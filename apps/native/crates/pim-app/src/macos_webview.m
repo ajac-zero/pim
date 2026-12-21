@@ -130,6 +130,7 @@ static void pim_wv_log(NSString *msg) {
 @end
 
 static PimWebPanel *g_panel = nil;
+static NSView *g_mask_view = nil;
 static WKWebView *g_webview = nil;
 static PimWebViewDelegate *g_nav_delegate = nil;
 static __weak NSWindow *g_parent = nil;
@@ -170,15 +171,16 @@ static NSWindow *pim_find_host_window(void) {
 }
 
 static void pim_update_cutout_mask(void) {
-    if (!g_panel || !g_panel.contentView || !g_panel.contentView.layer) return;
-    NSRect bounds = g_panel.contentView.bounds;
+    if (!g_panel || !g_mask_view || !g_mask_view.layer) return;
+    NSRect bounds = g_mask_view.bounds;
     CGFloat w = bounds.size.width;
     CGFloat h = bounds.size.height;
 
     if (!g_has_excl || g_last_excl_local.size.width < 1.0 || g_last_excl_local.size.height < 1.0) {
         g_panel.hasCutout = NO;
         g_panel.cutoutRect = NSZeroRect;
-        g_panel.contentView.layer.mask = nil;
+        g_mask_view.layer.mask = nil;
+        [g_panel invalidateShadow];
         return;
     }
 
@@ -205,11 +207,11 @@ static void pim_update_cutout_mask(void) {
         CGPathAddRect(path, NULL, NSRectToCGRect(cutout));
     }
 
-    CAShapeLayer *mask = (CAShapeLayer *)g_panel.contentView.layer.mask;
+    CAShapeLayer *mask = (CAShapeLayer *)g_mask_view.layer.mask;
     if (![mask isKindOfClass:[CAShapeLayer class]]) {
         mask = [CAShapeLayer layer];
         mask.fillRule = kCAFillRuleEvenOdd;
-        g_panel.contentView.layer.mask = mask;
+        g_mask_view.layer.mask = mask;
     }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -217,6 +219,7 @@ static void pim_update_cutout_mask(void) {
     mask.path = path;
     [CATransaction commit];
     CGPathRelease(path);
+    [g_panel invalidateShadow];
 }
 
 static void pim_reposition_panel(void) {
@@ -236,8 +239,11 @@ static void pim_reposition_panel(void) {
     if (!NSEqualRects(g_panel.frame, inScreen)) {
         [g_panel setFrame:inScreen display:YES];
     }
-    if (!NSEqualRects(g_webview.frame, g_panel.contentView.bounds)) {
-        g_webview.frame = g_panel.contentView.bounds;
+    if (g_mask_view && !NSEqualRects(g_mask_view.frame, g_panel.contentView.bounds)) {
+        g_mask_view.frame = g_panel.contentView.bounds;
+    }
+    if (g_webview && g_mask_view && !NSEqualRects(g_webview.frame, g_mask_view.bounds)) {
+        g_webview.frame = g_mask_view.bounds;
     }
     pim_update_cutout_mask();
 }
@@ -352,11 +358,20 @@ void pim_macos_webview_sync(
             } @catch (NSException *ignored) {
                 (void)ignored;
             }
-            g_webview = [[WKWebView alloc] initWithFrame:g_panel.contentView.bounds configuration:cfg];
+            g_mask_view = [[NSView alloc] initWithFrame:g_panel.contentView.bounds];
+            g_mask_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            g_mask_view.wantsLayer = YES;
+            [g_panel.contentView addSubview:g_mask_view];
+            g_webview = [[WKWebView alloc] initWithFrame:g_mask_view.bounds configuration:cfg];
             g_webview.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            @try {
+                [g_webview setValue:@NO forKey:@"drawsBackground"];
+            } @catch (NSException *ignored) {
+                (void)ignored;
+            }
             g_nav_delegate = [[PimWebViewDelegate alloc] init];
             g_webview.navigationDelegate = g_nav_delegate;
-            [g_panel.contentView addSubview:g_webview];
+            [g_mask_view addSubview:g_webview];
             pim_wv_log(@"created PimWebPanel + WKWebView (full-canvas + PiP cutout)");
         }
 

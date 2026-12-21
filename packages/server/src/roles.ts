@@ -22,7 +22,8 @@ import { runnerMayStart } from "@pim/ops/backup/reconcile";
 import { createPimMetrics, instrumentPool, monitorEventLoop } from "@pim/ops/observability/signals";
 import { Projector } from "@pim/live/projections/projector";
 import { LiveHub } from "@pim/live/server/hub";
-import { LogStore } from "@pim/live/server/log-store";
+import { type EventLog, MemoryEventLog } from "@pim/live/server/log-store";
+import { JetStreamEventLog } from "@pim/live/server/jetstream-log";
 import { NatsPulse, type Pulse } from "@pim/live/server/pulse";
 import { liveEndpoint } from "@pim/live/server/ws-server";
 import { runtimePoolConfig, Db as RuntimeDb } from "@pim/runtime/db";
@@ -278,7 +279,9 @@ export async function startLive(config: ProcessConfig, env: Env, host: Host, hoo
 	const metrics = metricsOf(host);
 	const live = instrumentPool(pool(config, "foreground"), metrics, "live");
 	const secure = config.publicUrl.startsWith("https:");
-	const hub = new LiveHub(new LogStore(live), pulse, new AppLiveIdentity(live, secure), new LiveAuthorizer(), noticeDemand ? { onConnectionsChange: (connections) => noticeDemand.set(connections > 0) } : {});
+	// The replay window: a bounded JetStream stream when NATS is there, this process's memory otherwise. Either way the heads stay in PostgreSQL, and a cursor the window lost is resynced from a snapshot.
+	const log: EventLog = config.natsUrl ? await JetStreamEventLog.connect(config.natsUrl, { pool: live }) : new MemoryEventLog({ pool: live });
+	const hub = new LiveHub(log, pulse, new AppLiveIdentity(live, secure), new LiveAuthorizer(), noticeDemand ? { onConnectionsChange: (connections) => noticeDemand.set(connections > 0) } : {});
 	const endpoint = liveEndpoint(hub, live, { paths: ["/api/ws", "/live"] });
 	host.handle((req, res) => {
 		if (!(req.url ?? "").startsWith("/snapshot/")) return false;
@@ -286,7 +289,7 @@ export async function startLive(config: ProcessConfig, env: Env, host: Host, hoo
 		return true;
 	});
 	host.upgrade((req, socket, head) => endpoint.upgrade(req, socket, head));
-	const projector = new Projector(live, { pulse, source: combineSources(runtimeOutboxSource(live), forgeOutboxSource(live), chatFeedSource(live)) });
+	const projector = new Projector(live, { pulse, log, source: combineSources(runtimeOutboxSource(live), forgeOutboxSource(live), chatFeedSource(live)) });
 	const stopLoop = projectorLoop(projector, config.databaseUrl, hooks.pollMs ?? 500, wakeBus);
 	metrics.websockets.collect(() => metrics.websockets.set(hub.connections, { service: "live" }));
 	metrics.projectionLag.collect(async () => {
@@ -300,6 +303,7 @@ export async function startLive(config: ProcessConfig, env: Env, host: Host, hoo
 			endpoint.close();
 			await hub.close();
 			await stopLoop();
+			await log.close?.();
 			await live.end();
 		},
 	};

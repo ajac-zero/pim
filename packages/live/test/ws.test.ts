@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { LiveHub } from "../src/server/hub.ts";
-import { LogStore } from "../src/server/log-store.ts";
+import { MemoryEventLog } from "../src/server/log-store.ts";
 import { NatsPulse } from "../src/server/pulse.ts";
 import { type LiveServer, startLiveServer } from "../src/server/ws-server.ts";
 import { Projector } from "../src/projections/projector.ts";
@@ -32,8 +32,9 @@ real("Live service over real WebSockets, PostgreSQL and NATS", () => {
 		entryId = 0;
 		nats = await startNats();
 		pulse = await NatsPulse.connect(nats.url);
-		projector = new Projector(db.pool, { pulse });
-		hub = new LiveHub(new LogStore(db.pool), pulse, new FixtureIdentity(db.admin), new FixtureAuthorizer(), { heartbeatMs: 100, revalidateMs: 100, pumpMs: 2, highWaterBytes: 32_768, maxQueueBytes: 262_144 });
+		const log = new MemoryEventLog({ pool: db.pool });
+		projector = new Projector(db.pool, { pulse, log });
+		hub = new LiveHub(log, pulse, new FixtureIdentity(db.admin), new FixtureAuthorizer(), { heartbeatMs: 100, revalidateMs: 100, pumpMs: 2, highWaterBytes: 32_768, maxQueueBytes: 262_144 });
 		server = await startLiveServer(hub, db.pool);
 		await addSession(db.admin, ADA, "s1");
 	});

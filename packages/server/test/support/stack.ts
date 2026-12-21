@@ -1,5 +1,8 @@
 import { describe } from "vitest";
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createServer, connect } from "node:net";
 import { fileURLToPath } from "node:url";
@@ -35,9 +38,11 @@ export const freePort = () =>
 
 export type Nats = { url: string; stop(): void };
 
+/** A NATS with JetStream (memory-backed streams only need a store directory to exist): Live keeps its replay window in one. */
 export async function startNats(): Promise<Nats> {
 	const port = await freePort();
-	const child: ChildProcess = spawn("nats-server", ["-a", "127.0.0.1", "-p", String(port)], { stdio: "ignore" });
+	const store = mkdtempSync(join(tmpdir(), "pim-nats-"));
+	const child: ChildProcess = spawn("nats-server", ["-a", "127.0.0.1", "-p", String(port), "-js", "-sd", store], { stdio: "ignore" });
 	for (let attempt = 0; attempt < 100; attempt++) {
 		const up = await new Promise<boolean>((resolve) => {
 			const socket = connect(port, "127.0.0.1", () => (socket.destroy(), resolve(true)));
@@ -46,7 +51,7 @@ export async function startNats(): Promise<Nats> {
 		if (up) break;
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
-	return { url: `127.0.0.1:${port}`, stop: () => void child.kill("SIGKILL") };
+	return { url: `127.0.0.1:${port}`, stop: () => (child.kill("SIGKILL"), rmSync(store, { recursive: true, force: true })) };
 }
 
 export type Stack = {

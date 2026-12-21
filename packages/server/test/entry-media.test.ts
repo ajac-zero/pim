@@ -108,7 +108,7 @@ describe("the backfill", () => {
 			expect(JSON.stringify(projected)).not.toContain(OLD_DATA);
 
 			const again = await backfillEntryMedia({ pool, objects, owners: [owner] });
-			expect(again).toMatchObject({ entries: { rows: 0 }, transcripts: { rows: 0 }, events: { rows: 0 }, stored: 0 });
+			expect(again).toMatchObject({ entries: { rows: 0 }, transcripts: { rows: 0 }, stored: 0 });
 		} finally {
 			await pool.end();
 		}

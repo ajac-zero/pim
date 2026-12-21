@@ -11,7 +11,7 @@ import { ComputerTriggers } from "@pim/server/computer-triggers";
 import { publishRevocations, AppLiveIdentity, LiveAuthorizer } from "@pim/server/identity";
 import { serveSays } from "@pim/server/live-says";
 import { servePimOsHooks } from "@pim/server/pimos-hooks";
-import { LogStore } from "@pim/live/server/log-store";
+import { MemoryEventLog } from "@pim/live/server/log-store";
 import { envRecordOf, objectStoreOfEnv, publicUrlOf, workerPool, type WorkerEnv } from "../env.ts";
 import { LocalPulse } from "../pulse.ts";
 import { keyringOfEnv, ownerIdOfShardName, runnerNameFor, wakeObject, wakeRunner } from "../runtime.ts";
@@ -90,7 +90,7 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		// here, wakes nothing, and makes zero PostgreSQL queries — Neon can scale to zero and this
 		// object can hibernate. Hints still arrive on the pulse; a lost hint is repaired when any
 		// later hint for the topic lands (the bridge re-reads from its last delivered row).
-		const hub = new LiveHub(new LogStore(pool), pulse, new AppLiveIdentity(pool, secure), new LiveAuthorizer(), { heartbeatMs: 0, revalidateMs: 0 });
+		const hub = new LiveHub(new MemoryEventLog({ pool }), pulse, new AppLiveIdentity(pool, secure), new LiveAuthorizer(), { heartbeatMs: 0, revalidateMs: 0 });
 		const crypto = keyringOfEnv(this.env);
 		const app = new App(new Db(pool), objectStoreOfEnv(this.env), {
 			env: envRecordOf(this.env),

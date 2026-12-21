@@ -13,6 +13,8 @@ import { combineSources, forgeOutboxSource } from "@pim/server/forge-source";
 import { runtimeOutboxSource } from "@pim/server/runtime-source";
 import { createWorkerCodemodeSandbox } from "../codemode.ts";
 import { closeWorkerPools, envRecordOf, workerPool, type WorkerEnv } from "../env.ts";
+import { MemoryEventLog } from "@pim/live/server/log-store";
+import type { Pool } from "pg";
 import { LiveRelayPulse } from "../pulse.ts";
 import { keyringOfEnv, liveRelayBusOf, liveRelayPost, ownerIdOfShardName, runtimeOf, wakeObject } from "../runtime.ts";
 
@@ -58,6 +60,9 @@ export interface DrainableRunner {
  * drain and stopped at its end, so a sleeping object holds no lease, timer or
  * connection; the next wake builds it again over the same databases.
  */
+/** The Runner isolate only projects: the relay object, which serves the sockets, learns its replay window from the hints this isolate sends it, so this log holds next to nothing. */
+const runnerLog = (pool: Pool) => new MemoryEventLog({ pool, maxEventsPerTopic: 1, maxBytes: 1_048_576 });
+
 export class RunnerDO extends DurableObject<WorkerEnv> {
 	/** The owner this shard serves, from its name (`runner:<ownerId>`), storage, or its first wake naming one; undefined is the legacy unscoped object, which drains any owner's work. */
 	#ownerId: string | undefined;
@@ -224,10 +229,10 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		const pool = workerPool(this.env, { name: "runner" });
 		const pulse = new LiveRelayPulse(liveRelayPost(this.env));
 		if (target) {
-			const projector = new Projector(pool, { pulse, ownerId: target.ownerId, source: runtimeOutboxSource(pool) });
+			const projector = new Projector(pool, { pulse, log: runnerLog(pool), ownerId: target.ownerId, source: runtimeOutboxSource(pool) });
 			return projector.drain(target.ownerId, target.partitionId);
 		}
-		const projector = new Projector(pool, { pulse, ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), source: combineSources(runtimeOutboxSource(pool), forgeOutboxSource(pool), chatFeedSource(pool)) });
+		const projector = new Projector(pool, { pulse, log: runnerLog(pool), ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), source: combineSources(runtimeOutboxSource(pool), forgeOutboxSource(pool), chatFeedSource(pool)) });
 		return projector.drainAll();
 	}
 

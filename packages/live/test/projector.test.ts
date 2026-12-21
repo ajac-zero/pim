@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type OutboxSource, tableOutboxSource } from "../src/projections/outbox-source.ts";
+import { MemoryEventLog } from "../src/server/log-store.ts";
 import { Projector } from "../src/projections/projector.ts";
 import type { Pulse } from "../src/server/pulse.ts";
 import { sidebarPage, transcriptPage } from "../src/projections/snapshots.ts";
@@ -127,12 +128,14 @@ live("projections over PostgreSQL", () => {
 
 	it("is idempotent: applying commits again, from one projector or two at once, changes nothing", async () => {
 		await history();
-		const a = new Projector(db.pool);
-		const b = new Projector(db.pool);
+		const events = new MemoryEventLog({ pool: db.pool });
+		const a = new Projector(db.pool, { log: events });
+		const b = new Projector(db.pool, { log: events });
 		const applied = await Promise.all([a.drain(ADA, P1), b.drain(ADA, P1), a.drain(ADA, P2), b.drain(ADA, P2), a.drain(GRACE, P3)]);
 		expect(applied.reduce((sum, n) => sum + n, 0)).toBe(14);
 		const first = await views();
-		const log = (await db.admin.query("SELECT count(*)::int AS n FROM pim_projection.live_event_log")).rows[0].n;
+		const heads = async () => (await db.admin.query("SELECT sum(head_seq)::int AS n FROM pim_projection.live_stream_heads")).rows[0].n;
+		const log = await heads();
 		expect(await a.drainAll()).toBe(0);
 		const rows = (await db.admin.query("SELECT * FROM pim_runtime.runtime_outbox WHERE partition_id = $1", [P1])).rows;
 		for (const row of rows) {
@@ -140,10 +143,54 @@ live("projections over PostgreSQL", () => {
 			expect(again).toBe(false);
 		}
 		expect(await views()).toEqual(first);
-		expect((await db.admin.query("SELECT count(*)::int AS n FROM pim_projection.live_event_log")).rows[0].n).toBe(log);
-		// Stream seqs are dense per topic.
-		const seqs = (await db.admin.query("SELECT array_agg(stream_seq ORDER BY stream_seq) AS s FROM pim_projection.live_event_log WHERE owner_id = $1 AND topic = $2", [ADA, `chat:${C1}`])).rows[0].s.map(Number);
+		expect(await heads()).toBe(log);
+		// Stream seqs are dense per topic, and the head row names the newest event's cursor.
+		const seqs = (await events.read(ADA, `chat:${C1}`, 0, 1_000)).map((event) => event.seq);
+		expect(seqs.length).toBeGreaterThan(0);
 		expect(seqs).toEqual(seqs.map((_: number, index: number) => index + 1));
+		const newest = (await events.read(ADA, `chat:${C1}`, 0, 1_000)).at(-1)!;
+		expect((await db.admin.query("SELECT head_seq::int AS seq, partition_id, projection_version, commit_seq::text AS commit_seq FROM pim_projection.live_stream_heads WHERE owner_id = $1 AND topic = $2", [ADA, `chat:${C1}`])).rows).toEqual([{ seq: newest.seq, partition_id: newest.cursor.partitionId, projection_version: 1, commit_seq: newest.cursor.commitSeq.toString() }]);
+	});
+
+	it("reads the snapshot cursors of a chat and the sidebar from live_stream_heads, not from any event log", async () => {
+		await outbox.entry(P1, ADA, C1, user(10, "hello"));
+		await outbox.commit(P1, ADA, C1, "chat.meta", { title: "Greeting", updatedAt: 5 });
+		await new Projector(db.pool).drainAll();
+		expect((await transcriptPage(db.pool, ADA, C1)).liveCursor).toBe(`${P1}:1:1`);
+		expect((await sidebarPage(db.pool, ADA)).liveCursor).toBe(`${P1}:1:2`);
+		const head = (await db.admin.query("SELECT head_seq::int AS seq, partition_id, projection_version, commit_seq::int AS commit_seq FROM pim_projection.live_stream_heads WHERE owner_id = $1 AND topic = $2", [ADA, `chat:${C1}`])).rows;
+		expect(head).toEqual([{ seq: 1, partition_id: P1, projection_version: 1, commit_seq: 1 }]);
+		// A head row written before the cursor columns existed names no cursor, and so no snapshot position.
+		await db.admin.query("UPDATE pim_projection.live_stream_heads SET partition_id = NULL, projection_version = NULL, commit_seq = NULL WHERE topic = 'sidebar'");
+		expect((await sidebarPage(db.pool, ADA)).liveCursor).toBeNull();
+	});
+
+	it("keeps the projection when the event log cannot be written, and still publishes the hint", async () => {
+		await outbox.entry(P1, ADA, C1, user(10, "hello"));
+		const published: string[] = [];
+		const pulse = { publish: async (topic: string) => void published.push(topic) } as unknown as Pulse;
+		const failing = { append: async () => Promise.reject(new Error("nats is down")), bounds: async () => ({ head: 0, min: null }), read: async () => [], heads: async () => new Map(), resolve: async () => ({ missing: "expired" as const }) };
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			expect(await new Projector(db.pool, { pulse, log: failing }).drainAll()).toBe(1);
+			expect(warn).toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
+		expect((await views()).transcript).toHaveLength(1);
+		expect(published).toContain(`chat:${C1}`);
+		expect((await db.admin.query("SELECT head_seq::int AS seq FROM pim_projection.live_stream_heads WHERE topic = $1", [`chat:${C1}`])).rows).toEqual([{ seq: 1 }]);
+	});
+
+	it("clears the owner's event log when it rebuilds", async () => {
+		await outbox.entry(P1, ADA, C1, user(10, "hello"));
+		const events = new MemoryEventLog({ pool: db.pool });
+		const projector = new Projector(db.pool, { log: events });
+		await projector.drainAll();
+		await events.append(ADA, { topic: "stale", seq: 7, cursor: { partitionId: P1, projectionVersion: 1, commitSeq: 99n }, kind: "x", replaceableKey: null, data: {} });
+		await projector.rebuild(ADA);
+		expect(await events.read(ADA, "stale", 0, 10)).toEqual([]);
+		expect((await events.read(ADA, `chat:${C1}`, 0, 10)).map((e) => e.seq)).toEqual([1]);
 	});
 
 	it("rebuilds identical views from the outbox alone, with no effect repeated", async () => {
@@ -154,7 +201,7 @@ live("projections over PostgreSQL", () => {
 		const outboxRows = (await db.admin.query("SELECT * FROM pim_runtime.runtime_outbox ORDER BY partition_id, commit_seq")).rows;
 		await db.admin.query("INSERT INTO pim_runtime.effects_ledger (what) VALUES ('model call billed once'), ('tool ran once')");
 		// Truncate every projection table, as an operator would, then replay.
-		await db.admin.query("TRUNCATE pim_projection.chat_transcript_projection, pim_projection.sidebar_session_projection, pim_projection.coding_thread_projection, pim_projection.live_event_log, pim_projection.live_stream_heads, pim_projection.projection_applied, pim_projection.projection_watermarks");
+		await db.admin.query("TRUNCATE pim_projection.chat_transcript_projection, pim_projection.sidebar_session_projection, pim_projection.coding_thread_projection, pim_projection.live_stream_heads, pim_projection.projection_applied, pim_projection.projection_watermarks");
 		expect(await views()).toEqual({ transcript: [], sidebar: [], coding: [] });
 		await projector.drainAll();
 		expect(await views()).toEqual(before);
@@ -339,7 +386,7 @@ live("projections over PostgreSQL", () => {
 				try {
 					await client.query("BEGIN");
 					if (owner) await client.query("SELECT set_config('pim.owner_id', $1, true)", [owner]);
-					const rows = await client.query("SELECT (SELECT count(*) FROM pim_projection.chat_transcript_projection)::int AS t, (SELECT count(*) FROM pim_projection.live_event_log)::int AS l");
+					const rows = await client.query("SELECT (SELECT count(*) FROM pim_projection.chat_transcript_projection)::int AS t, (SELECT count(*) FROM pim_projection.live_stream_heads)::int AS l");
 					await client.query("ROLLBACK");
 					return rows.rows[0] as { t: number; l: number };
 				} finally {
@@ -415,17 +462,19 @@ live("projections over PostgreSQL", () => {
 			heads: async () => [{ ownerId: ADA, partitionId: P1, maxSeq: 3 }],
 			oldestAfter: async () => null,
 		};
-		const projector = new Projector(db.pool, { source });
+		const events = new MemoryEventLog({ pool: db.pool });
+		const projector = new Projector(db.pool, { source, log: events });
 		expect(await projector.drainAll()).toBe(3);
 		const page = await transcriptPage(db.pool, ADA, C1);
 		expect(page.messages.map((m) => [m.id, m.partial])).toEqual([["11", false], ["12", false]]);
-		const log = (await db.admin.query("SELECT topic, commit_seq, event_kind, replaceable_key FROM pim_projection.live_event_log ORDER BY commit_seq, topic")).rows;
+		const held = [...(await events.read(ADA, `chat:${C1}`, 0, 100)), ...(await events.read(ADA, "sidebar", 0, 100))];
+		const log = held.map((e) => ({ topic: e.topic, commit_seq: e.cursor.commitSeq.toString(), event_kind: e.kind, replaceable_key: e.replaceableKey })).sort((x, y) => Number(x.commit_seq) - Number(y.commit_seq) || x.topic.localeCompare(y.topic));
 		expect(log).toEqual([
 			{ topic: `chat:${C1}`, commit_seq: "1", event_kind: "message.partial", replaceable_key: "entry:-1" },
 			{ topic: `chat:${C1}`, commit_seq: "2", event_kind: "batch", replaceable_key: null },
 			{ topic: "sidebar", commit_seq: "2", event_kind: "sidebar.summary", replaceable_key: `chat:${C1}` },
 		]);
-		const batch = (await db.admin.query("SELECT payload FROM pim_projection.live_event_log WHERE commit_seq = 2 AND topic = $1", [`chat:${C1}`])).rows[0].payload;
+		const batch = held.find((e) => e.cursor.commitSeq === 2n && e.topic === `chat:${C1}`)!.data as { events: { kind: string; data: { replaces?: string } }[] };
 		expect(batch.events.map((e: { kind: string; data: { replaces?: string } }) => [e.kind, e.data.replaces])).toEqual([["message", "-1"], ["message", undefined]]);
 		// A commit with no events still moves the watermark, so the next one is not waiting on a hole.
 		expect((await projector.lag())[0]).toMatchObject({ projectedSeq: 3, lagCommits: 0 });
@@ -436,18 +485,19 @@ live("projections over PostgreSQL", () => {
 	it("removes a deleted chat from the sidebar and transcript projections, and says so in the log", async () => {
 		await outbox.entry(P1, ADA, C1, user(10, "hello"));
 		await outbox.commit(P1, ADA, C1, "chat.meta", { title: "Greeting", updatedAt: 5 });
-		await new Projector(db.pool).drainAll();
+		const events = new MemoryEventLog({ pool: db.pool });
+		await new Projector(db.pool, { log: events }).drainAll();
 		expect((await views()).sidebar.map((row) => row.chat_id)).toEqual([C1]);
 		expect((await sidebarPage(db.pool, ADA)).sessions.map((s) => s.chatId)).toEqual([C1]);
 
 		await outbox.commit(P1, ADA, C1, "chat.deleted", {});
-		await new Projector(db.pool).drainAll();
+		await new Projector(db.pool, { log: events }).drainAll();
 		const after = await views();
 		expect(after.sidebar).toEqual([]);
 		expect(after.transcript).toEqual([]);
 		expect((await sidebarPage(db.pool, ADA)).sessions).toEqual([]);
-		const log = (await db.admin.query("SELECT topic, event_kind, payload FROM pim_projection.live_event_log WHERE event_kind = 'sidebar.deleted'")).rows;
-		expect(log).toEqual([{ topic: "sidebar", event_kind: "sidebar.deleted", payload: { chatId: C1 } }]);
+		const log = (await events.read(ADA, "sidebar", 0, 100)).filter((e) => e.kind === "sidebar.deleted");
+		expect(log.map((e) => [e.topic, e.kind, e.data])).toEqual([["sidebar", "sidebar.deleted", { chatId: C1 }]]);
 	});
 
 	describe("forks", () => {
@@ -466,7 +516,8 @@ live("projections over PostgreSQL", () => {
 			await outbox.entry(P1, ADA, F1, user(20, "f1 q"));
 			await outbox.commit(P1, ADA, F2, "chat.fork", { parentChatId: F1, parentAt: 20 });
 			await outbox.entry(P1, ADA, F2, assistant(30, "f2 a"));
-			await new Projector(db.pool).drainAll();
+			const events = new MemoryEventLog({ pool: db.pool });
+			await new Projector(db.pool, { log: events }).drainAll();
 
 			expect((await db.admin.query("SELECT chat_id, count(*)::int AS n FROM pim_projection.chat_transcript_projection GROUP BY chat_id ORDER BY chat_id")).rows).toEqual([
 				{ chat_id: C1, n: 4 }, { chat_id: F1, n: 1 }, { chat_id: F2, n: 1 },
@@ -475,7 +526,7 @@ live("projections over PostgreSQL", () => {
 				{ chat_id: F1, parent_chat_id: C1, parent_at: 11 }, { chat_id: F2, parent_chat_id: F1, parent_at: 20 },
 			]);
 			// The fork's log holds a small link event, not the parent's history.
-			expect((await db.admin.query("SELECT event_kind, length(payload::text) AS n FROM pim_projection.live_event_log WHERE topic = $1 ORDER BY stream_seq", [`chat:${F2}`])).rows.map((r) => [r.event_kind, r.n < 200])).toEqual([["chat.fork", true], ["message", true]]);
+			expect((await events.read(ADA, `chat:${F2}`, 0, 100)).map((e) => [e.kind, JSON.stringify(e.data).length < 200])).toEqual([["chat.fork", true], ["message", true]]);
 			expect(await ids(C1)).toEqual(["10", "11", "12", "13"]);
 			expect(await ids(F1)).toEqual(["10", "11", "20"]);
 			expect(await ids(F2)).toEqual(["10", "11", "20", "30"]);

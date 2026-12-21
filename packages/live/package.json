@@ -15,9 +15,10 @@
   "dependencies": {
     "@earendil-works/pi-ai": "1.10.0",
     "@earendil-works/pi-durable": "1.10.0",
-    "@pim/shared": "workspace:*",
-    "@pim/contracts": "workspace:*",
+    "@nats-io/jetstream": "3.4.0",
     "@nats-io/transport-node": "^3.0.0",
+    "@pim/contracts": "workspace:*",
+    "@pim/shared": "workspace:*",
     "pg": "^8.13.1",
     "ws": "^8.22.0"
   },

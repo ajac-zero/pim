@@ -92,10 +92,11 @@ export async function startPostgres(): Promise<Database> {
 
 export type Nats = { url: string; process: ChildProcess; stop(): Promise<void> };
 
-export async function startNats(): Promise<Nats> {
+export async function startNats(options: { jetstream?: boolean } = {}): Promise<Nats> {
 	if (!NATS_SERVER) throw new Error("nats-server is not installed");
 	const port = await freePort();
-	const child = spawn(NATS_SERVER, ["-a", "127.0.0.1", "-p", String(port)], { stdio: "ignore" });
+	const store = options.jetstream ? mkdtempSync(join(tmpdir(), "pim-nats-")) : null;
+	const child = spawn(NATS_SERVER, ["-a", "127.0.0.1", "-p", String(port), ...(store ? ["-js", "-sd", store] : [])], { stdio: "ignore" });
 	for (let attempt = 0; attempt < 100; attempt++) {
 		const up = await new Promise<boolean>((resolve) => {
 			import("node:net").then(({ connect }) => {
@@ -106,7 +107,7 @@ export async function startNats(): Promise<Nats> {
 		if (up) break;
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
-	return { url: `127.0.0.1:${port}`, process: child, async stop() { child.kill("SIGKILL"); } };
+	return { url: `127.0.0.1:${port}`, process: child, async stop() { child.kill("SIGKILL"); if (store) rmSync(store, { recursive: true, force: true }); } };
 }
 
 /** Polls until `check` holds. */

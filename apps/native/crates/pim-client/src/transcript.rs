@@ -471,7 +471,7 @@ pub enum Item {
 
 const REPLY_REMINDER: &str = "[Reply required]";
 const INTRODUCTION: &str = "[Introduction]";
-const FILE_CHANGES: &str = "[Files you changed since your last turn]";
+pub(crate) const FILE_CHANGES: &str = "[Files you changed since your last turn]";
 
 /// What a user-role message is: the person's own words, something Pim told the agent, or the harness's own prompt.
 enum UserText {

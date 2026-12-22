@@ -817,10 +817,14 @@ impl Pim {
                     self.sidebar = s;
                 }
                 Event::Chat(c) => {
-                    if self.active_chat_id() == Some(c.id.as_str()) {
+                    // A page tab leaves the chat followed and held, so what arrives meanwhile is taken in: coming back
+                    // asks for nothing again.
+                    let on_screen = self.active_chat_id() == Some(c.id.as_str());
+                    if on_screen || self.chat.as_ref().is_some_and(|held| held.id == c.id) {
                         let tree = self.trees.entry(c.id.clone()).or_insert_with(|| ConversationTree::new(&c.id));
                         tree.sync_from_chat(&c);
-                        let auto_open = if !self.canvas_open() { pim_client::transcript::latest_canvas_open_in_messages(&c.messages) } else { None };
+                        let auto_open =
+                            if on_screen && !self.canvas_open() { pim_client::transcript::latest_canvas_open_in_messages(&c.messages) } else { None };
                         let chat_id = c.id.clone();
                         self.chat = Some(c);
                         self.sync_ui_blocks();

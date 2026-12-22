@@ -8,7 +8,7 @@
 //!   (~30% opacity) adjacent sibling peeking at the side margin.
 //! - Replying to an earlier turn dims the others while the composer targets it.
 
-use pim_client::model::Approval;
+use pim_client::model::{Approval, Queued};
 use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
 use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage};
@@ -315,7 +315,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
                 .gap(8.0)
                 .center_y()
                 .justify_end()
-                .child(meta(&format!("Queued: {}", pim_client::transcript::truncate(&queued.text(), 80)), t.muted_foreground))
+                .child(meta(&queued_line(queued), t.muted_foreground))
                 .child(ghost(&format!("queued-steer-{}", queued.id), "Send now", t, move |s| s.steer_queued(steer)))
                 .child(ghost(&format!("queued-cancel-{}", queued.id), "Cancel", t, move |s| s.cancel_queued(cancel))),
             None,
@@ -676,6 +676,17 @@ pub(super) fn render_assistant_blocks(
         content = content.child(text(err.to_string()).font(t.meta_font(400.0)).color(t.destructive).wrap());
     }
     content
+}
+
+/// What a message waiting behind the run is listed as: its first words, or its pictures when it has none.
+pub(super) fn queued_line(queued: &Queued) -> String {
+    let text = queued.text();
+    let words = match (text.trim().is_empty(), queued.images()) {
+        (true, 1) => "1 image".to_string(),
+        (true, n) if n > 1 => format!("{n} images"),
+        _ => pim_client::transcript::truncate(&text, 80),
+    };
+    format!("Queued: {words}")
 }
 
 fn action_chip(key: &str, ic: LucideIcon, label: &str, active: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {

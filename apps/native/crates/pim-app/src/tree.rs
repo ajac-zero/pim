@@ -3,7 +3,7 @@
 //! inline forking (repivot/reply/retry branches with sibling navigation), first-class Compaction nodes, and the
 //! interactive Session Minimap tree projection.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pim_client::transcript::{Block, ImageSource, Item, Step, build_transcript, split_blocks, truncate};
 use pim_client::view::ChatView;
@@ -117,6 +117,13 @@ impl ConversationTree {
         }
         self.writing = chat.writing.as_ref().map(|m| m.id.clone());
         let items = build_transcript(&chat.messages, chat.writing.as_ref(), &chat.queue, chat.running());
+        let listed: HashSet<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User { id, .. } | Item::Assistant { id, .. } | Item::System { id, .. } => Some(id.clone()),
+                Item::Activity { .. } | Item::Queued { .. } => None,
+            })
+            .collect();
         let mut parent: Option<String> = None;
         let mut pending_activity: Option<ActivitySummary> = None;
         let mut turn: usize = 0;
@@ -131,6 +138,7 @@ impl ConversationTree {
                     pending_activity = None;
                     turn += 1;
                     self.upsert_server_node(id.clone(), parent.clone(), NodeKind::User { text, images, sources }, timestamp, turn);
+                    self.replace_gone(parent.as_deref(), &id, &listed);
                     parent = Some(id);
                 }
                 Item::Assistant { id, text, blocks, error, streaming, timestamp, cost_usd } => {
@@ -142,6 +150,7 @@ impl ConversationTree {
                         timestamp,
                         turn.max(1),
                     );
+                    self.replace_gone(parent.as_deref(), &id, &listed);
                     parent = Some(id);
                 }
                 Item::System { id, text, compaction } => {
@@ -149,11 +158,24 @@ impl ConversationTree {
                     let kind =
                         if compaction { NodeKind::Compaction { summary: text, compacted_turns: turn, server_synced: true } } else { NodeKind::System { text } };
                     self.upsert_server_node(id.clone(), parent.clone(), kind, 0, turn);
+                    self.replace_gone(parent.as_deref(), &id, &listed);
                     parent = Some(id);
                 }
             }
         }
         self.trailing_activity = pending_activity;
+    }
+
+    /// Shows `id` under `parent` when what is shown there is no longer in the chat. An answer taken back to be tried
+    /// again is still in the tree; what comes in its place must not stay hidden behind it.
+    fn replace_gone(&mut self, parent: Option<&str>, id: &str, listed: &HashSet<String>) {
+        let Some(parent) = parent else { return };
+        let parent = Some(parent.to_string());
+        // Forks and compaction marks made here are not the server's to list.
+        let local = |id: &str| id.starts_with("fork-") || id.starts_with("compact:");
+        if self.active_child.get(&parent).is_some_and(|shown| !listed.contains(shown) && !local(shown)) {
+            self.active_child.insert(parent, id.to_string());
+        }
     }
 
     fn upsert_server_node(&mut self, id: String, parent_id: Option<String>, kind: NodeKind, timestamp: i64, turn_index: usize) {

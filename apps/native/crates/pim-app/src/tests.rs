@@ -17,6 +17,7 @@ use crate::tabs::{PageKind, TabKind};
 use crate::theme::Appearance;
 
 mod activity;
+mod followup;
 mod outpost;
 mod pages;
 mod v2;

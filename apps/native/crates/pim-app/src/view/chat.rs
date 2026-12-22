@@ -1037,7 +1037,8 @@ fn code_run(s: &Pim, key: &str, code: &CodeRun, status: StepStatus, t: &Tokens) 
     let block = |name: String, parts: &[String], ink: Color| {
         let mut body = col().key(name).w_full().max_h(260.0).scroll(ScrollSpec::default()).px(10.0).py(8.0).gap(8.0).radius(8.0).fill(t.muted);
         for part in parts {
-            body = body.child(text(part.clone()).font(font(META, 400.0).mono()).color(ink).wrap().selectable(true));
+            // Minified code and long paths have no space to break at: they break wherever they must, never cut off.
+            body = body.child(text(part.clone()).font(font(META, 400.0).mono()).color(ink).wrap().wrap_anywhere().selectable(true));
         }
         body
     };

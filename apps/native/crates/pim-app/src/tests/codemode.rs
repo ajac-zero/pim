@@ -205,3 +205,23 @@ fn the_popup_chat_over_the_canvas_discloses_each_call_too() {
     assert!(draws(&h, OUTPUT_A));
     assert_eq!((expanded(&h, &a), expanded(&h, &b)), (Some(true), Some(false)));
 }
+
+/// Minified code and long paths have nowhere to break: they wrap all the same, so none of it is cut off at the side.
+#[test]
+fn a_long_word_wraps_inside_its_box_in_both_chats() {
+    let token = "x".repeat(600);
+    for (scene, prefix) in [(chat as fn(&mut Pim), ""), (over_the_canvas, "pip-")] {
+        let (mut h, mut live) = open_with(scene, vec![question()]);
+        live.commit(&mut h, true, vec![committed(calls(&token))]);
+        live.commit(&mut h, true, vec![committed(result("3", "cm_a", json!([{ "type": "text", "text": token }]), false))]);
+        h.click(&format!("{prefix}{CALL_A}"));
+        let elements = h.rt.elements();
+        for kind in ["script", "result"] {
+            let key = format!("call-{kind}-{prefix}activity:after:1-cm_a");
+            let within = elements.iter().find(|e| e.key.as_deref() == Some(key.as_str())).unwrap_or_else(|| panic!("no element {key}")).rect;
+            let drawn = elements.iter().filter(|e| e.text.as_deref() == Some(token.as_str()) && !e.exiting);
+            let inside = drawn.filter(|e| e.rect[0] >= within[0] && e.rect[0] + e.rect[2] <= within[0] + within[2] + 0.5 && e.rect[3] > 40.0);
+            assert!(inside.count() >= 1, "{prefix}{kind} does not wrap within {within:?}");
+        }
+    }
+}

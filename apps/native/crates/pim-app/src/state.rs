@@ -27,7 +27,7 @@ use crate::pip::PipState;
 use crate::prefs::{AgentThemeOverride, Prefs};
 use crate::tabs::{PageKind, TabKind, TabStrip};
 use crate::theme::{AccentColor, Appearance, FontChoice, FontSizeChoice, ResolvedTheme, Tokens, Wallpaper};
-use crate::tree::ConversationTree;
+use crate::tree::{ActivitySummary, ConversationTree};
 use crate::ui_host::{UiAction, UiHost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +290,9 @@ pub struct Pim {
     pub pending_thinking: Option<String>,
     pub menu: Option<Menu>,
     pub expanded: HashSet<String>,
+    /// The activities the person opened or closed, by `(chat, activity id)`. One not here is open while the agent works
+    /// and closed once it has answered.
+    pub activity_choices: HashMap<(String, String), bool>,
     pub ui_seen: HashSet<String>,
 
     pub canvas: Canvas,
@@ -426,6 +429,7 @@ impl Pim {
             pending_thinking: None,
             menu: None,
             expanded: Default::default(),
+            activity_choices: HashMap::new(),
             ui_seen: Default::default(),
             canvas: Canvas { dir: FILES_ROOT.to_string(), entries: Loadable::default(), file: None, inline_ui_key: None, inline_ui_title: None },
             pending_canvas: HashMap::new(),
@@ -533,6 +537,18 @@ impl Pim {
     pub fn active_tree_mut(&mut self) -> Option<&mut ConversationTree> {
         let id = self.active_chat_id()?.to_string();
         Some(self.trees.entry(id.clone()).or_insert_with(|| ConversationTree::new(id)))
+    }
+
+    /// Whether an activity of the active chat shows its steps.
+    pub fn activity_open(&self, activity: &ActivitySummary) -> bool {
+        let chat = self.active_chat_id().unwrap_or_default();
+        self.activity_choices.get(&(chat.to_string(), activity.id.clone())).copied().unwrap_or(activity.running)
+    }
+
+    /// Opens or closes an activity of the active chat, and keeps it so as the run goes on. The run is not touched.
+    pub fn set_activity_open(&mut self, id: &str, open: bool) {
+        let chat = self.active_chat_id().unwrap_or_default().to_string();
+        self.activity_choices.insert((chat, id.to_string()), open);
     }
 
     // ---- connecting ----
@@ -746,6 +762,7 @@ impl Pim {
         self.sidebar = Arc::default();
         self.chat = None;
         self.trees.clear();
+        self.activity_choices.clear();
         self.tabs = TabStrip::new();
         self.popover = None;
         self.reply_mode = None;

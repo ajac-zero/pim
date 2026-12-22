@@ -866,17 +866,12 @@ fn markdown_pictures_resolve_workspace_addresses_decode_off_the_ui_thread_and_op
     for key in ["/workspace/images/pim-final-daylight-chat.png", "/workspace/uploads/my%20photo.jpg", "/workspace/.pim/captures/shot.png"] {
         assert!(h.rt.state.images.get(key).is_some(), "{key} was not requested");
     }
+    // What only a tool returned is not fetched while its activity is closed.
+    assert!(h.rt.state.images.get("/workspace/.pim/captures/tool.png").is_none());
     // Loading becomes Ready for a picture and Failed for bytes that are not one; an address elsewhere never loads.
     h.until("every picture settles", |s| {
         let ready = |k: &str| matches!(s.images.get(k), Some(crate::images::Slot::Ready { .. }));
-        [
-            "/workspace/images/pim-final-daylight-chat.png",
-            "/workspace/uploads/my%20photo.jpg",
-            "/workspace/.pim/captures/shot.png",
-            "/workspace/.pim/captures/tool.png",
-        ]
-        .iter()
-        .all(|k| ready(k))
+        ["/workspace/images/pim-final-daylight-chat.png", "/workspace/uploads/my%20photo.jpg", "/workspace/.pim/captures/shot.png"].iter().all(|k| ready(k))
             && matches!(s.images.get("/workspace/images/broken.png"), Some(crate::images::Slot::Failed))
     });
     h.frames(3);
@@ -895,12 +890,16 @@ fn markdown_pictures_resolve_workspace_addresses_decode_off_the_ui_thread_and_op
     assert!(!h.has("md-image-/workspace/images/broken.png"), "a failed picture is drawn as its alt text");
     assert!(h.rt.accessibility_json().to_string().contains("Broken one"));
 
-    // A tool's picture is attached to the answer once; the one the Markdown already shows is not repeated.
-    assert!(h.has("assistant-image-m4-0") && !h.has("assistant-image-m4-1"));
-    assert_eq!(size_of(&h, "assistant-image-m4-0"), (20.0, 10.0));
+    // A tool's pictures are in its activity, not after the answer.
+    let tool_picture = "tool-image-activity:after:m1-0-0";
+    assert!(!h.has(tool_picture));
+    h.click("activity-activity:after:m1");
+    h.until("the tool's picture", |s| matches!(s.images.get("/workspace/.pim/captures/tool.png"), Some(crate::images::Slot::Ready { .. })));
+    h.frames(3);
+    assert_eq!(size_of(&h, tool_picture), (20.0, 10.0));
 
     // Any inline chat image opens in the zoomable Lightbox inspector when pressed.
-    h.click("assistant-image-m4-0");
+    h.click(tool_picture);
     assert!(h.has("lightbox-overlay") && h.has("lightbox-image"), "non-workspace inline images open the lightbox");
     h.click("lightbox-zoom-in");
     assert!((h.rt.state.lightbox.as_ref().unwrap().zoom - 1.5).abs() < 0.01);

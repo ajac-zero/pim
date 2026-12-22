@@ -26,7 +26,6 @@ pub enum NodeKind {
     Assistant {
         text: String,
         blocks: Vec<Block>,
-        sources: Vec<ImageSource>,
         error: Option<String>,
         streaming: bool,
         cost_usd: Option<f64>,
@@ -87,6 +86,8 @@ pub struct ConversationTree {
     pub focused_node: Option<String>,
     /// Active trailing work not yet followed by an assistant reply.
     pub trailing_activity: Option<ActivitySummary>,
+    /// The node of the answer being written, whose id the committed one does not keep.
+    writing: Option<String>,
     /// Monotonic local ID counter for local fork and compaction nodes.
     local_seq: u64,
 }
@@ -107,6 +108,14 @@ impl ConversationTree {
         if self.chat_id != chat.id {
             *self = ConversationTree::new(&chat.id);
         }
+        // The answer being written is drawn afresh each time: once committed it has another id, and the next one written
+        // has its id again.
+        if let Some(id) = self.writing.take()
+            && !chat.messages.iter().any(|m| m.id == id)
+        {
+            self.remove_leaf(&id);
+        }
+        self.writing = chat.writing.as_ref().map(|m| m.id.clone());
         let items = build_transcript(&chat.messages, chat.writing.as_ref(), &chat.queue, chat.running());
         let mut parent: Option<String> = None;
         let mut pending_activity: Option<ActivitySummary> = None;
@@ -124,12 +133,12 @@ impl ConversationTree {
                     self.upsert_server_node(id.clone(), parent.clone(), NodeKind::User { text, images, sources }, timestamp, turn);
                     parent = Some(id);
                 }
-                Item::Assistant { id, text, blocks, sources, error, streaming, timestamp, cost_usd } => {
+                Item::Assistant { id, text, blocks, error, streaming, timestamp, cost_usd } => {
                     let activity = pending_activity.take();
                     self.upsert_server_node(
                         id.clone(),
                         parent.clone(),
-                        NodeKind::Assistant { text, blocks, sources, error, streaming, cost_usd, activity },
+                        NodeKind::Assistant { text, blocks, error, streaming, cost_usd, activity },
                         timestamp,
                         turn.max(1),
                     );
@@ -155,6 +164,21 @@ impl ConversationTree {
             return;
         }
         self.insert_node(id, parent_id, kind, timestamp, turn_index, false);
+    }
+
+    /// Takes a node with nothing under it out of the tree, leaving its parent to show another child.
+    fn remove_leaf(&mut self, id: &str) {
+        if self.nodes.get(id).is_none_or(|n| !n.children.is_empty()) {
+            return;
+        }
+        let Some(node) = self.nodes.remove(id) else { return };
+        match node.parent_id.as_ref().and_then(|p| self.nodes.get_mut(p)) {
+            Some(parent) => parent.children.retain(|c| c != id),
+            None => self.roots.retain(|r| r != id),
+        }
+        if self.active_child.get(&node.parent_id).is_some_and(|c| c == id) {
+            self.active_child.remove(&node.parent_id);
+        }
     }
 
     fn insert_node(&mut self, id: String, parent_id: Option<String>, kind: NodeKind, timestamp: i64, turn_index: usize, activate: bool) {
@@ -284,7 +308,7 @@ impl ConversationTree {
         self.insert_node(
             id.clone(),
             parent_id.map(str::to_string),
-            NodeKind::Assistant { text, blocks, sources: Vec::new(), error: None, streaming, cost_usd, activity: None },
+            NodeKind::Assistant { text, blocks, error: None, streaming, cost_usd, activity: None },
             timestamp,
             turn_index,
             true,
@@ -443,6 +467,25 @@ mod tests {
         assert!((tree.active_cost_usd() - 0.08).abs() < 1e-6);
         assert_eq!(format_cost(0.03), "$0.03");
         assert_eq!(format_cost(0.001), "<$0.01");
+    }
+
+    /// Live: the server streams an answer under a placeholder id, then commits it under its own.
+    #[test]
+    fn a_committed_answer_takes_the_place_of_its_streaming_placeholder() {
+        let user = json!({ "id": "1", "role": "user", "parts": [{ "type": "text", "text": "Go" }], "timestamp": 1 });
+        let partial = json!({ "id": "-7", "role": "assistant", "parts": [{ "type": "text", "text": "Do" }], "timestamp": 2, "partial": true });
+        let answer = json!({ "id": "3", "role": "assistant", "parts": [{ "type": "text", "text": "Done." }], "timestamp": 3 });
+        let view = |messages: serde_json::Value, running: bool| {
+            let page: ChatPage = serde_json::from_value(json!({ "messages": messages, "liveCursor": "c:1:1" })).unwrap();
+            ChatView::from_page("c1", &page, running)
+        };
+        let ids = |tree: &ConversationTree| tree.active_path().iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+        let mut tree = ConversationTree::new("c1");
+        tree.sync_from_chat(&view(json!([user, partial]), true));
+        assert_eq!(ids(&tree), ["1", "-7"]);
+        tree.sync_from_chat(&view(json!([user, answer]), false));
+        assert_eq!(ids(&tree), ["1", "3"]);
+        assert_eq!(tree.nodes.len(), 2);
     }
 
     #[test]

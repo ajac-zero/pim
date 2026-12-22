@@ -3,6 +3,7 @@
 //! collapsible steps. Ports the rules of `packages/shared/src/transcript.ts` and `packages/ui-lang/src/fences.ts`.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::Value;
 
@@ -385,8 +386,17 @@ pub enum StepStatus {
 /// One thing the agent did: a heading of its reasoning, or a tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    Thinking { text: String },
-    Tool { id: String, name: String, label: String, status: StepStatus },
+    Thinking {
+        text: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        label: String,
+        status: StepStatus,
+        /// The pictures its result returned. They belong to the work, not to the answer that follows it.
+        images: Vec<ToolImage>,
+    },
 }
 
 impl Step {
@@ -405,6 +415,29 @@ pub enum ImageSource {
     Inline { mime: String, data: String },
 }
 
+/// A picture a tool returned, and the key its pixels are kept under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    /// The address of one Pim keeps; for an inline one, a key made from its content, so it is the same live and
+    /// replayed, and two calls that reuse an id do not share a picture.
+    pub key: String,
+    pub source: ImageSource,
+}
+
+impl ToolImage {
+    fn new(source: ImageSource) -> ToolImage {
+        let key = match &source {
+            ImageSource::Url(url) => url.clone(),
+            ImageSource::Inline { mime, data } => {
+                let mut hasher = DefaultHasher::new();
+                (mime, data).hash(&mut hasher);
+                format!("inline:tool:{}-{:016x}", data.len(), hasher.finish())
+            }
+        };
+        ToolImage { key, source }
+    }
+}
+
 /// A line of the transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -418,16 +451,14 @@ pub enum Item {
     },
     /// What Pim or another agent told the agent, shown as a muted line (or compaction boundary).
     System { id: String, text: String, compaction: bool },
-    /// The agent's work before a message: shown as "Worked for 42s" once done, a growing list while it works.
+    /// The agent's work before a message: shown as "Worked for 42s" once done, a growing list while it works. Its id
+    /// names the message it follows, so it stays the same from the first step to the answer.
     Activity { id: String, steps: Vec<Step>, running: bool, seconds: Option<i64> },
     Assistant {
         id: String,
         /// The message's text as written, for Copy.
         text: String,
         blocks: Vec<Block>,
-        /// Pictures attached directly to the assistant turn or returned by preceding tool calls
-        /// (excluding URLs already embedded in the message's Markdown or gallery/cards blocks).
-        sources: Vec<ImageSource>,
         error: Option<String>,
         streaming: bool,
         timestamp: i64,
@@ -521,20 +552,46 @@ fn steps_of(message: &Message, steps: &mut Vec<Step>) {
                 }
             }
             MessagePart::ToolCall { id, name, arguments } => {
-                steps.push(Step::Tool { id: id.clone(), name: name.clone(), label: tool_label(name, arguments), status: StepStatus::Running });
+                steps.push(Step::Tool {
+                    id: id.clone(),
+                    name: name.clone(),
+                    label: tool_label(name, arguments),
+                    status: StepStatus::Running,
+                    images: Vec::new(),
+                });
             }
             _ => {}
         }
     }
 }
 
-fn settle(steps: &mut [Step], result_id: &str, failed: bool) {
-    for step in steps.iter_mut() {
-        if let Step::Tool { id, status, .. } = step
-            && id == result_id
+/// Gives a tool's result to the step that called it: in the work still gathering, or already folded above a message
+/// (one that said something and called a tool). A result whose call is not here, such as one whose call is on an older
+/// page, becomes a step of the work at hand if it has pictures to keep.
+fn settle(items: &mut [Item], steps: &mut Vec<Step>, call: &str, name: &str, content: &[Value], failed: bool) {
+    let outcome = if failed { StepStatus::Failed } else { StepStatus::Done };
+    let returned = tool_result_images(content).into_iter().map(ToolImage::new);
+    let folded = items
+        .iter_mut()
+        .rev()
+        .filter_map(|item| match item {
+            Item::Activity { steps, .. } => Some(steps),
+            _ => None,
+        })
+        .flat_map(|steps| steps.iter_mut().rev());
+    for step in steps.iter_mut().rev().chain(folded) {
+        if let Step::Tool { id, status, images, .. } = step
+            && id == call
         {
-            *status = if failed { StepStatus::Failed } else { StepStatus::Done };
+            *status = outcome;
+            images.extend(returned);
+            return;
         }
+    }
+    let images: Vec<ToolImage> = returned.collect();
+    if !images.is_empty() {
+        let name = if name.is_empty() { "tool" } else { name };
+        steps.push(Step::Tool { id: call.to_string(), name: name.to_string(), label: tool_label(name, &Value::Null), status: outcome, images });
     }
 }
 
@@ -555,37 +612,6 @@ fn tool_result_images(content: &[Value]) -> Vec<ImageSource> {
             Some(ImageSource::Inline { mime, data: data.to_string() })
         })
         .collect()
-}
-
-/// Collects image URLs already referenced in an assistant message's blocks (Markdown images, cards, gallery).
-fn embedded_image_urls(blocks: &[Block]) -> std::collections::HashSet<String> {
-    let mut urls = std::collections::HashSet::new();
-    for block in blocks {
-        match block {
-            Block::Markdown(src) => {
-                for url in markdown_image_urls(src) {
-                    urls.insert(url);
-                }
-            }
-            Block::Image(ImageSource::Url(url)) => {
-                let trimmed = url.trim();
-                if !trimmed.is_empty() {
-                    urls.insert(trimmed.to_string());
-                }
-            }
-            Block::Fence { kind: FenceKind::Gallery | FenceKind::Cards, source, .. } => {
-                if let Some(items) = reply_items(source) {
-                    for item in items {
-                        if let Some(img) = item.image {
-                            urls.insert(img.trim().to_string());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    urls
 }
 
 /// Returns `(message_id, path)` for the latest `canvas_open_file` tool call in the most recent assistant
@@ -640,14 +666,19 @@ fn extract_compaction_summary(raw: &str) -> String {
 pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: &[Queued], running: bool) -> Vec<Item> {
     let mut items = Vec::new();
     let mut steps: Vec<Step> = Vec::new();
-    let mut pending_tool_images: Vec<ImageSource> = Vec::new();
+    // The last message drawn: the work gathering in `steps` follows it, and is named after it.
+    let mut after: Option<String> = None;
     let mut first_at: Option<i64> = None;
     let mut last_at: i64 = 0;
 
-    fn flush(items: &mut Vec<Item>, steps: &mut Vec<Step>, first_at: &mut Option<i64>, last_at: i64, running: bool, id: &str) {
+    fn flush(items: &mut Vec<Item>, steps: &mut Vec<Step>, first_at: &mut Option<i64>, last_at: i64, running: bool, after: Option<&str>) {
         if !steps.is_empty() {
             let seconds = first_at.map(|f| ((last_at - f) / 1000).max(0));
-            items.push(Item::Activity { id: format!("activity:{id}"), steps: std::mem::take(steps), running, seconds });
+            let id = match after {
+                Some(message) => format!("activity:after:{message}"),
+                None => "activity:start".to_string(),
+            };
+            items.push(Item::Activity { id, steps: std::mem::take(steps), running, seconds });
         }
         *first_at = None;
     }
@@ -656,8 +687,6 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
         let streaming = message.partial;
         match message.role {
             Role::User => {
-                flush(&mut items, &mut steps, &mut first_at, last_at, false, &message.id);
-                pending_tool_images.clear();
                 let text: String = message
                     .parts
                     .iter()
@@ -679,18 +708,20 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                     })
                     .collect();
                 let images = message.parts.iter().filter(|p| matches!(p, MessagePart::Image { .. })).count();
+                // What is not drawn does not part the work around it.
                 if message.steer_queued {
                     continue;
                 }
-                match classify_user_text(&text) {
-                    UserText::Person(text) => items.push(Item::User { id: message.id.clone(), text, images, sources, timestamp: message.timestamp }),
-                    UserText::Notice(text) => items.push(Item::System { id: message.id.clone(), text, compaction: false }),
-                    UserText::Hidden => {}
-                }
+                let item = match classify_user_text(&text) {
+                    UserText::Person(text) => Item::User { id: message.id.clone(), text, images, sources, timestamp: message.timestamp },
+                    UserText::Notice(text) => Item::System { id: message.id.clone(), text, compaction: false },
+                    UserText::Hidden => continue,
+                };
+                flush(&mut items, &mut steps, &mut first_at, last_at, false, after.as_deref());
+                after = Some(message.id.clone());
+                items.push(item);
             }
             Role::Notice => {
-                flush(&mut items, &mut steps, &mut first_at, last_at, false, &message.id);
-                pending_tool_images.clear();
                 let raw = message.text();
                 let text = if message.compaction {
                     let cleaned = extract_compaction_summary(&raw);
@@ -699,16 +730,15 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                     raw
                 };
                 if !text.trim().is_empty() {
+                    flush(&mut items, &mut steps, &mut first_at, last_at, false, after.as_deref());
+                    after = Some(message.id.clone());
                     items.push(Item::System { id: message.id.clone(), text, compaction: message.compaction });
                 }
             }
             Role::Tool => {
                 for part in &message.parts {
-                    if let MessagePart::ToolResult { id, content, error, .. } = part {
-                        settle(&mut steps, id, *error);
-                        if !*error {
-                            pending_tool_images.extend(tool_result_images(content));
-                        }
+                    if let MessagePart::ToolResult { id, name, content, error, .. } = part {
+                        settle(&mut items, &mut steps, id, name, content, *error);
                     }
                 }
                 last_at = last_at.max(message.timestamp);
@@ -723,7 +753,8 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                 });
                 if !text.trim().is_empty() || has_direct_images || message.error.is_some() {
                     // The agent's work folds into a line above the message it led to.
-                    flush(&mut items, &mut steps, &mut first_at, last_at, false, &message.id);
+                    flush(&mut items, &mut steps, &mut first_at, last_at, false, after.as_deref());
+                    after = Some(message.id.clone());
                     // Build blocks preserving exact interleaved order of Text and Image parts.
                     let mut blocks = Vec::new();
                     if has_direct_images {
@@ -760,28 +791,10 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                     } else {
                         blocks = split_blocks(&text);
                     }
-                    let embedded = embedded_image_urls(&blocks);
-                    let has_embedded_images = !embedded.is_empty() || has_direct_images;
-                    let mut seen_urls = embedded;
-                    let mut sources = Vec::new();
-                    for source in std::mem::take(&mut pending_tool_images) {
-                        match &source {
-                            ImageSource::Url(url) => {
-                                if seen_urls.insert(url.trim().to_string()) {
-                                    sources.push(source);
-                                }
-                            }
-                            // Only append raw inline base64 tool captures when the assistant did not
-                            // already embed images in its reply (otherwise tool inspections pile up at the end).
-                            ImageSource::Inline { .. } if !has_embedded_images => sources.push(source),
-                            ImageSource::Inline { .. } => {}
-                        }
-                    }
                     items.push(Item::Assistant {
                         id: message.id.clone(),
                         text: text.clone(),
                         blocks,
-                        sources,
                         error: message.error.clone(),
                         streaming,
                         timestamp: message.timestamp,
@@ -792,8 +805,7 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
         }
     }
     // The work after the last message: still going, or what the agent did before it stopped.
-    let tail = messages.last().map(|m| m.id.clone()).unwrap_or_default();
-    flush(&mut items, &mut steps, &mut first_at, last_at, running, &format!("tail:{tail}"));
+    flush(&mut items, &mut steps, &mut first_at, last_at, running, after.as_deref());
     items.extend(queue.iter().map(|q| Item::Queued { id: q.id, text: q.text() }));
     items
 }
@@ -957,8 +969,8 @@ mod tests {
             steps,
             &vec![
                 Step::Thinking { text: "Checking the folder".into() },
-                Step::Tool { id: "c1".into(), name: "shell".into(), label: "$ ls -la".into(), status: StepStatus::Done },
-                Step::Tool { id: "c2".into(), name: "web_search".into(), label: "web search rune ui".into(), status: StepStatus::Failed },
+                Step::Tool { id: "c1".into(), name: "shell".into(), label: "$ ls -la".into(), status: StepStatus::Done, images: vec![] },
+                Step::Tool { id: "c2".into(), name: "web_search".into(), label: "web search rune ui".into(), status: StepStatus::Failed, images: vec![] },
             ]
         );
         assert!(matches!(&items[2], Item::Assistant { blocks, streaming: false, .. } if blocks == &vec![Block::Markdown("Here they are.".into())]));
@@ -1046,7 +1058,7 @@ mod tests {
             ),
         ];
         let items = build_transcript(&messages, None, &[], false);
-        let Item::Assistant { blocks, sources, .. } = &items[1] else { panic!("{items:?}") };
+        let Item::Assistant { blocks, .. } = &items[1] else { panic!("{items:?}") };
         assert_eq!(
             blocks,
             &vec![
@@ -1056,58 +1068,140 @@ mod tests {
                 Block::Image(ImageSource::Url("/workspace/b.png".into())),
             ]
         );
-        assert!(sources.is_empty());
+    }
+
+    fn returned(id: &str, content: Vec<Value>, error: bool) -> MessagePart {
+        MessagePart::ToolResult { id: id.into(), name: "screenshot".into(), content, error, details: None }
+    }
+    fn picture(url: &str) -> Value {
+        serde_json::json!({ "type": "image", "url": url })
+    }
+    fn inline(data: &str) -> Value {
+        serde_json::json!({ "type": "image", "mimeType": "image/png", "data": data })
+    }
+    /// A tool call's id and the keys of the pictures it returned.
+    type Returned<'a> = (&'a str, Vec<&'a str>);
+    /// Each activity's id with what each of its tool steps returned.
+    fn pictures(items: &[Item]) -> Vec<(&str, Vec<Returned<'_>>)> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Activity { id, steps, .. } => Some((
+                    id.as_str(),
+                    steps
+                        .iter()
+                        .filter_map(|step| match step {
+                            Step::Tool { id, images, .. } => Some((id.as_str(), images.iter().map(|i| i.key.as_str()).collect())),
+                            Step::Thinking { .. } => None,
+                        })
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+    /// The pictures an answer draws of its own, outside its Markdown.
+    fn answer_pictures(items: &[Item]) -> Vec<&ImageSource> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Assistant { blocks, .. } => Some(blocks.iter().filter_map(|b| if let Block::Image(source) = b { Some(source) } else { None })),
+                _ => None,
+            })
+            .flatten()
+            .collect()
     }
 
     #[test]
-    fn inline_tool_images_not_appended_when_assistant_embeds_markdown_images() {
-        let messages = vec![
-            msg("1", Role::User, vec![text("inspect")], 10),
-            msg("2", Role::Assistant, vec![call("c1", "codemode", serde_json::json!({}))], 20),
-            msg(
-                "3",
-                Role::Tool,
-                vec![MessagePart::ToolResult {
-                    id: "c1".into(),
-                    name: "codemode".into(),
-                    content: vec![serde_json::json!({ "type": "image", "mimeType": "image/png", "data": "AAAA" })],
-                    error: false,
-                    details: None,
-                }],
-                30,
-            ),
-            msg("4", Role::Assistant, vec![text("Here it is:\n\n![Shot](/workspace/shot.png)\n\nAll done.")], 40),
-        ];
-        let items = build_transcript(&messages, None, &[], false);
-        let Item::Assistant { sources, .. } = &items[2] else { panic!("{items:?}") };
-        assert!(sources.is_empty());
-    }
-
-    #[test]
-    fn tool_result_images_attach_to_assistant_turn_without_duplicating_markdown_images() {
+    fn tool_pictures_stay_with_the_step_that_returned_them_and_never_join_the_answer() {
         let messages = vec![
             msg("1", Role::User, vec![text("capture")], 10),
-            msg("2", Role::Assistant, vec![call("c1", "screenshot", serde_json::json!({}))], 20),
-            msg(
-                "3",
-                Role::Tool,
-                vec![MessagePart::ToolResult {
-                    id: "c1".into(),
-                    name: "screenshot".into(),
-                    content: vec![
-                        serde_json::json!({ "type": "image", "url": "/workspace/.pim/captures/one.png" }),
-                        serde_json::json!({ "type": "image", "url": "/workspace/.pim/captures/two.png" }),
-                    ],
-                    error: false,
-                    details: None,
-                }],
-                30,
-            ),
-            msg("4", Role::Assistant, vec![text("Done!\n\n![One](/workspace/.pim/captures/one.png)")], 40),
+            msg("2", Role::Assistant, vec![call("c1", "screenshot", Value::Null), call("c2", "codemode", Value::Null)], 20),
+            // Results need not arrive in the order of the calls; a failed one keeps its picture too.
+            msg("3", Role::Tool, vec![returned("c2", vec![inline("AAAA")], true)], 30),
+            msg("4", Role::Tool, vec![returned("c1", vec![picture("/api/images/one"), picture("/workspace/two.png")], false)], 31),
+            msg("5", Role::Assistant, vec![text("Done!\n\n![One](/api/images/one)")], 40),
         ];
         let items = build_transcript(&messages, None, &[], false);
-        let Item::Assistant { sources, .. } = &items[2] else { panic!("{items:?}") };
-        assert_eq!(sources, &vec![ImageSource::Url("/workspace/.pim/captures/two.png".into())]);
+        let inline_key = ToolImage::new(ImageSource::Inline { mime: "image/png".into(), data: "AAAA".into() }).key;
+        assert!(inline_key.starts_with("inline:tool:"));
+        assert_eq!(
+            pictures(&items),
+            vec![("activity:after:1", vec![("c1", vec!["/api/images/one", "/workspace/two.png"]), ("c2", vec![inline_key.as_str()])])]
+        );
+        assert!(answer_pictures(&items).is_empty(), "{items:?}");
+        let Some(Item::Assistant { blocks, .. }) = items.last() else { panic!("{items:?}") };
+        assert_eq!(blocks, &vec![Block::Markdown("Done!\n\n![One](/api/images/one)".into())], "what the answer shares stays where it is");
+    }
+
+    #[test]
+    fn a_result_finds_its_call_after_the_work_was_folded_above_what_the_agent_said() {
+        let messages = vec![
+            msg("1", Role::User, vec![text("look")], 10),
+            msg("2", Role::Assistant, vec![text("Let me look."), call("c1", "screenshot", Value::Null)], 20),
+            msg("3", Role::Tool, vec![returned("c1", vec![picture("/api/images/a")], false)], 30),
+            msg("4", Role::Assistant, vec![call("c2", "screenshot", Value::Null)], 40),
+            msg("5", Role::Tool, vec![returned("c2", vec![picture("/api/images/b")], false)], 50),
+            msg("6", Role::Assistant, vec![text("There.")], 60),
+        ];
+        let items = build_transcript(&messages, None, &[], false);
+        assert_eq!(
+            pictures(&items),
+            vec![("activity:after:1", vec![("c1", vec!["/api/images/a"])]), ("activity:after:2", vec![("c2", vec!["/api/images/b"])])]
+        );
+        let Item::Activity { steps, .. } = &items[1] else { panic!("{items:?}") };
+        assert!(matches!(&steps[0], Step::Tool { status: StepStatus::Done, .. }), "the call above the message is settled");
+    }
+
+    #[test]
+    fn a_result_with_no_call_here_is_part_of_the_work_at_hand() {
+        let messages = vec![
+            // The call is on an older page.
+            msg("3", Role::Tool, vec![returned("gone", vec![picture("/api/images/a")], false)], 30),
+            msg("4", Role::Tool, vec![returned("silent", vec![], false)], 31),
+            msg("5", Role::Assistant, vec![text("There.")], 40),
+        ];
+        let items = build_transcript(&messages, None, &[], false);
+        assert_eq!(pictures(&items), vec![("activity:start", vec![("gone", vec!["/api/images/a"])])]);
+        assert!(answer_pictures(&items).is_empty(), "{items:?}");
+        // While the agent still works it is the live list.
+        let items = build_transcript(&messages[..1], None, &[], true);
+        assert!(matches!(&items[..], [Item::Activity { running: true, .. }]), "{items:?}");
+    }
+
+    #[test]
+    fn an_activity_keeps_its_id_from_the_first_step_to_the_answer() {
+        let user = msg("1", Role::User, vec![text("go")], 0);
+        let mut thinking = msg("-7", Role::Assistant, vec![MessagePart::Thinking { text: "**Looking**".into() }], 1);
+        thinking.partial = true;
+        let ids = |messages: &[Message], writing: Option<&Message>| -> Vec<String> {
+            build_transcript(messages, writing, &[], true)
+                .into_iter()
+                .filter_map(|item| if let Item::Activity { id, .. } = item { Some(id) } else { None })
+                .collect()
+        };
+        let mut messages = vec![user];
+        assert_eq!(ids(&messages, Some(&thinking)), ["activity:after:1"]);
+        messages.push(msg("2", Role::Assistant, vec![call("c1", "shell", Value::Null)], 2));
+        assert_eq!(ids(&messages, None), ["activity:after:1"]);
+        messages.push(msg("3", Role::Tool, vec![result("c1", false)], 3));
+        assert_eq!(ids(&messages, None), ["activity:after:1"]);
+        // What Pim says to the agent unseen, and a steer not yet read, do not part the work.
+        messages.push(msg("4", Role::User, vec![text("[Reply required] Say something")], 4));
+        let mut steer = msg("5", Role::User, vec![text("hurry")], 5);
+        steer.steer_queued = true;
+        messages.push(steer);
+        messages.push(msg("6", Role::Assistant, vec![call("c2", "shell", Value::Null)], 6));
+        assert_eq!(ids(&messages, None), ["activity:after:1"]);
+        let mut answer = msg("-7", Role::Assistant, vec![text("Do")], 7);
+        answer.partial = true;
+        assert_eq!(ids(&messages, Some(&answer)), ["activity:after:1"]);
+        messages.push(msg("8", Role::Assistant, vec![text("Done.")], 8));
+        assert_eq!(ids(&messages, None), ["activity:after:1"]);
+        // The next question's work is a group of its own.
+        messages.push(msg("9", Role::User, vec![text("again")], 9));
+        messages.push(msg("10", Role::Assistant, vec![call("c3", "shell", Value::Null)], 10));
+        assert_eq!(ids(&messages, None), ["activity:after:1", "activity:after:9"]);
     }
 
     #[test]

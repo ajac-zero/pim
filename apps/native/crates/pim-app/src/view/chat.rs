@@ -8,8 +8,8 @@
 //!   (~30% opacity) adjacent sibling peeking at the side margin.
 //! - Replying to an earlier turn dims the others while the composer targets it.
 
-use pim_client::model::Approval;
-use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
+use pim_client::model::{Approval, Queued};
+use pim_client::transcript::{Block, CodeRun, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
 use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage};
 
@@ -299,7 +299,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
             column = column.child(tree_node_el(s, tree, node, is_reply_target, dimmed_by_reply, center_w, pad_x, content_max_w, peek_w, t, k, &style, layer));
         }
         if let Some(act) = &tree.trailing_activity {
-            column = column.child(centered_row(center_w, pad_x, None, activity(s, act, t, k), None));
+            column = column.child(centered_row(center_w, pad_x, None, activity(s, act, "", content_max_w, t), None));
         }
     }
 
@@ -315,7 +315,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
                 .gap(8.0)
                 .center_y()
                 .justify_end()
-                .child(meta(&format!("Queued: {}", pim_client::transcript::truncate(&queued.text(), 80)), t.muted_foreground))
+                .child(meta(&queued_line(queued), t.muted_foreground))
                 .child(ghost(&format!("queued-steer-{}", queued.id), "Send now", t, move |s| s.steer_queued(steer)))
                 .child(ghost(&format!("queued-cancel-{}", queued.id), "Cancel", t, move |s| s.cancel_queued(cancel))),
             None,
@@ -515,27 +515,12 @@ fn render_node_body(
             }
             box_col
         }
-        NodeKind::Assistant { text: whole, blocks, sources: attached_images, error, streaming, cost_usd, activity: act } => {
+        NodeKind::Assistant { text: whole, blocks, error, streaming, cost_usd, activity: act } => {
             let mut content = col().key(format!("assistant-{}", node.id)).w_full().min_w(0.0).gap(8.0).hover_group();
             if let Some(act_summary) = act {
-                content = content.child(activity(s, act_summary, t, k));
+                content = content.child(activity(s, act_summary, "", content_max_w, t));
             }
-            content = render_assistant_blocks(
-                s,
-                content,
-                &node.id,
-                "",
-                blocks,
-                attached_images,
-                error.as_deref(),
-                *streaming,
-                content_max_w,
-                420.0,
-                t,
-                k,
-                style,
-                layer,
-            );
+            content = render_assistant_blocks(s, content, &node.id, "", blocks, error.as_deref(), *streaming, content_max_w, 420.0, t, k, style, layer);
 
             // Per-message footer under each assistant response: always-visible timestamp + hover actions (Retry, Fork, Copy) + cost.
             if !*streaming {
@@ -593,7 +578,6 @@ pub(super) fn render_assistant_blocks(
     node_id: &str,
     key_prefix: &str,
     blocks: &[Block],
-    attached_images: &[ImageSource],
     error: Option<&str>,
     streaming: bool,
     content_max_w: f32,
@@ -674,24 +658,21 @@ pub(super) fn render_assistant_blocks(
             }
         });
     }
-    for (n, source) in attached_images.iter().enumerate() {
-        let key = match source {
-            ImageSource::Url(url) => url.clone(),
-            ImageSource::Inline { .. } => inline_key(node_id, n),
-        };
-        content = content.child(image_el(
-            s,
-            &key,
-            format!("{key_prefix}assistant-image-{node_id}-{n}"),
-            content_max_w,
-            image_max_h,
-            t,
-        ));
-    }
     if let Some(err) = error {
         content = content.child(text(err.to_string()).font(t.meta_font(400.0)).color(t.destructive).wrap());
     }
     content
+}
+
+/// What a message waiting behind the run is listed as: its first words, or its pictures when it has none.
+pub(super) fn queued_line(queued: &Queued) -> String {
+    let text = queued.text();
+    let words = match (text.trim().is_empty(), queued.images()) {
+        (true, 1) => "1 image".to_string(),
+        (true, n) if n > 1 => format!("{n} images"),
+        _ => pim_client::transcript::truncate(&text, 80),
+    };
+    format!("Queued: {words}")
 }
 
 fn action_chip(key: &str, ic: LucideIcon, label: &str, active: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
@@ -969,8 +950,10 @@ fn render_markdown_chunk(src: &str, key: String, streaming: bool, style: &Markdo
         .render(style)
 }
 
-fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
-    let open = act.running || s.expanded.contains(&act.id);
+/// The agent's work as a disclosure: its header opens and closes it at any time, and the steps, with the pictures
+/// their tools returned, are drawn only while it is open.
+pub(super) fn activity(s: &Pim, act: &ActivitySummary, key_prefix: &str, max_w: f32, t: &Tokens) -> El {
+    let open = s.activity_open(act);
     let n_steps = act.steps.len();
     let steps_str = format!("{n_steps} step{}", if n_steps == 1 { "" } else { "s" });
     let label = if act.running {
@@ -983,9 +966,8 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
         }
     };
     let toggle_id = act.id.clone();
-    let _ = k;
-    let mut head = row()
-        .key(format!("activity-{}", act.id))
+    let head = row()
+        .key(format!("{key_prefix}activity-{}", act.id))
         .h(24.0)
         .gap(5.0)
         .center_y()
@@ -994,34 +976,87 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
         .expanded(open)
         .focusable(true)
         .child(text(label.clone()).font(font(12.5, 500.0)).color(t.muted_foreground))
-        .child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 12.5, t.muted_foreground));
-    if !act.running {
-        head = head.on_press(move |s: &mut Pim| {
-            if !s.expanded.remove(&toggle_id) {
-                s.expanded.insert(toggle_id.clone());
-            }
-        });
-    }
+        .child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 12.5, t.muted_foreground))
+        .on_press(move |s: &mut Pim| s.set_activity_open(&toggle_id, !open));
     let mut column = col().w_full().gap(6.0).child(row().child(head));
     if open {
         let mut list = col().w_full().pl(14.0).py(2.0).gap(8.0).border_sides([0.0, 0.0, 0.0, 1.0], t.border);
-        for step in &act.steps {
+        for (i, step) in act.steps.iter().enumerate() {
             let running_step = matches!(step, Step::Tool { status: StepStatus::Running, .. });
             let (mark_el, ink) = match step {
                 Step::Thinking { .. } => (crate::icons::thinking_brain_el(Some("medium"), 13.5, t.muted_foreground), t.muted_foreground),
                 Step::Tool { status: StepStatus::Failed, .. } => (icon_el(LucideIcon::Wrench, 13.0, t.destructive), t.destructive),
                 Step::Tool { .. } => (icon_el(LucideIcon::Wrench, 13.0, t.muted_foreground), t.muted_foreground),
             };
-            list =
-                list.child(
-                    row().gap(10.0).center_y().child(mark_el).child(
-                        text(step.label().to_string()).font(t.meta_font(400.0)).color(if running_step { t.foreground } else { ink }).truncate().shrink(),
-                    ),
-                );
+            let summary = text(step.label().to_string()).font(t.meta_font(400.0)).color(if running_step { t.foreground } else { ink }).truncate().shrink();
+            let line = row().gap(10.0).center_y().child(mark_el).child(summary);
+            list = match step {
+                // A Code Mode call's line is its own disclosure.
+                Step::Tool { id, status, code: Some(code), .. } => {
+                    let shown = s.call_open(&act.id, id);
+                    let (activity_id, call_id) = (act.id.clone(), id.clone());
+                    let line = line
+                        .key(format!("{key_prefix}call-{}-{id}", act.id))
+                        .radius(6.0)
+                        .role("button")
+                        .label(format!("{}, script and result", step.label()))
+                        .expanded(shown)
+                        .focusable(true)
+                        .hover_fill(t.muted)
+                        .child(icon_el(if shown { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 12.0, t.muted_foreground))
+                        .on_press(move |s: &mut Pim| s.set_call_open(&activity_id, &call_id, !shown));
+                    let list = list.child(line);
+                    if shown {
+                        let key = format!("{key_prefix}{}-{id}", act.id);
+                        list.child(code_run(s, &key, code, *status, t))
+                    } else {
+                        list
+                    }
+                }
+                _ => list.child(line),
+            };
+            if let Step::Tool { images, .. } = step
+                && !images.is_empty()
+            {
+                let mut pictures = col().w_full().pl(23.0).gap(6.0).items_start();
+                for (n, image) in images.iter().enumerate() {
+                    let element = format!("{key_prefix}tool-image-{}-{i}-{n}", act.id);
+                    pictures = pictures.child(image_el(s, &image.key, element, (max_w - 38.0).min(360.0), 240.0, t));
+                }
+                list = list.child(pictures);
+            }
         }
         column = column.child(list);
     }
     column
+}
+
+/// A Code Mode call's script and result, as literal text: nothing in them is read as Markdown, followed or run.
+fn code_run(s: &Pim, key: &str, code: &CodeRun, status: StepStatus, t: &Tokens) -> El {
+    let running = s.chat.as_ref().is_some_and(|c| c.running());
+    let block = |name: String, parts: &[String], ink: Color| {
+        let mut body = col().key(name).w_full().max_h(260.0).scroll(ScrollSpec::default()).px(10.0).py(8.0).gap(8.0).radius(8.0).fill(t.muted);
+        for part in parts {
+            // Minified code and long paths have no space to break at: they break wherever they must, never cut off.
+            body = body.child(text(part.clone()).font(font(META, 400.0).mono()).color(ink).wrap().wrap_anywhere().selectable(true));
+        }
+        body
+    };
+    let mut column = col().w_full().pl(23.0).gap(4.0).child(meta("Script", t.muted_foreground));
+    column = if code.script.is_empty() {
+        column.child(meta(if running && status == StepStatus::Running { "Being written…" } else { "Not loaded" }, t.muted_foreground))
+    } else {
+        column.child(block(format!("call-script-{key}"), std::slice::from_ref(&code.script), t.foreground))
+    };
+    let failed = status == StepStatus::Failed;
+    column = column.child(meta(if failed { "Error" } else { "Result" }, if failed { t.destructive } else { t.muted_foreground }));
+    match &code.output {
+        Some(parts) if parts.iter().any(|p| !p.is_empty()) => {
+            column.child(block(format!("call-result-{key}"), parts, if failed { t.destructive } else { t.foreground }))
+        }
+        Some(_) => column.child(meta("No text output", t.muted_foreground)),
+        None => column.child(meta(if running { "Waiting for the result…" } else { "No result" }, t.muted_foreground)),
+    }
 }
 
 pub(super) fn image_el(s: &Pim, key: &str, element_key: String, max_w: f32, max_h: f32, t: &Tokens) -> El {

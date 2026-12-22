@@ -302,12 +302,24 @@ pub struct Queued {
 }
 
 impl Queued {
+    /// The person's own words: without the block of file changes Pim puts before them.
     pub fn text(&self) -> String {
         match &self.content {
             Value::String(s) => s.clone(),
-            Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .filter(|text| !text.starts_with(crate::transcript::FILE_CHANGES))
+                .collect::<Vec<_>>()
+                .join("\n"),
             _ => String::new(),
         }
+    }
+
+    /// How many pictures wait with it.
+    pub fn images(&self) -> usize {
+        let parts = self.content.as_array().map(Vec::as_slice).unwrap_or_default();
+        parts.iter().filter(|p| p.get("type").and_then(Value::as_str) == Some("image")).count()
     }
 }
 

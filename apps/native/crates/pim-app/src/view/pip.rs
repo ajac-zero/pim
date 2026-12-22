@@ -11,7 +11,7 @@ use crate::images::inline_key;
 use crate::state::Pim;
 use crate::theme::Tokens;
 use crate::tree::NodeKind;
-use crate::view::chat::{image_el, markdown_style, render_assistant_blocks, strip_upload_links};
+use crate::view::chat::{activity, image_el, markdown_style, queued_line, render_assistant_blocks, strip_upload_links};
 use crate::widgets::*;
 
 /// How many of the latest messages the card keeps in its scrollable list.
@@ -136,19 +136,21 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
                     }
                     messages = messages.child(row().w_full().justify_end().child(bubble));
                 }
-                NodeKind::Assistant { text: body, blocks, sources, error, streaming, .. } => {
-                    if body.trim().is_empty() && blocks.is_empty() && sources.is_empty() && error.is_none() {
+                NodeKind::Assistant { text: body, blocks, error, streaming, activity: act, .. } => {
+                    if body.trim().is_empty() && blocks.is_empty() && error.is_none() {
                         continue;
                     }
                     shown += 1;
-                    let body_col = col().key(format!("pip-assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(6.0);
+                    let mut body_col = col().key(format!("pip-assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(6.0);
+                    if let Some(act) = act {
+                        body_col = body_col.child(activity(s, act, "pip-", content_max_w, t));
+                    }
                     let rendered = render_assistant_blocks(
                         s,
                         body_col,
                         &node.id,
                         "pip-",
                         blocks,
-                        sources,
                         error.as_deref(),
                         *streaming,
                         content_max_w,
@@ -167,8 +169,28 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
                 _ => {}
             }
         }
+        if let Some(act) = &tree.trailing_activity {
+            messages = messages.child(activity(s, act, "pip-", content_max_w, t));
+        }
     }
     let _ = shown;
+    for queued in s.chat.iter().flat_map(|chat| &chat.queue) {
+        let (steer, cancel) = (queued.id, queued.id);
+        messages = messages.child(
+            col()
+                .key(format!("pip-queued-{}", queued.id))
+                .w_full()
+                .gap(2.0)
+                .items_end()
+                .child(meta(&queued_line(queued), t.muted_foreground).wrap().wrap_anywhere())
+                .child(row().gap(4.0).child(ghost(&format!("pip-queued-steer-{}", queued.id), "Send now", t, move |s| s.steer_queued(steer))).child(ghost(
+                    &format!("pip-queued-cancel-{}", queued.id),
+                    "Cancel",
+                    t,
+                    move |s| s.cancel_queued(cancel),
+                ))),
+        );
+    }
 
     let has_text = !s.pip.input.text.trim().is_empty();
     let input = text_input(&s.pip.input, font(13.0, 400.0))

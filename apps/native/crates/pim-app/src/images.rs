@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use pim_client::model::{Agent, AgentIconSource};
-use pim_client::transcript::{Block, FenceKind, ImageSource, Item, build_transcript, markdown_image_urls, reply_items};
+use pim_client::transcript::{Block, FenceKind, ImageSource, Item, Step, ToolImage, build_transcript, markdown_image_urls, reply_items};
 use resvg::{tiny_skia, usvg};
 use rune::{Image as RuneImage, ImageCache as RuneImageCache, Pixels};
 
 use crate::state::{FileKind2, Pim};
 use crate::tabs::TabKind;
 use crate::theme::Wallpaper;
-use crate::tree::NodeKind;
+use crate::tree::{ActivitySummary, NodeKind};
 
 /// The longest side a decoded picture keeps: larger ones are scaled down, so a photo does not fill the GPU.
 const MAX_EDGE: u32 = 2048;
@@ -390,6 +390,20 @@ impl Pim {
         }
     }
 
+    /// The activities of the active branch that show their steps.
+    fn open_activities(&self) -> Vec<&ActivitySummary> {
+        let Some(tree) = self.active_tree() else { return Vec::new() };
+        tree.active_path()
+            .into_iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::Assistant { activity, .. } => activity.as_ref(),
+                _ => None,
+            })
+            .chain(tree.trailing_activity.as_ref())
+            .filter(|a| self.activity_open(a))
+            .collect()
+    }
+
     /// Asks for every picture the open chat, the open file, loaded agents, and any custom wallpaper show.
     /// Cheap when nothing changed since the last frame.
     pub fn request_images(&mut self) {
@@ -404,7 +418,9 @@ impl Pim {
         let tree_count = self.active_tree().map(|tr| tr.nodes.len()).unwrap_or(0);
         let file_sig = self.canvas.file.as_ref().map(|f| format!("{}:{}:{}", f.path, f.loading, f.edit.text.len())).unwrap_or_default();
         let connected = self.conn.is_some();
-        let marker = (self.chat.as_ref().map(|c| std::sync::Arc::as_ptr(c) as usize).unwrap_or(0), format!("{connected}|{chat_id}|{tree_count}|{file_sig}"));
+        let open = self.open_activities().iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join(",");
+        let marker =
+            (self.chat.as_ref().map(|c| std::sync::Arc::as_ptr(c) as usize).unwrap_or(0), format!("{connected}|{chat_id}|{tree_count}|{file_sig}|{open}"));
         if marker == self.image_scan {
             return;
         }
@@ -435,15 +451,7 @@ impl Pim {
                             }
                         }
                     }
-                    Item::Assistant { id, blocks, sources, .. } => {
-                        self.request_blocks_images(&id, &blocks);
-                        for (n, source) in sources.iter().enumerate() {
-                            match source {
-                                ImageSource::Url(url) => self.request_image(url),
-                                ImageSource::Inline { data, .. } => self.request_inline_image(&inline_key(&id, n), data),
-                            }
-                        }
-                    }
+                    Item::Assistant { id, blocks, .. } => self.request_blocks_images(&id, &blocks),
                     _ => {}
                 }
             }
@@ -455,7 +463,7 @@ impl Pim {
                 tr.active_path()
                     .into_iter()
                     .filter_map(|n| match &n.kind {
-                        NodeKind::Assistant { blocks, sources, .. } => Some((n.id.clone(), blocks.clone(), sources.clone())),
+                        NodeKind::Assistant { blocks, .. } => Some((n.id.clone(), blocks.clone(), Vec::new())),
                         NodeKind::User { sources, .. } => Some((n.id.clone(), Vec::new(), sources.clone())),
                         _ => None,
                     })
@@ -469,6 +477,24 @@ impl Pim {
                     ImageSource::Url(url) => self.request_image(url),
                     ImageSource::Inline { data, .. } => self.request_inline_image(&inline_key(&id, n), data),
                 }
+            }
+        }
+        // A tool's pictures are fetched once its activity is open.
+        let tool_images: Vec<ToolImage> = self
+            .open_activities()
+            .into_iter()
+            .flat_map(|a| &a.steps)
+            .filter_map(|step| match step {
+                Step::Tool { images, .. } => Some(images),
+                Step::Thinking { .. } => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
+        for image in tool_images {
+            match &image.source {
+                ImageSource::Url(_) => self.request_image(&image.key),
+                ImageSource::Inline { data, .. } => self.request_inline_image(&image.key, data),
             }
         }
     }

@@ -396,8 +396,22 @@ pub enum Step {
         status: StepStatus,
         /// The pictures its result returned. They belong to the work, not to the answer that follows it.
         images: Vec<ToolImage>,
+        /// For a Code Mode call, the script and what came back.
+        code: Option<CodeRun>,
     },
 }
+
+/// What a Code Mode call ran and what it answered: only the text Pim sends with the call and its result, as it is. Pim
+/// has already cut a long result to its limits and says so in the text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeRun {
+    /// The JavaScript submitted. It grows while the call is being written.
+    pub script: String,
+    /// The text parts of the result in order, once it has come.
+    pub output: Option<Vec<String>>,
+}
+
+const CODEMODE: &str = "codemode";
 
 impl Step {
     pub fn label(&self) -> &str {
@@ -558,6 +572,8 @@ fn steps_of(message: &Message, steps: &mut Vec<Step>) {
                     label: tool_label(name, arguments),
                     status: StepStatus::Running,
                     images: Vec::new(),
+                    code: (name == CODEMODE)
+                        .then(|| CodeRun { script: arguments.get("code").and_then(Value::as_str).unwrap_or_default().to_string(), output: None }),
                 });
             }
             _ => {}
@@ -571,6 +587,8 @@ fn steps_of(message: &Message, steps: &mut Vec<Step>) {
 fn settle(items: &mut [Item], steps: &mut Vec<Step>, call: &str, name: &str, content: &[Value], failed: bool) {
     let outcome = if failed { StepStatus::Failed } else { StepStatus::Done };
     let returned = tool_result_images(content).into_iter().map(ToolImage::new);
+    let text = || content.iter().filter(|part| part.get("type").and_then(Value::as_str) == Some("text"));
+    let output = || Some(text().filter_map(|part| part.get("text").and_then(Value::as_str)).map(str::to_string).collect());
     let folded = items
         .iter_mut()
         .rev()
@@ -580,18 +598,22 @@ fn settle(items: &mut [Item], steps: &mut Vec<Step>, call: &str, name: &str, con
         })
         .flat_map(|steps| steps.iter_mut().rev());
     for step in steps.iter_mut().rev().chain(folded) {
-        if let Step::Tool { id, status, images, .. } = step
+        if let Step::Tool { id, status, images, code, .. } = step
             && id == call
         {
             *status = outcome;
             images.extend(returned);
+            if let Some(code) = code {
+                code.output = output();
+            }
             return;
         }
     }
     let images: Vec<ToolImage> = returned.collect();
     if !images.is_empty() {
         let name = if name.is_empty() { "tool" } else { name };
-        steps.push(Step::Tool { id: call.to_string(), name: name.to_string(), label: tool_label(name, &Value::Null), status: outcome, images });
+        let code = (name == CODEMODE).then(|| CodeRun { script: String::new(), output: output() });
+        steps.push(Step::Tool { id: call.to_string(), name: name.to_string(), label: tool_label(name, &Value::Null), status: outcome, images, code });
     }
 }
 
@@ -969,8 +991,15 @@ mod tests {
             steps,
             &vec![
                 Step::Thinking { text: "Checking the folder".into() },
-                Step::Tool { id: "c1".into(), name: "shell".into(), label: "$ ls -la".into(), status: StepStatus::Done, images: vec![] },
-                Step::Tool { id: "c2".into(), name: "web_search".into(), label: "web search rune ui".into(), status: StepStatus::Failed, images: vec![] },
+                Step::Tool { id: "c1".into(), name: "shell".into(), label: "$ ls -la".into(), status: StepStatus::Done, images: vec![], code: None },
+                Step::Tool {
+                    id: "c2".into(),
+                    name: "web_search".into(),
+                    label: "web search rune ui".into(),
+                    status: StepStatus::Failed,
+                    images: vec![],
+                    code: None
+                },
             ]
         );
         assert!(matches!(&items[2], Item::Assistant { blocks, streaming: false, .. } if blocks == &vec![Block::Markdown("Here they are.".into())]));
@@ -1202,6 +1231,60 @@ mod tests {
         messages.push(msg("9", Role::User, vec![text("again")], 9));
         messages.push(msg("10", Role::Assistant, vec![call("c3", "shell", Value::Null)], 10));
         assert_eq!(ids(&messages, None), ["activity:after:1", "activity:after:9"]);
+    }
+
+    /// Each Code Mode call's id, script, result and status.
+    fn runs(items: &[Item]) -> Vec<(&str, &str, Option<Vec<&str>>, StepStatus)> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Activity { steps, .. } => Some(steps),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|step| match step {
+                Step::Tool { id, status, code: Some(code), .. } => {
+                    Some((id.as_str(), code.script.as_str(), code.output.as_ref().map(|o| o.iter().map(String::as_str).collect()), *status))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_code_mode_call_keeps_its_own_script_and_result() {
+        let script = "const files = await tools.list();\n\n  return files.length;";
+        let calls = vec![
+            call("a", "codemode", serde_json::json!({ "code": script })),
+            call("b", "codemode", serde_json::json!({ "code": "throw new Error('no')" })),
+            call("c", "shell", serde_json::json!({ "command": "ls" })),
+        ];
+        let mut messages = vec![msg("1", Role::User, vec![text("go")], 0), msg("2", Role::Assistant, calls, 1)];
+        let pending = build_transcript(&messages, None, &[], true);
+        assert_eq!(runs(&pending), [("a", script, None, StepStatus::Running), ("b", "throw new Error('no')", None, StepStatus::Running)]);
+
+        // Results come in another order than the calls; details Pim keeps beside them are not part of the text.
+        let answer = |id: &str, content: Vec<Value>, error: bool| {
+            let part = MessagePart::ToolResult {
+                id: id.into(),
+                name: "codemode".into(),
+                content,
+                error,
+                details: Some(serde_json::json!({ "fullOutputPath": "/tmp/x" })),
+            };
+            msg(id, Role::Tool, vec![part], 2)
+        };
+        let part = |t: &str| serde_json::json!({ "type": "text", "text": t });
+        messages.push(answer("b", vec![part("Script failed\n"), part("Error: no\n  at line 1")], true));
+        messages.push(answer("a", vec![part("**3**\n<b>not markup</b>"), inline("AAAA")], false));
+        let settled = build_transcript(&messages, None, &[], true);
+        assert_eq!(
+            runs(&settled),
+            [
+                ("a", script, Some(vec!["**3**\n<b>not markup</b>"]), StepStatus::Done),
+                ("b", "throw new Error('no')", Some(vec!["Script failed\n", "Error: no\n  at line 1"]), StepStatus::Failed),
+            ]
+        );
     }
 
     #[test]

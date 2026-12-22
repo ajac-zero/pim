@@ -9,7 +9,7 @@
 //! - Replying to an earlier turn dims the others while the composer targets it.
 
 use pim_client::model::{Approval, Queued};
-use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
+use pim_client::transcript::{Block, CodeRun, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
 use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage};
 
@@ -520,21 +520,7 @@ fn render_node_body(
             if let Some(act_summary) = act {
                 content = content.child(activity(s, act_summary, "", content_max_w, t));
             }
-            content = render_assistant_blocks(
-                s,
-                content,
-                &node.id,
-                "",
-                blocks,
-                error.as_deref(),
-                *streaming,
-                content_max_w,
-                420.0,
-                t,
-                k,
-                style,
-                layer,
-            );
+            content = render_assistant_blocks(s, content, &node.id, "", blocks, error.as_deref(), *streaming, content_max_w, 420.0, t, k, style, layer);
 
             // Per-message footer under each assistant response: always-visible timestamp + hover actions (Retry, Fork, Copy) + cost.
             if !*streaming {
@@ -1002,12 +988,33 @@ pub(super) fn activity(s: &Pim, act: &ActivitySummary, key_prefix: &str, max_w: 
                 Step::Tool { status: StepStatus::Failed, .. } => (icon_el(LucideIcon::Wrench, 13.0, t.destructive), t.destructive),
                 Step::Tool { .. } => (icon_el(LucideIcon::Wrench, 13.0, t.muted_foreground), t.muted_foreground),
             };
-            list =
-                list.child(
-                    row().gap(10.0).center_y().child(mark_el).child(
-                        text(step.label().to_string()).font(t.meta_font(400.0)).color(if running_step { t.foreground } else { ink }).truncate().shrink(),
-                    ),
-                );
+            let summary = text(step.label().to_string()).font(t.meta_font(400.0)).color(if running_step { t.foreground } else { ink }).truncate().shrink();
+            let line = row().gap(10.0).center_y().child(mark_el).child(summary);
+            list = match step {
+                // A Code Mode call's line is its own disclosure.
+                Step::Tool { id, status, code: Some(code), .. } => {
+                    let shown = s.call_open(&act.id, id);
+                    let (activity_id, call_id) = (act.id.clone(), id.clone());
+                    let line = line
+                        .key(format!("{key_prefix}call-{}-{id}", act.id))
+                        .radius(6.0)
+                        .role("button")
+                        .label(format!("{}, script and result", step.label()))
+                        .expanded(shown)
+                        .focusable(true)
+                        .hover_fill(t.muted)
+                        .child(icon_el(if shown { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 12.0, t.muted_foreground))
+                        .on_press(move |s: &mut Pim| s.set_call_open(&activity_id, &call_id, !shown));
+                    let list = list.child(line);
+                    if shown {
+                        let key = format!("{key_prefix}{}-{id}", act.id);
+                        list.child(code_run(s, &key, code, *status, t))
+                    } else {
+                        list
+                    }
+                }
+                _ => list.child(line),
+            };
             if let Step::Tool { images, .. } = step
                 && !images.is_empty()
             {
@@ -1022,6 +1029,33 @@ pub(super) fn activity(s: &Pim, act: &ActivitySummary, key_prefix: &str, max_w: 
         column = column.child(list);
     }
     column
+}
+
+/// A Code Mode call's script and result, as literal text: nothing in them is read as Markdown, followed or run.
+fn code_run(s: &Pim, key: &str, code: &CodeRun, status: StepStatus, t: &Tokens) -> El {
+    let running = s.chat.as_ref().is_some_and(|c| c.running());
+    let block = |name: String, parts: &[String], ink: Color| {
+        let mut body = col().key(name).w_full().max_h(260.0).scroll(ScrollSpec::default()).px(10.0).py(8.0).gap(8.0).radius(8.0).fill(t.muted);
+        for part in parts {
+            body = body.child(text(part.clone()).font(font(META, 400.0).mono()).color(ink).wrap().selectable(true));
+        }
+        body
+    };
+    let mut column = col().w_full().pl(23.0).gap(4.0).child(meta("Script", t.muted_foreground));
+    column = if code.script.is_empty() {
+        column.child(meta(if running && status == StepStatus::Running { "Being written…" } else { "Not loaded" }, t.muted_foreground))
+    } else {
+        column.child(block(format!("call-script-{key}"), std::slice::from_ref(&code.script), t.foreground))
+    };
+    let failed = status == StepStatus::Failed;
+    column = column.child(meta(if failed { "Error" } else { "Result" }, if failed { t.destructive } else { t.muted_foreground }));
+    match &code.output {
+        Some(parts) if parts.iter().any(|p| !p.is_empty()) => {
+            column.child(block(format!("call-result-{key}"), parts, if failed { t.destructive } else { t.foreground }))
+        }
+        Some(_) => column.child(meta("No text output", t.muted_foreground)),
+        None => column.child(meta(if running { "Waiting for the result…" } else { "No result" }, t.muted_foreground)),
+    }
 }
 
 pub(super) fn image_el(s: &Pim, key: &str, element_key: String, max_w: f32, max_h: f32, t: &Tokens) -> El {

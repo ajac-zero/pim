@@ -293,6 +293,8 @@ pub struct Pim {
     /// The activities the person opened or closed, by `(chat, activity id)`. One not here is open while the agent works
     /// and closed once it has answered.
     pub activity_choices: HashMap<(String, String), bool>,
+    /// The Code Mode calls showing their script and result, by `(chat, activity id, tool call id)`.
+    pub open_calls: HashSet<(String, String, String)>,
     pub ui_seen: HashSet<String>,
 
     pub canvas: Canvas,
@@ -430,6 +432,7 @@ impl Pim {
             menu: None,
             expanded: Default::default(),
             activity_choices: HashMap::new(),
+            open_calls: HashSet::new(),
             ui_seen: Default::default(),
             canvas: Canvas { dir: FILES_ROOT.to_string(), entries: Loadable::default(), file: None, inline_ui_key: None, inline_ui_title: None },
             pending_canvas: HashMap::new(),
@@ -549,6 +552,24 @@ impl Pim {
     pub fn set_activity_open(&mut self, id: &str, open: bool) {
         let chat = self.active_chat_id().unwrap_or_default().to_string();
         self.activity_choices.insert((chat, id.to_string()), open);
+    }
+
+    fn call_key(&self, activity: &str, call: &str) -> (String, String, String) {
+        (self.active_chat_id().unwrap_or_default().to_string(), activity.to_string(), call.to_string())
+    }
+
+    /// Whether a Code Mode call of the active chat shows its script and result. Closed until opened.
+    pub fn call_open(&self, activity: &str, call: &str) -> bool {
+        self.open_calls.contains(&self.call_key(activity, call))
+    }
+
+    pub fn set_call_open(&mut self, activity: &str, call: &str, open: bool) {
+        let key = self.call_key(activity, call);
+        if open {
+            self.open_calls.insert(key);
+        } else {
+            self.open_calls.remove(&key);
+        }
     }
 
     // ---- connecting ----
@@ -763,6 +784,7 @@ impl Pim {
         self.chat = None;
         self.trees.clear();
         self.activity_choices.clear();
+        self.open_calls.clear();
         self.tabs = TabStrip::new();
         self.popover = None;
         self.reply_mode = None;

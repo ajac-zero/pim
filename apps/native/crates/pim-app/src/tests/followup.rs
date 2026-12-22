@@ -21,10 +21,10 @@ fn said(id: &str, body: &str) -> Value {
     json!({ "id": id, "role": "assistant", "timestamp": 2_000, "parts": [{ "type": "text", "text": body }] })
 }
 /// The answer being written: its id is the conversation's, negated, for every answer of the chat.
-fn writing(body: &str) -> (&'static str, Value) {
+pub(super) fn writing(body: &str) -> (&'static str, Value) {
     ("message.partial", json!({ "message": said("-7", body), "partial": true }))
 }
-fn committed(message: Value) -> (&'static str, Value) {
+pub(super) fn committed(message: Value) -> (&'static str, Value) {
     ("message", json!({ "message": message, "partial": false }))
 }
 fn queued(items: Value) -> (&'static str, Value) {
@@ -32,15 +32,15 @@ fn queued(items: Value) -> (&'static str, Value) {
 }
 
 /// The Live side of one chat: what the engine would hold, and the channel it tells the app through.
-struct Live {
-    view: ChatView,
+pub(super) struct Live {
+    pub(super) view: ChatView,
     tx: Sender<Event>,
     commit: u64,
 }
 
 impl Live {
     /// One commit's events, as one frame.
-    fn commit(&mut self, h: &mut Harness, busy: bool, events: Vec<(&str, Value)>) {
+    pub(super) fn commit(&mut self, h: &mut Harness, busy: bool, events: Vec<(&str, Value)>) {
         self.commit += 1;
         let events: Vec<Value> = events.into_iter().map(|(kind, data)| json!({ "kind": kind, "data": data })).collect();
         self.view.apply(&LiveUpdate {
@@ -54,7 +54,7 @@ impl Live {
         self.tell(h);
     }
 
-    fn tell(&self, h: &mut Harness) {
+    pub(super) fn tell(&self, h: &mut Harness) {
         self.tx.send(Event::Chat(Arc::new(self.view.clone()))).unwrap();
         h.rt.update(|s, tx| s.drain(tx));
         h.frames(3);
@@ -63,13 +63,19 @@ impl Live {
 
 /// The app on the chat `c1`, which holds a question and its answer.
 fn open(scene: fn(&mut Pim)) -> (Harness, Live) {
+    let (h, live) = open_with(scene, vec![user("1", "First question"), said("2", "First answer")]);
+    h.fake.answer("POST", "/api/sessions/c1/messages", 202, json!({}));
+    (h, live)
+}
+
+/// The app on the chat `c1` holding these messages.
+pub(super) fn open_with(scene: fn(&mut Pim), messages: Vec<Value>) -> (Harness, Live) {
     let mut h = Harness::boot(scene);
     let (tx, rx) = channel();
     h.rt.update(|s, _| s.events = Some(rx));
-    let page = serde_json::from_value(json!({ "messages": [user("1", "First question"), said("2", "First answer")], "liveCursor": "p:1:1" })).unwrap();
+    let page = serde_json::from_value(json!({ "messages": messages, "liveCursor": "p:1:1" })).unwrap();
     let live = Live { view: ChatView::from_page("c1", &page, false), tx, commit: 1 };
     live.tell(&mut h);
-    h.fake.answer("POST", "/api/sessions/c1/messages", 202, json!({}));
     (h, live)
 }
 
@@ -94,7 +100,7 @@ fn send(h: &mut Harness, key: &str, body: &str) {
 
 /// How many texts on screen hold `body`: a bubble, or a queued line.
 fn shown(h: &Harness, body: &str) -> usize {
-    h.rt.elements().iter().filter(|e| e.text.as_deref().is_some_and(|t| t.contains(body))).count()
+    h.rt.elements().iter().filter(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(body))).count()
 }
 
 /// Where on screen the first text holding `body` starts, from the top.
@@ -129,7 +135,14 @@ fn a_follow_up_after_a_streamed_reply_is_shown() {
     assert_eq!(h.fake.count("POST", "/api/sessions/c1/messages"), 2, "nothing was sent again");
 
     // Read again from a snapshot, as after a reconnect, it is the same transcript.
-    let messages = [user("1", "First question"), said("2", "First answer"), user("3", "Second question"), said("4", "Second answer"), user("5", "Third question"), said("6", "Third answer")];
+    let messages = [
+        user("1", "First question"),
+        said("2", "First answer"),
+        user("3", "Second question"),
+        said("4", "Second answer"),
+        user("5", "Third question"),
+        said("6", "Third answer"),
+    ];
     let page = serde_json::from_value(json!({ "messages": messages, "liveCursor": "p:1:99" })).unwrap();
     live.view = ChatView::from_page("c1", &page, false);
     live.tell(&mut h);

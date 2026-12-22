@@ -177,18 +177,14 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
     for queued in s.chat.iter().flat_map(|chat| &chat.queue) {
         let (steer, cancel) = (queued.id, queued.id);
         messages = messages.child(
-            col()
-                .key(format!("pip-queued-{}", queued.id))
-                .w_full()
-                .gap(2.0)
-                .items_end()
-                .child(meta(&queued_line(queued), t.muted_foreground).wrap())
-                .child(
-                    row()
-                        .gap(4.0)
-                        .child(ghost(&format!("pip-queued-steer-{}", queued.id), "Send now", t, move |s| s.steer_queued(steer)))
-                        .child(ghost(&format!("pip-queued-cancel-{}", queued.id), "Cancel", t, move |s| s.cancel_queued(cancel))),
-                ),
+            col().key(format!("pip-queued-{}", queued.id)).w_full().gap(2.0).items_end().child(meta(&queued_line(queued), t.muted_foreground).wrap()).child(
+                row().gap(4.0).child(ghost(&format!("pip-queued-steer-{}", queued.id), "Send now", t, move |s| s.steer_queued(steer))).child(ghost(
+                    &format!("pip-queued-cancel-{}", queued.id),
+                    "Cancel",
+                    t,
+                    move |s| s.cancel_queued(cancel),
+                )),
+            ),
         );
     }
 

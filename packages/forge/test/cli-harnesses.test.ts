@@ -879,6 +879,10 @@ describe("claude-code threads of one person at once", () => {
 	};
 	const workspaceOf = async (threadId: string) => agent.workspace((await s.store.get(threadId))!.workspaceRef);
 	const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+	/** Waits for what a sync step does, however long a loaded machine takes over it; gives up after a while, so the assertion that follows says what is missing. */
+	const until = async (done: () => Promise<boolean>) => {
+		for (const deadline = Date.now() + 3000; !(await done()) && Date.now() < deadline; ) await pause(10);
+	};
 
 	beforeAll(async () => {
 		s = await stack();
@@ -932,7 +936,7 @@ describe("claude-code threads of one person at once", () => {
 	it("runs two threads of one person together, with no lock and no waiting, and leaves the login as it was", async () => {
 		await reset(login(1));
 		const before = (await vaulted()).login;
-		work = { ms: 150 };
+		work = { ms: 0, during: barrier(2) };
 		const [a, b] = await Promise.all([start("cc-par-a"), start("cc-par-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
 		expect(peak).toBe(2);
@@ -965,8 +969,10 @@ describe("claude-code threads of one person at once", () => {
 			// The CLI holds the ended login in memory. The run that spent its token saves the next one, a step puts it here, and only then is this refresh refused.
 			beforeRefresh: async () => {
 				await setLogin(login(2));
-				await pause(150);
-				pulled = parse(dec(await (await workspaceOf(t.threadId)).readFile(AUTH))).refreshToken;
+				const ws = await workspaceOf(t.threadId);
+				const held = async () => parse(dec(await ws.readFile(AUTH))).refreshToken;
+				await until(async () => (await held()) === "rt-2");
+				pulled = await held();
 			},
 		};
 		expect(await t.step()).toBe("done");
@@ -984,7 +990,7 @@ describe("claude-code threads of one person at once", () => {
 			ms: 0,
 			during: async () => {
 				work = { ms: 0 };
-				await pause(150);
+				await until(async () => (await vaulted()).login.refreshToken === "rt-2");
 				const next = await start("cc-early-b");
 				late = await next.step();
 			},
@@ -1009,8 +1015,8 @@ describe("claude-code threads of one person at once", () => {
 				midRun = (await vaulted()).version;
 				// Another run refreshes, and keeps its own `.claude.json` beside the new login.
 				await setLogin(login(2), '{"startedBy":"another"}');
-				await pause(150);
 				const ws = await workspaceOf(t.threadId);
+				await until(async () => parse(dec(await ws.readFile(AUTH))).refreshToken === "rt-2");
 				seen = { login: parse(dec(await ws.readFile(AUTH))).refreshToken, state: dec(await ws.readFile(STATE)) };
 			},
 		};

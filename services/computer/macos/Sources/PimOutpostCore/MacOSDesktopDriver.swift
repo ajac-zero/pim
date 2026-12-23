@@ -210,22 +210,114 @@ public enum MacOSAppResolver {
 	}
 }
 
+/// The real focus controller: brings an app (and its named window) forward through
+/// NSWorkspace and the accessibility raise action. Activating an app on another Space
+/// switches to that Space; the driver still waits for the frontmost pid to agree.
+public struct NSWorkspaceFocusController: DesktopFocusControlling {
+	private let bridge: MacOSDesktopBridge
+
+	public init(bridge: MacOSDesktopBridge) {
+		self.bridge = bridge
+	}
+
+	public func frontmostPid() -> Int32? {
+		bridge.frontmostPid()
+	}
+
+	public func runningRegularPids() -> Set<Int32> {
+		Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map(\.processIdentifier))
+	}
+
+	public func activate(pid: Int32, window: MacOSWindowInfo?) throws {
+		guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == pid }) else {
+			throw DesktopBridgeError.elementNotFound("pid \(pid) is not running: nothing was brought forward and nothing was sent.")
+		}
+		app.activate(options: [.activateAllWindows])
+		if let window {
+			try bridge.raiseWindow(window)
+		}
+	}
+
+	public func isWindowFrontmost(_ window: MacOSWindowInfo) -> Bool {
+		bridge.isWindowMainOrFocused(window)
+	}
+
+	public func windowAtPoint(_ point: CGPoint) -> MacOSWindowInfo? {
+		bridge.windowInfoAtPoint(point)
+	}
+
+	public func cursorLocation() -> CGPoint {
+		CGEvent(source: nil)?.location ?? .zero
+	}
+}
+
+/// The real app opener: urls given with an app open in that app
+/// (`open(_:withApplicationAt:)`), never in the default handler; with no app named,
+/// urls keep going to the default handler as they always have.
+public struct NSWorkspaceAppOpener: DesktopAppOpening {
+	public init() {}
+
+	public func open(appURL: URL, urls: [URL], activates: Bool) async throws -> (name: String?, pid: Int32) {
+		let config = NSWorkspace.OpenConfiguration()
+		config.activates = activates
+		let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+		if !urls.isEmpty {
+			let urlConfig = NSWorkspace.OpenConfiguration()
+			urlConfig.activates = activates
+			_ = try await NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: urlConfig)
+		}
+		return (app.localizedName, app.processIdentifier)
+	}
+
+	public func open(urls: [URL]) async throws {
+		for url in urls { NSWorkspace.shared.open(url) }
+	}
+}
+
 /// High-level macOS desktop tool dispatcher answering Pim's `desktop_look`, `desktop_read`, and
 /// `desktop_act` calls through `MacOSDesktopBridge`, guarded by `OutpostStateMachine`,
 /// `DesktopLeaseManager`, and `ReceiptJournal`.
+///
+/// Targeted input is aimed, never sprayed at the frontmost app: a call naming a pid or
+/// window is resolved against the windows there actually are, brought to the front when
+/// foreground delivery is asked for (and waited on, boundedly, until it really is in
+/// front) or delivered to its pid only when background delivery is asked for, and
+/// re-checked immediately before posting so a late focus change fails closed.
 public final class MacOSDesktopDriver: @unchecked Sendable {
 	public let bridge: MacOSDesktopBridge
 	public let stateMachine: OutpostStateMachine
 	public let journal: ReceiptJournal?
+	public let focus: any DesktopFocusControlling
+	public let appOpener: any DesktopAppOpening
+	private let input: any DesktopInputPosting
+	private let windowsProvider: @Sendable () -> [MacOSWindowInfo]
+	private let focusTimeout: Duration
+	private let focusPollInterval: Duration
 
 	public init(
 		bridge: MacOSDesktopBridge,
 		stateMachine: OutpostStateMachine,
-		journal: ReceiptJournal? = nil
+		journal: ReceiptJournal? = nil,
+		input: (any DesktopInputPosting)? = nil,
+		focus: (any DesktopFocusControlling)? = nil,
+		appOpener: (any DesktopAppOpening)? = nil,
+		windowsProvider: (@Sendable () -> [MacOSWindowInfo])? = nil,
+		focusTimeout: Duration = .seconds(2),
+		focusPollInterval: Duration = .milliseconds(50)
 	) {
 		self.bridge = bridge
 		self.stateMachine = stateMachine
 		self.journal = journal
+		self.input = input ?? bridge
+		self.focus = focus ?? NSWorkspaceFocusController(bridge: bridge)
+		self.appOpener = appOpener ?? NSWorkspaceAppOpener()
+		// Identity lookups (resolve/currentTargetWindow) use every existing window on
+		// any Space, so a fullscreen window on another Space resolves and can be
+		// activated exactly. On-screen-only listing stays where it belongs:
+		// desktop_look's screenshot listing and pointer hit-testing.
+		self.windowsProvider = windowsProvider ?? { bridge.listAllWindows() }
+		self.focusTimeout = focusTimeout
+		self.focusPollInterval = focusPollInterval
 	}
 
 	/// Executes one Cua/Pim desktop tool name (`get_desktop_state`, `list_apps`, `get_window_state`,
@@ -314,12 +406,26 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				}
 				return DriverToolResponse(content: [.text(lines.isEmpty ? "No GUI apps are open." : "Apps:\n\(lines.joined(separator: "\n"))")])
 			case "get_window_state":
-				guard let pid = args["pid"]?.intValue else {
+				guard args["pid"] != nil else {
+					return DriverToolResponse(content: [.text("pid names the app: list_apps or desktop_look shows it.")], isError: true)
+				}
+				// A read never steals focus, but a stale or conflicting target must fail
+				// before any window is read, and a named window must be the one read.
+				// Malformed explicit pid/window values are rejected by targetRequest,
+				// never read as "no target".
+				let request = try targetRequest(from: args)
+				guard let pid = request.pid else {
 					return DriverToolResponse(content: [.text("pid names the app: list_apps or desktop_look shows it.")], isError: true)
 				}
 				let title = args["title"]?.stringValue
+				_ = try DesktopTargetResolver.resolve(
+					request: request,
+					windows: windowsProvider(),
+					runningRegularPids: focus.runningRegularPids(),
+					defaultForegroundWhenTargeted: false
+				)
 				let query = args["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-				let tree = try bridge.readWindowAccessibilityTree(pid: Int32(pid), windowTitle: title)
+				let tree = try bridge.readWindowAccessibilityTree(pid: pid, windowId: request.windowId, windowTitle: title)
 				let lines = tree.elements.compactMap { el -> String? in
 					if let q = query, !q.isEmpty {
 						let hay = [el.role, el.name, el.value ?? ""].joined(separator: " ").lowercased()
@@ -343,6 +449,216 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 		}
 	}
 
+	/// How one prepared post is aimed. Targeted keyboard/text always carries
+	/// `deliverToPid` (foreground delivery verifies focus first, then still posts to
+	/// the pid only, so no check-to-post race can redirect it). Mouse/scroll carry the
+	/// hit expectation for the window at the point.
+	private struct PreparedInput {
+		var deliverToPid: Int32?
+		var requireFrontmostPid: Int32?
+		var expectedHitWindowId: Int?
+		var expectedHitPid: Int32?
+	}
+
+	/// Parses the call's explicit target. A value that is present but malformed —
+	/// a string pid, a fractional window_id, a pid outside Int32, a non-boolean
+	/// foreground — is rejected here; it is never silently read as "no target",
+	/// which would downgrade an explicit target to untargeted frontmost input.
+	private func targetRequest(from args: [String: IPCJSONValue]) throws -> DesktopTargetRequest {
+		func integerValue(_ key: String) throws -> Int64? {
+			guard let value = args[key] else { return nil }
+			switch value {
+			case .int(let i):
+				return i
+			case .double(let d):
+				guard let i = Int64(exactly: d) else {
+					throw DesktopBridgeError.invalidArgument("\(key) \(d) is not an integer: give the exact \(key) desktop_look or list_apps shows. Nothing was sent.")
+				}
+				return i
+			default:
+				throw DesktopBridgeError.invalidArgument("\(key) must be an integer: give the exact \(key) desktop_look or list_apps shows. Nothing was sent.")
+			}
+		}
+		var pid: Int32?
+		if let raw = try integerValue("pid") {
+			guard let exact = Int32(exactly: raw) else {
+				throw DesktopBridgeError.invalidArgument("pid \(raw) is out of range for a process id: list_apps shows the running apps. Nothing was sent.")
+			}
+			pid = exact
+		}
+		var windowId: Int?
+		if let raw = try integerValue("window_id") {
+			guard let exact = Int(exactly: raw) else {
+				throw DesktopBridgeError.invalidArgument("window_id \(raw) is out of range: desktop_look lists the current windows. Nothing was sent.")
+			}
+			windowId = exact
+		}
+		var foreground: Bool?
+		if let value = args["foreground"] {
+			guard let bool = value.boolValue else {
+				throw DesktopBridgeError.invalidArgument("foreground must be true or false. Nothing was sent.")
+			}
+			foreground = bool
+		}
+		var deliveryMode: String?
+		if let value = args["delivery_mode"] {
+			guard let mode = value.stringValue else {
+				throw DesktopBridgeError.invalidArgument("delivery_mode must be \"foreground\" or \"background\". Nothing was sent.")
+			}
+			deliveryMode = mode
+		}
+		return DesktopTargetRequest(pid: pid, windowId: windowId, foreground: foreground, deliveryMode: deliveryMode)
+	}
+
+	/// The named window as it is right now, or a refusal: after resolution the window
+	/// can vanish or change owner, and either must fail closed rather than aim the
+	/// input at whatever remains.
+	private func currentTargetWindow(pid: Int32, windowId: Int, phase: String) throws -> MacOSWindowInfo {
+		guard let window = windowsProvider().first(where: { $0.id == windowId }) else {
+			throw DesktopBridgeError.targetMismatch(
+				"window_id \(windowId) vanished \(phase): desktop_look lists the current windows; look or read again. Nothing was sent."
+			)
+		}
+		guard window.pid == pid else {
+			throw DesktopBridgeError.targetMismatch(
+				"window_id \(windowId) changed owner to pid \(window.pid) (\(window.appName)) \(phase), not pid \(pid): refusing to aim at a different app's window. Nothing was sent."
+			)
+		}
+		return window
+	}
+
+	/// The window at `point` must be the target's. Checked here, again at dispatch,
+	/// and again inside the bridge immediately before posting.
+	private func verifyHit(windowId: Int?, pid: Int32?, point: CGPoint) throws {
+		guard windowId != nil || pid != nil else { return }
+		guard let hit = focus.windowAtPoint(point) else {
+			throw DesktopBridgeError.targetMismatch(
+				"No normal window is at (\(Int(point.x)), \(Int(point.y))) now: nothing was sent."
+			)
+		}
+		if let windowId, hit.id != windowId {
+			throw DesktopBridgeError.targetMismatch(
+				"Window_id \(hit.id) (\"\(hit.title)\", pid \(hit.pid)) is at the point, not window_id \(windowId): nothing was sent. Look again and aim at the window that is there."
+			)
+		}
+		if let pid, hit.pid != pid {
+			throw DesktopBridgeError.targetMismatch(
+				"Pid \(hit.pid) (\"\(hit.title)\") is at the point, not pid \(pid): nothing was sent. Look again and aim at the window that is there."
+			)
+		}
+	}
+
+	/// Brings the target forward (foreground) and waits, boundedly, until it really has
+	/// focus — the named window itself when one was named, not just its app being
+	/// frontmost or the window being main. Key/text then posts to the pid only;
+	/// mouse/scroll additionally hit-test their point.
+	/// Background delivery to a *specific window* is unsupported and refused: a pid has
+	/// no single keyboard-focused window we can aim at without stealing focus, and
+	/// key/text to a background pid lands in whichever of its windows has focus.
+	/// Background pid-only key/text posts to the pid; background mouse/scroll fail
+	/// closed unless the target app already is frontmost and owns the point.
+	private func prepareInput(target: ResolvedDesktopTarget, kind: DesktopInputKind, point: CGPoint?) async throws -> PreparedInput {
+		switch target {
+		case .untargeted:
+			return PreparedInput()
+		case .foreground(let pid, let windowId):
+			var window: MacOSWindowInfo?
+			if let windowId {
+				window = try currentTargetWindow(pid: pid, windowId: windowId, phase: "before it could be brought forward")
+			}
+			try focus.activate(pid: pid, window: window)
+			var attempts = max(1, Int((focusTimeout / focusPollInterval).rounded()))
+			// A window arriving from another Space (or being un-minimised) can still be
+			// animating into place: require the same frame on two consecutive polls
+			// before dispatch, so input is aimed at settled geometry, not a transition.
+			var lastFrame: CGRect?
+			var stableFrameSeen = false
+			while true {
+				if let windowId {
+					window = try currentTargetWindow(pid: pid, windowId: windowId, phase: "while it was being brought forward")
+					let frame = window.map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
+					stableFrameSeen = frame != nil && frame == lastFrame
+					lastFrame = frame
+				}
+				if focus.frontmostPid() == pid, window.map({ focus.isWindowFrontmost($0) }) ?? true, windowId == nil || stableFrameSeen { break }
+				attempts -= 1
+				guard attempts > 0 else {
+					throw DesktopBridgeError.targetMismatch(
+						"Pid \(pid)\(windowId.map { " window_id \($0)" } ?? "") did not become the frontmost window within \(focusTimeout): pid \(focus.frontmostPid().map(String.init) ?? "none") is in front. Nothing was sent."
+					)
+				}
+				try await Task.sleep(for: focusPollInterval)
+			}
+			if kind == .keyboard {
+				return PreparedInput(deliverToPid: pid, requireFrontmostPid: pid, expectedHitWindowId: nil, expectedHitPid: nil)
+			}
+			if let point {
+				try verifyHit(windowId: windowId, pid: pid, point: point)
+			}
+			return PreparedInput(
+				deliverToPid: nil, requireFrontmostPid: pid,
+				expectedHitWindowId: windowId, expectedHitPid: pid
+			)
+		case .background(let pid, let windowId):
+			if let windowId {
+				throw DesktopBridgeError.invalidArgument(
+					"Background delivery to window_id \(windowId) is not supported: without bringing it forward there is no way to aim at that specific window rather than whichever of pid \(pid)'s windows has focus. "
+						+ "Ask for foreground delivery, or drop window_id to address the app as a whole. Nothing was sent."
+				)
+			}
+			if kind == .keyboard {
+				return PreparedInput(deliverToPid: pid, requireFrontmostPid: nil, expectedHitWindowId: nil, expectedHitPid: nil)
+			}
+			guard focus.frontmostPid() == pid else {
+				throw DesktopBridgeError.targetMismatch(
+					"Background \(kind == .mouse ? "click" : "scroll") delivery to pid \(pid) would need the pid in front, but pid \(focus.frontmostPid().map(String.init) ?? "none") is in front: "
+						+ "mouse and scroll events act where the pointer is, so they cannot be aimed at a background app without stealing focus. Nothing was sent; ask for foreground delivery instead."
+				)
+			}
+			if let point {
+				try verifyHit(windowId: nil, pid: pid, point: point)
+			}
+			return PreparedInput(
+				deliverToPid: nil, requireFrontmostPid: pid,
+				expectedHitWindowId: nil, expectedHitPid: pid
+			)
+		}
+	}
+
+	/// The dispatch-time re-check, immediately before posting: the named window is
+	/// re-read (vanished or owner-changed fails), frontmost/focused-window identity is
+	/// re-read, and mouse/scroll points are hit-tested again. Pid-directed key/text
+	/// would be safe without the focus re-checks, but they are kept so a
+	/// window-targeted call still fails rather than typing into the app's other window.
+	/// Limitation, stated plainly: PID-directed posting guarantees the *app*, not the
+	/// window. The focused-window check narrows intra-app misdelivery to a focus change
+	/// landing between this check and the post; it cannot make same-window delivery
+	/// atomic, and no such claim is made.
+	private func verifyBeforeDispatch(_ prepared: PreparedInput, target: ResolvedDesktopTarget, point: CGPoint?) throws {
+		if let windowId = target.windowId, let pid = target.pid {
+			_ = try currentTargetWindow(pid: pid, windowId: windowId, phase: "between authorisation and dispatch")
+		}
+		if let required = prepared.requireFrontmostPid {
+			guard focus.frontmostPid() == required else {
+				throw DesktopBridgeError.targetMismatch(
+					"Focus left pid \(required) before dispatch (pid \(focus.frontmostPid().map(String.init) ?? "none") is in front now): nothing was sent. "
+						+ "Ask again once the target app is in front."
+				)
+			}
+			if let windowId = target.windowId, let pid = target.pid {
+				let window = try currentTargetWindow(pid: pid, windowId: windowId, phase: "between authorisation and dispatch")
+				guard focus.isWindowFrontmost(window) else {
+					throw DesktopBridgeError.targetMismatch(
+						"window_id \(windowId) is no longer the frontmost window of pid \(pid) before dispatch: nothing was sent. Ask again once it is in front."
+					)
+				}
+			}
+		}
+		if let point, prepared.expectedHitWindowId != nil || prepared.expectedHitPid != nil {
+			try verifyHit(windowId: prepared.expectedHitWindowId, pid: prepared.expectedHitPid, point: point)
+		}
+	}
+
 	private func runMutationTool(
 		tool: String,
 		args: [String: IPCJSONValue],
@@ -363,6 +679,18 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 		let mainDisplay = geometry.mainDisplay ?? DisplayDescriptor(id: 0, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900), backingScaleFactor: 1.0, isMain: true)
 
 		do {
+			// Input tools resolve their named target before anything is posted; a stale,
+			// invalid or conflicting target fails here, with nothing sent. Untargeted
+			// calls resolve to `.untargeted` and keep the original frontmost behaviour.
+			let isInputTool = ["click", "double_click", "right_click", "type_text", "press_key", "hotkey", "scroll"].contains(tool)
+			let target: ResolvedDesktopTarget = isInputTool
+				? try DesktopTargetResolver.resolve(
+					request: targetRequest(from: args),
+					windows: windowsProvider(),
+					runningRegularPids: focus.runningRegularPids()
+				)
+				: .untargeted
+
 			switch tool {
 			case "click", "double_click", "right_click":
 				guard let px = args["x"]?.doubleValue, let py = args["y"]?.doubleValue else {
@@ -377,21 +705,37 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				)
 				let button: MouseButtonKind = tool == "right_click" ? .right : .left
 				let count = tool == "double_click" ? 2 : 1
-				try bridge.postMouseClick(leaseToken: lease.token, epoch: lease.epoch, quartzPoint: pt, button: button, clickCount: count)
+				let prepared = try await prepareInput(target: target, kind: .mouse, point: pt)
+				try verifyBeforeDispatch(prepared, target: target, point: pt)
+				try input.postMouseClick(
+					leaseToken: lease.token, epoch: lease.epoch, quartzPoint: pt, button: button, clickCount: count,
+					requireFrontmostPid: prepared.requireFrontmostPid,
+					expectedHitWindowId: prepared.expectedHitWindowId, expectedHitPid: prepared.expectedHitPid
+				)
 				return DriverToolResponse(content: [.text("\(tool) at (\(Int(px)), \(Int(py))).")])
 
 			case "type_text":
 				guard let text = args["text"]?.stringValue, !text.isEmpty else {
 					return DriverToolResponse(content: [.text("type_text requires non-empty text.")], isError: true)
 				}
-				try bridge.postUnicodeText(leaseToken: lease.token, epoch: lease.epoch, text: text)
+				let prepared = try await prepareInput(target: target, kind: .keyboard, point: nil)
+				try verifyBeforeDispatch(prepared, target: target, point: nil)
+				try input.postUnicodeText(
+					leaseToken: lease.token, epoch: lease.epoch, text: text,
+					deliverToPid: prepared.deliverToPid, requireFrontmostPid: prepared.requireFrontmostPid
+				)
 				return DriverToolResponse(content: [.text("Typed \(text.count) characters.")])
 
 			case "press_key":
 				guard let key = args["key"]?.stringValue, let chord = MacOSKeyMap.parseKeyString(key) else {
 					return DriverToolResponse(content: [.text("Unsupported or missing key name.")], isError: true)
 				}
-				try bridge.postKey(leaseToken: lease.token, epoch: lease.epoch, keyCode: chord.keyCode, flags: chord.flags)
+				let prepared = try await prepareInput(target: target, kind: .keyboard, point: nil)
+				try verifyBeforeDispatch(prepared, target: target, point: nil)
+				try input.postKey(
+					leaseToken: lease.token, epoch: lease.epoch, keyCode: chord.keyCode, flags: chord.flags,
+					deliverToPid: prepared.deliverToPid, requireFrontmostPid: prepared.requireFrontmostPid
+				)
 				return DriverToolResponse(content: [.text("Pressed \(key).")])
 
 			case "hotkey":
@@ -399,7 +743,12 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				guard let chord = MacOSKeyMap.parseChord(rawKeys) else {
 					return DriverToolResponse(content: [.text("Invalid hotkey combination.")], isError: true)
 				}
-				try bridge.postKey(leaseToken: lease.token, epoch: lease.epoch, keyCode: chord.keyCode, flags: chord.flags)
+				let prepared = try await prepareInput(target: target, kind: .keyboard, point: nil)
+				try verifyBeforeDispatch(prepared, target: target, point: nil)
+				try input.postKey(
+					leaseToken: lease.token, epoch: lease.epoch, keyCode: chord.keyCode, flags: chord.flags,
+					deliverToPid: prepared.deliverToPid, requireFrontmostPid: prepared.requireFrontmostPid
+				)
 				return DriverToolResponse(content: [.text("Pressed \(rawKeys.joined(separator: "+")).")])
 
 			case "scroll":
@@ -407,30 +756,44 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				let amount = Int32(min(50, max(1, args["amount"]?.intValue ?? 3)) * 40)
 				let dx: Int32 = dir == "left" ? amount : dir == "right" ? -amount : 0
 				let dy: Int32 = dir == "up" ? amount : dir == "down" ? -amount : 0
-				try bridge.postScroll(leaseToken: lease.token, epoch: lease.epoch, deltaX: dx, deltaY: dy)
+				let cursor = focus.cursorLocation()
+				let prepared = try await prepareInput(target: target, kind: .scroll, point: cursor)
+				try verifyBeforeDispatch(prepared, target: target, point: cursor)
+				try input.postScroll(
+					leaseToken: lease.token, epoch: lease.epoch, deltaX: dx, deltaY: dy,
+					requireFrontmostPid: prepared.requireFrontmostPid,
+					expectedHitWindowId: prepared.expectedHitWindowId, expectedHitPid: prepared.expectedHitPid
+				)
 				return DriverToolResponse(content: [.text("Scrolled \(dir).")])
 
 			case "launch_app":
 				let urls = (args["urls"]?.arrayValue?.compactMap(\.stringValue) ?? []).compactMap(URL.init(string:))
+				let activates = try targetRequest(from: args).explicitForeground() ?? true
 				if let name = args["name"]?.stringValue, !name.isEmpty {
-					if let appURL = MacOSAppResolver.resolve(name: name) {
-						let config = NSWorkspace.OpenConfiguration()
-						let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
-						if !urls.isEmpty {
-							for url in urls { NSWorkspace.shared.open(url) }
-						}
-						return DriverToolResponse(content: [.text("Opened \(app.localizedName ?? name), pid \(app.processIdentifier).")])
+					guard let appURL = MacOSAppResolver.resolve(name: name) else {
+						return DriverToolResponse(content: [.text("App not found: \(name). Nothing was opened — urls are not sent to the default browser when an app is named.")], isError: true)
 					}
+					let opened = try await appOpener.open(appURL: appURL, urls: urls, activates: activates)
+					return DriverToolResponse(content: [.text("Opened \(opened.name ?? name), pid \(opened.pid).")])
 				}
 				if !urls.isEmpty {
-					for url in urls { NSWorkspace.shared.open(url) }
+					try await appOpener.open(urls: urls)
 					return DriverToolResponse(content: [.text("Opened \(urls.count) URL(s).")])
 				}
 				return DriverToolResponse(content: [.text("App not found and no URLs provided.")], isError: true)
 
 			case "kill_app":
-				guard let pid = args["pid"]?.intValue else {
+				guard let pidValue = args["pid"]?.intValue, let pid32 = Int32(exactly: pidValue) else {
 					return DriverToolResponse(content: [.text("kill_app requires pid.")], isError: true)
+				}
+				let pid = Int(pid32)
+				if let windowId = args["window_id"]?.intValue {
+					guard let window = windowsProvider().first(where: { $0.id == windowId }) else {
+						return DriverToolResponse(content: [.text("window_id \(windowId) no longer exists: desktop_look lists the current windows. Nothing was terminated.")], isError: true)
+					}
+					guard window.pid == pid32 else {
+						return DriverToolResponse(content: [.text("Conflicting targets: window_id \(windowId) belongs to pid \(window.pid), not pid \(pid). Nothing was terminated.")], isError: true)
+					}
 				}
 				// Restrict kill_app to regular GUI applications; never terminate system/background processes.
 				guard let app = NSWorkspace.shared.runningApplications.first(where: {

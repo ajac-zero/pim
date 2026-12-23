@@ -511,7 +511,7 @@ describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 			PIM_COMPUTER_TOKEN: "pimc_blocked_extra",
 		});
 		expect(darwinEnv.HOME).toBe("/Users/anibal");
-		expect(darwinEnv.PATH).toBe("/usr/bin:/bin");
+		expect(darwinEnv.PATH).toBe("/usr/bin:/bin:/Users/anibal/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/sbin:/sbin");
 		expect(darwinEnv.LANG).toBe("en_US.UTF-8");
 		expect(darwinEnv.PIM_WORKSPACE).toBe("/Users/anibal/Projects");
 		expect(darwinEnv.PIM_COMPUTER_TOKEN).toBeUndefined();
@@ -531,6 +531,50 @@ describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 		expect(spawnEnv.PIM_OUTPOST_IPC_SOCKET).toBeUndefined();
 		expect(spawnEnv.PIM_COMPUTER_TOKEN).toBeUndefined();
 		expect(spawnEnv.PIM_KEYCHAIN_ACCOUNT).toBeUndefined();
+	});
+
+	it("augments a minimal LaunchServices PATH with the user's bin and Homebrew, idempotently", () => {
+		// What a Finder/Dock-launched app inherits: no ~/.local/bin, no Homebrew.
+		const minimal: NodeJS.ProcessEnv = { HOME: "/Users/anibal", PATH: "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" };
+		const once = buildDarwinChildEnv(minimal);
+		const entries = once.PATH!.split(":");
+		// Explicit entries keep their order and come first; additions follow, no duplicates.
+		expect(entries.slice(0, 5)).toEqual(["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+		expect(entries).toContain("/Users/anibal/.local/bin");
+		expect(entries).toContain("/opt/homebrew/bin");
+		expect(new Set(entries).size).toBe(entries.length);
+		// Idempotent: feeding the augmented PATH back changes nothing.
+		expect(buildDarwinChildEnv({ ...minimal, PATH: once.PATH }).PATH).toBe(once.PATH);
+		expect(buildSpawnEnv({ ...minimal, PATH: once.PATH }, { platform: "darwin" }).PATH).toBe(once.PATH);
+		// An explicit custom PATH keeps its entries, in order, ahead of the additions.
+		const custom = buildDarwinChildEnv({ HOME: "/Users/anibal", PATH: "/custom/a:/custom/b" });
+		expect(custom.PATH!.startsWith("/custom/a:/custom/b:")).toBe(true);
+		expect(custom.PATH!.split(":")).toContain("/Users/anibal/.local/bin");
+		// Relative and absolute entries are distinct (only trailing slashes are
+		// normalised for duplicate comparison, never leading ones), entries are
+		// preserved verbatim including whitespace, and a trailing-slash spelling
+		// of a standard addition is kept once without re-adding the plain form.
+		const relative = buildDarwinChildEnv({ HOME: "/Users/anibal", PATH: "foo/bin:/foo/bin:/usr/bin" });
+		expect(relative.PATH!.split(":").slice(0, 3)).toEqual(["foo/bin", "/foo/bin", "/usr/bin"]);
+		const slashed = buildDarwinChildEnv({ HOME: "/Users/anibal", PATH: "/opt/homebrew/bin/:/usr/bin" });
+		expect(slashed.PATH!.split(":")).toContain("/opt/homebrew/bin/");
+		expect(slashed.PATH!.split(":")).not.toContain("/opt/homebrew/bin");
+		const spaced = buildDarwinChildEnv({ HOME: "/Users/anibal", PATH: " spaced/bin:/usr/bin" });
+		expect(spaced.PATH!.startsWith(" spaced/bin:")).toBe(true);
+		expect(buildSpawnEnv({ HOME: "/Users/anibal", PATH: "foo/bin:/foo/bin" }, { platform: "darwin" }).PATH!.split(":").slice(0, 2)).toEqual(["foo/bin", "/foo/bin"]);
+	});
+
+	it("builds the engine child's environment through the augmenting helper on the normal app startup path", async () => {
+		// The Swift helper alone is not enough: OutpostAppController's normal startup
+		// (startEngineIfConfigured) must route the engine Process environment through
+		// its engineEnvironment seam into OutpostChildEnvironment, never copy
+		// ProcessInfo env unchanged — that copy is what left a GUI-launched app with
+		// LaunchServices' short PATH and no ~/.local/bin.
+		const controller = await fs.readFile(new URL("../macos/Sources/PimOutpostApp/OutpostAppController.swift", import.meta.url), "utf8");
+		expect(controller).toContain("process.environment = Self.engineEnvironment(from: ProcessInfo.processInfo.environment)");
+		const seam = /static func engineEnvironment\(from source: \[String: String\]\) -> \[String: String\] \{\s*OutpostChildEnvironment\.childEnvironment\(from: source\)\s*\}/;
+		expect(controller).toMatch(seam);
+		expect(controller).not.toContain("var env = ProcessInfo.processInfo.environment");
 	});
 
 	it("ensures a real spawned shell on the darwin path cannot see helper path, IPC socket, or credential variables", async () => {

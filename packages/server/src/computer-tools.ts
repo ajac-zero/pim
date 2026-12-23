@@ -1084,7 +1084,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 					tool: "outpost_desktop_act",
 					args: { action, summary: summarizeDesktop(a, target.label) },
 					run: async (c, outpost) => {
-						const raw = await callDriver(c, action, { ...rest, ...(foreground ? { delivery_mode: "foreground" } : {}) }, thread);
+						const raw = await callDriver(c, action, { ...rest, ...(foreground !== undefined ? { delivery_mode: foreground ? "foreground" : "background" } : {}) }, thread);
 						const done = await toDesktopResult(app, p, outpost, "outpost_desktop_act", raw);
 						const summary = done.output.map((part) => (part.type === "text" ? part.text : "")).join("\n");
 						return { text: summary, isError: done.isError === true, structuredOutput: done.structuredOutput };

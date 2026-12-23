@@ -416,6 +416,12 @@ real("an agent on a paired computer", () => {
 			await (await ask("click", toolUse(fauxToolCall("desktop_act", { action: "click", pid: 7, x: 5, y: 6 }))))();
 			expect(asked.map((a) => a.name)).toEqual(["get_desktop_state", "click"]);
 			expect(asked[1]!.arguments).toMatchObject({ pid: 7, x: 5, y: 6 });
+			// foreground:false is forwarded as background delivery, not dropped (which
+			// would let the computer default the input to foreground).
+			await (await ask("clickbg", toolUse(fauxToolCall("desktop_act", { action: "click", pid: 7, x: 5, y: 6, foreground: false }))))();
+			expect(asked.map((a) => a.name)).toEqual(["get_desktop_state", "click", "click"]);
+			expect(asked[2]!.arguments).toMatchObject({ pid: 7, x: 5, y: 6, delivery_mode: "background" });
+			expect(asked[2]!.arguments.foreground).toBeUndefined();
 		} finally {
 			delete process.env.PIM_SPACESD_TOKEN_FILE;
 			daemon?.kill("SIGKILL");

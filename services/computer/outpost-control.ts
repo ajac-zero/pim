@@ -208,6 +208,40 @@ export function resolvePosixShell(): string {
 }
 
 /**
+ * Appends the standard per-user and Homebrew locations to a PATH that lacks them.
+ * Explicit entries keep their order and come first; nothing is duplicated, so
+ * augmenting an already-augmented PATH changes nothing. A GUI-launched Outpost
+ * inherits LaunchServices' short system PATH (no shell startup files run), which
+ * lacks `~/.local/bin` — where per-user tools such as `muse` live — so children
+ * spawned through the darwin builders augment deterministically instead of
+ * relying on whoever launched the engine. (Mirrors `augmentDarwinPath` in
+ * pim-computer.ts and `OutpostChildEnvironment` in the Swift app.)
+ */
+export function augmentDarwinPath(pathValue: string | undefined, home: string | undefined): string {
+	const additions = [
+		...(home ? [`${home.replace(/\/+$/, "")}/.local/bin`] : []),
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+		"/usr/sbin",
+		"/sbin",
+	];
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const raw of [...(pathValue ?? "").split(":"), ...additions]) {
+		const entry = raw; // preserved verbatim (no trim): only the dup key drops trailing slashes
+		if (!entry) continue;
+		const key = entry.length > 1 ? entry.replace(/\/+$/, "") : entry;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(entry);
+	}
+	return out.join(":");
+}
+
+/**
  * Builds an allowlist-based environment for every agent-spawned shell, background process,
  * interactive PTY terminal, and browser on macOS (`darwin`).
  */
@@ -221,7 +255,7 @@ export function buildDarwinChildEnv(
 		const value = sourceEnv[key];
 		if (typeof value === "string") out[key] = value;
 	}
-	out.PATH ??= "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+	out.PATH = augmentDarwinPath(sourceEnv.PATH, sourceEnv.HOME ?? os.homedir());
 	if (unset) {
 		for (const key of unset) delete out[key];
 	}

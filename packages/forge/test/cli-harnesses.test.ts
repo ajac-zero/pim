@@ -741,7 +741,8 @@ describe("antigravity threads of one person at once", () => {
 
 	it("lets two runs refresh the same expired token together, each in its own file, and keeps the refresh that expires later", async () => {
 		await reset(antigravityToken({ expiry: STALE }));
-		work = { ms: 250 };
+		// Each run is held until both have the ended token, or one could restore the other's refresh and have nothing to do.
+		work = { ms: 250, beforeRefresh: barrier(2) };
 		const [a, b] = await Promise.all([start("agy-both-a"), start("agy-both-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
 		expect(google).toMatchObject({ served: 2, refused: 0 });

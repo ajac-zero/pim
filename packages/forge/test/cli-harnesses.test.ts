@@ -2,10 +2,12 @@
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { antigravity } from "@pim/coding/harness/antigravity";
+import { claudeCode } from "@pim/coding/harness/claude-code";
 import { codex } from "@pim/coding/harness/codex";
 import { muse } from "@pim/coding/harness/muse";
 import { mistralVibe } from "@pim/coding/harness/vibe";
 import { ANTIGRAVITY_SESSION, antigravityFixture, antigravityToken } from "@pim/coding/support/antigravity";
+import { claudeCredentials, claudeFixture, CLAUDE_SESSION } from "@pim/coding/support/claude-code";
 import { codexFixture, CODEX_SESSION } from "@pim/coding/support/codex";
 import { museAuth, museFixture } from "@pim/coding/support/muse";
 import { vibeExport, vibeOutput, VIBE_SESSION } from "@pim/coding/support/vibe";
@@ -838,6 +840,214 @@ describe("antigravity threads of one person at once", () => {
 		expect(await settle("agy-stale", expiryOf(3))).toMatchObject({ access_token: "ga-other" });
 		// Mine expires after it: it goes over the other's.
 		expect(await settle("agy-newer", expiryOf(8))).toMatchObject({ access_token: "ga-mine" });
+	});
+});
+
+// A person's Claude Code threads share one subscription login. The fake `claude` below does what the real 2.1.311 was seen to do (docs/coding-claude-code.md, "Several threads at once"):
+// it writes `.claude.json` as it starts, refreshes a login whose access token has ended, and when Anthropic refuses the refresh token as spent it blanks both tokens in its file and fails.
+describe("claude-code threads of one person at once", () => {
+	const AUTH = "/workspace/.claude/.credentials.json";
+	const STATE = "/workspace/.claude/.claude.json";
+	let s: Awaited<ReturnType<typeof stack>>;
+	let agent: Seeded;
+	let vault: ForgeVault;
+	/** The refresh token Anthropic accepts now, and how many refreshes it has served and refused. */
+	const anthropic = { valid: "rt-1", issued: 1, served: 0, refused: 0 };
+	let work: { ms: number; beforeRefresh?: () => Promise<void>; during?: () => Promise<void> } = { ms: 0 };
+	let running = 0;
+	let peak = 0;
+	const calls: string[][] = [];
+	const enc = (text: string) => new TextEncoder().encode(text);
+	const dec = (data: Uint8Array) => new TextDecoder().decode(data);
+	type Oauth = { accessToken: string; refreshToken: string; expiresAt: number };
+	const parse = (text: string) => (JSON.parse(text) as { claudeAiOauth: Oauth }).claudeAiOauth;
+
+	const PAST = Date.parse("2026-01-01T00:00:00Z");
+	/** When the `n`th access token ends: far ahead, and later for a later refresh. */
+	const endOf = (n: number) => Date.now() + 8 * 3_600_000 + n * 60_000;
+	const login = (n: number, expiresAt = endOf(n)) => claudeCredentials({ access: `at-${n}`, refresh: `rt-${n}`, expiresAt });
+	/** A login whose access token has ended, so the CLI refreshes it. */
+	const stale = login(1, PAST);
+
+	/** The person's login in the vault, replaced whatever it was, with what the CLI keeps beside it. */
+	const setLogin = async (credentials: string, state = "{}") =>
+		void (await vault.save("ada", "claude-code", [{ path: ".credentials.json", mode: 0o600, data: enc(credentials) }, { path: ".claude.json", mode: 0o600, data: enc(state) }], (await vault.load("ada", "claude-code")).version));
+	const vaulted = async () => {
+		const entry = await vault.load("ada", "claude-code");
+		const text = (path: string) => dec(entry.files!.find((f) => f.path === path)!.data);
+		return { version: entry.version, login: parse(text(".credentials.json")), state: text(".claude.json") };
+	};
+	const workspaceOf = async (threadId: string) => agent.workspace((await s.store.get(threadId))!.workspaceRef);
+	const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+	beforeAll(async () => {
+		s = await stack();
+		await s.grantAll("ada");
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 20 });
+		backing.register("claude", async (ctx) => {
+			calls.push(ctx.argv);
+			const call = calls.length;
+			running++;
+			peak = Math.max(peak, running);
+			try {
+				await ctx.workspace.writeFile(STATE, enc(`{"startedBy":${call}}`), 0o600);
+				const have = parse(dec(await ctx.workspace.readFile(AUTH)));
+				if (have.expiresAt <= Date.now()) {
+					await work.beforeRefresh?.();
+					if (have.refreshToken !== anthropic.valid) {
+						anthropic.refused++;
+						await ctx.workspace.writeFile(AUTH, enc(claudeCredentials({ access: "", refresh: "", expiresAt: 0 })), 0o600);
+						return { stdout: claudeFixture("expired"), code: 1 };
+					}
+					anthropic.served++;
+					const n = ++anthropic.issued;
+					anthropic.valid = `rt-${n}`;
+					await ctx.workspace.writeFile(AUTH, enc(login(n)), 0o600);
+				}
+				await work.during?.();
+				await pause(work.ms);
+				return { stdout: claudeFixture("turn"), code: 0 };
+			} finally {
+				running--;
+			}
+		});
+		agent = new Seeded(backing);
+		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
+	});
+	afterAll(async () => s.close());
+
+	const port = (o: { syncMs?: number; renew?: { waitMs: number; pollMs: number } } = {}) => new CliTurnPort({ cli: claudeCode, compute: agent, store: s.store, scheduler: s.scheduler, vault, syncMs: o.syncMs ?? 10, renew: o.renew ?? { waitMs: 3000, pollMs: 20 } });
+	const start = async (name: string, p = port()) => {
+		const { threadId } = await s.forge.start(ada, startReq(name, { harness: "claude-code" }));
+		return { threadId, step: () => s.worker({ compute: agent, turns: { "claude-code": p } }, name).step(threadId) };
+	};
+	const reset = async (credentials: string, o: Partial<typeof anthropic> = {}) => {
+		Object.assign(anthropic, { valid: "rt-1", issued: 1, served: 0, refused: 0 }, o);
+		running = peak = 0;
+		calls.length = 0;
+		work = { ms: 0 };
+		await setLogin(credentials);
+	};
+
+	it("runs two threads of one person together, with no lock and no waiting, and leaves the login as it was", async () => {
+		await reset(login(1));
+		const before = (await vaulted()).login;
+		work = { ms: 150 };
+		const [a, b] = await Promise.all([start("cc-par-a"), start("cc-par-b")]);
+		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
+		expect(peak).toBe(2);
+		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
+		expect((await vaulted()).login).toEqual(before);
+		expect(await s.scheduler.acquireLogin("ada", "claude-code", "probe")).toBe(true);
+		await s.scheduler.releaseLogin("ada", "claude-code", "probe");
+		for (const { threadId } of [a, b]) await expect((await workspaceOf(threadId)).readFile(AUTH)).rejects.toThrow();
+	});
+
+	it("survives a rotation race: the refused run's blanked file is never saved, and it resumes its session with the other run's login", async () => {
+		await reset(stale);
+		// Both runs hold the same ended login at the refresh, so one of them is refused on every machine.
+		work = { ms: 250, beforeRefresh: barrier(2) };
+		const [a, b] = await Promise.all([start("cc-race-a"), start("cc-race-b")]);
+		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
+		expect(anthropic).toMatchObject({ served: 1, refused: 1, valid: "rt-2" });
+		expect(calls).toHaveLength(3);
+		expect(calls[2]).toEqual(expect.arrayContaining(["--resume", CLAUDE_SESSION]));
+		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
+		expect((await vaulted()).login).toMatchObject({ accessToken: "at-2", refreshToken: "rt-2" });
+	});
+
+	it("goes on with the other run's login when a step had already put it in the workspace before the refusal", async () => {
+		await reset(stale, { valid: "rt-2", issued: 2 });
+		const t = await start("cc-pulled");
+		let pulled = "";
+		work = {
+			ms: 0,
+			// The CLI holds the ended login in memory. The run that spent its token saves the next one, a step puts it here, and only then is this refresh refused.
+			beforeRefresh: async () => {
+				await setLogin(login(2));
+				await pause(150);
+				pulled = parse(dec(await (await workspaceOf(t.threadId)).readFile(AUTH))).refreshToken;
+			},
+		};
+		expect(await t.step()).toBe("done");
+		expect(pulled).toBe("rt-2");
+		expect(calls).toHaveLength(2);
+		expect(await s.store.get(t.threadId)).toMatchObject({ state: "idle", stateReason: null });
+		expect((await vaulted()).login.refreshToken).toBe("rt-2");
+	});
+
+	it("saves a refresh while the run goes on, so a thread that starts then has it, not a spent token", async () => {
+		await reset(stale);
+		const slow = await start("cc-early-a");
+		let late = "";
+		work = {
+			ms: 0,
+			during: async () => {
+				work = { ms: 0 };
+				await pause(150);
+				const next = await start("cc-early-b");
+				late = await next.step();
+			},
+		};
+		expect(await slow.step()).toBe("done");
+		expect(late).toBe("done");
+		expect(anthropic).toMatchObject({ served: 1, refused: 0, valid: "rt-2" });
+		expect((await vaulted()).login.refreshToken).toBe("rt-2");
+	});
+
+	it("moves only the login between running workspaces: what a CLI keeps beside it is saved at its turn's end and is never written over another run's", async () => {
+		await reset(login(1));
+		const t = await start("cc-state");
+		const before = (await vaulted()).version;
+		let midRun: number | null = null;
+		let seen: { login: string; state: string } | null = null;
+		work = {
+			ms: 0,
+			during: async () => {
+				await pause(100);
+				// The CLI rewrote `.claude.json` as it started, with the login untouched: no step saved that.
+				midRun = (await vaulted()).version;
+				// Another run refreshes, and keeps its own `.claude.json` beside the new login.
+				await setLogin(login(2), '{"startedBy":"another"}');
+				await pause(150);
+				const ws = await workspaceOf(t.threadId);
+				seen = { login: parse(dec(await ws.readFile(AUTH))).refreshToken, state: dec(await ws.readFile(STATE)) };
+			},
+		};
+		expect(await t.step()).toBe("done");
+		expect(midRun).toBe(before);
+		expect(seen).toEqual({ login: "rt-2", state: '{"startedBy":1}' });
+		// The write-back keeps the newer login and this run's state.
+		expect(await vaulted()).toMatchObject({ login: { refreshToken: "rt-2" }, state: '{"startedBy":1}' });
+	});
+
+	it("refuses a stale write-back: a login another run refreshed later stays in the vault, and one refreshed later than it replaces it", async () => {
+		const settle = async (name: string, mine: number) => {
+			await reset(login(1));
+			// No step before the end: only the write-back sees the two logins.
+			const t = await start(name, port({ syncMs: 3_600_000 }));
+			work = {
+				ms: 0,
+				during: async () => {
+					await setLogin(login(9, endOf(5)));
+					await (await workspaceOf(t.threadId)).writeFile(AUTH, enc(login(mine, endOf(mine))), 0o600);
+				},
+			};
+			expect(await t.step()).toBe("done");
+			return (await vaulted()).login.refreshToken;
+		};
+		expect(await settle("cc-stale", 3)).toBe("rt-9");
+		expect(await settle("cc-newer", 8)).toBe("rt-8");
+	});
+
+	it("ends the turn login_required when the login really is gone, and keeps the blanked file out of the vault", async () => {
+		await reset(stale, { valid: "rt-9" });
+		const t = await start("cc-dead", port({ renew: { waitMs: 150, pollMs: 20 } }));
+		await t.step();
+		expect(await s.store.get(t.threadId)).toMatchObject({ state: "waiting_input", stateReason: "login_required" });
+		expect(calls).toHaveLength(1);
+		expect((await vaulted()).login).toMatchObject({ accessToken: "at-1", refreshToken: "rt-1" });
+		await expect((await workspaceOf(t.threadId)).readFile(AUTH)).rejects.toThrow();
 	});
 });
 

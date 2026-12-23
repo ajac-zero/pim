@@ -91,14 +91,15 @@ describe("vendor CLI turns through a workspace", () => {
 		expect(argv.at(-1)).not.toContain("--model");
 	});
 
-	it("a login another of the person's threads is using makes this one wait, with its input kept", async () => {
-		const { threadId } = await s.forge.start(ada, startReq("cli-busy", { harness: "claude-code" }));
-		const w = worker();
+	it("a login another of the person's threads is using makes a harness that can't share it wait, with its input kept; Claude Code goes on", async () => {
+		const held = await s.forge.start(ada, startReq("cli-busy", { harness: "claude-code" }));
 		expect(await s.scheduler.acquireLogin("ada", "claude-code", "other-thread")).toBe(true);
-		expect(await w.step(threadId)).toBe("retry");
-		expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: "harness_busy" });
+		const alone = new CliTurnPort({ cli: { ...claudeCode, concurrentLogin: false }, compute: agent, store: s.store, scheduler: s.scheduler, vault });
+		expect(await s.worker({ compute: agent, turns: { "claude-code": alone } }).step(held.threadId)).toBe("retry");
+		expect(await s.store.get(held.threadId)).toMatchObject({ state: "idle", stateReason: "harness_busy" });
+		// The same thread, run as Claude Code is, doesn't ask for the lock.
+		expect(await worker().step(held.threadId)).toBe("done");
+		expect(await s.store.get(held.threadId)).toMatchObject({ state: "idle", stateReason: null });
 		await s.scheduler.releaseLogin("ada", "claude-code", "other-thread");
-		expect(await w.step(threadId)).toBe("done");
-		expect((await s.store.get(threadId))!.state).toBe("idle");
 	});
 });

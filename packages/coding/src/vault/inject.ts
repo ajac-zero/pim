@@ -55,6 +55,8 @@ export type Restored = {
 	readonly connected: boolean;
 	/** The SHA-256 of the archive as written, or null when none was, to tell whether the CLI changed anything. */
 	readonly fingerprint: string | null;
+	/** For a harness kept in step by its login file alone (`LOGIN_ALONE`): the SHA-256 of that file as last put in or saved. */
+	readonly login?: string;
 };
 
 /** What a write-back did: kept a changed login, found nothing changed or nothing there, was refused for an unsafe file, or lost to a login saved later (a stale one is never kept over it). */
@@ -111,11 +113,33 @@ export async function restoreHarnessCredentials(vault: CodingVault, owns: Owners
 	if (!entry.files) return { ...restored, connected: false, fingerprint: null };
 	const installed = await install(target.workspace, harness, entry.files);
 	console.info(JSON.stringify({ event: "pim.coding.vault_restored", user: target.userId, session: target.ref.sessionId, harness, version: entry.version }));
-	return { ...restored, connected: true, fingerprint: installed };
+	return { ...restored, connected: true, fingerprint: installed, login: await loginPrint(harness, entry.files) };
 }
 
 /** The file of each harness's login that holds its credential, for the harnesses whose file `loginProblem` and `loginFreshness` can read. */
-const LOGIN_FILE: { readonly [H in LoginHarness]?: string } = { muse: "muse/auth.json", antigravity: "antigravity-cli/antigravity-oauth-token" };
+const LOGIN_FILE: { readonly [H in LoginHarness]?: string } = { "claude-code": ".credentials.json", muse: "muse/auth.json", antigravity: "antigravity-cli/antigravity-oauth-token" };
+
+/**
+ * The harnesses whose CLI rewrites other files of its login while it runs, with the login untouched (Claude Code writes `.claude.json` as it
+ * starts and goes on). Between runs that share the login, only the login file is compared and moved: the other files are each run's own until
+ * its write-back, so one run's state isn't saved every few seconds and written over another's.
+ */
+const LOGIN_ALONE: ReadonlySet<LoginHarness> = new Set(["claude-code"]);
+
+/** The fingerprint of the login file alone, for a harness in `LOGIN_ALONE`, and undefined for one whose files are compared together. */
+async function loginPrint(harness: LoginHarness, files: readonly ArchiveFile[]): Promise<string | undefined> {
+	if (!LOGIN_ALONE.has(harness)) return undefined;
+	const file = files.find((each) => each.path === LOGIN_FILE[harness]);
+	return file && fingerprint(file.data);
+}
+
+/** Puts the vault's login over the one a run has (for a harness in `LOGIN_ALONE`, its login file only), and returns what to compare the workspace with from now on. */
+async function replaceLogin(workspace: Workspace, restored: Restored, files: readonly ArchiveFile[]): Promise<Pick<Restored, "fingerprint" | "login">> {
+	const { harness } = restored;
+	if (!LOGIN_ALONE.has(harness)) return { fingerprint: await install(workspace, harness, files) };
+	await install(workspace, harness, files.filter((file) => file.path === LOGIN_FILE[harness]));
+	return { fingerprint: restored.fingerprint, login: await loginPrint(harness, files) };
+}
 
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -134,7 +158,8 @@ function loginJson(harness: LoginHarness, files: readonly ArchiveFile[]): Json |
 }
 
 /**
- * Why `files` are no login a CLI could start with, for Muse Code and Antigravity, or null when they are one (and for a harness this doesn't check).
+ * Why `files` are no login a CLI could start with, for Claude Code, Muse Code and Antigravity, or null when they are one (and for a harness this doesn't check).
+ * When the server refuses Claude Code's refresh token, as it does one another run already spent, the CLI blanks both tokens in its file.
  * Antigravity's `agy` rewrites its token file in place, so two processes that refresh together can leave `{"token":null}` or a cut-off file
  * (google-antigravity/antigravity-cli#2098, #2111); a login like that is never kept, and the last good one is put back in its place.
  */
@@ -143,6 +168,10 @@ export function loginProblem(harness: LoginHarness, files: readonly ArchiveFile[
 	if (!path) return null;
 	const json = loginJson(harness, files);
 	if (!json) return `${path} is missing or isn't a whole JSON document`;
+	if (harness === "claude-code") {
+		const oauth = json.claudeAiOauth;
+		return isObject(oauth) && (filled(oauth.accessToken) || filled(oauth.refreshToken)) ? null : `${path} holds no token`;
+	}
 	if (harness === "muse") {
 		const meta = isObject(json.providers) ? json.providers.meta : null;
 		return isObject(meta) && (filled(meta.access_token) || filled(meta.refresh_token) || filled(meta.api_key)) ? null : `${path} holds no credential`;
@@ -153,7 +182,8 @@ export function loginProblem(harness: LoginHarness, files: readonly ArchiveFile[
 
 /**
  * When a login was last refreshed, in milliseconds, so that of two copies of one login the later one wins: Codex stamps `last_refresh` in
- * `auth.json` each time it refreshes (and its refresh tokens rotate, so the one refreshed later is the one that still works), Antigravity's
+ * `auth.json` each time it refreshes (and its refresh tokens rotate, so the one refreshed later is the one that still works), Claude Code's
+ * `.credentials.json` says when its access token expires (`claudeAiOauth.expiresAt`, a fixed time after the refresh that issued it), Antigravity's
  * token file says when its access token expires, an hour after the refresh, and Muse Code's `auth.json` when its sign-in's does, which only a
  * new sign-in changes (a re-mint of its API key changes neither, so two copies of one sign-in tie). Null for a harness that keeps no such stamp, and for a file that doesn't have one.
  */
@@ -170,6 +200,10 @@ export function loginFreshness(harness: LoginHarness, files: readonly ArchiveFil
 	}
 	const json = loginJson(harness, files);
 	if (!json) return null;
+	if (harness === "claude-code") {
+		const at = isObject(json.claudeAiOauth) ? json.claudeAiOauth.expiresAt : null;
+		return typeof at === "number" && Number.isFinite(at) && at > 0 ? at : null;
+	}
 	if (harness === "antigravity") {
 		const at = isObject(json.token) && typeof json.token.expiry === "string" ? Date.parse(json.token.expiry) : NaN;
 		return Number.isFinite(at) ? at : null;
@@ -271,9 +305,10 @@ export async function writeBackHarnessCredentials(
  * One step of keeping a running CLI's copy of a login and the vault's in step, for a harness whose runs may share a login (`concurrentLogin`).
  * Each run has a copy of its own, so no two processes ever write one file. It stands in for what the CLI relies on when several sessions share
  * one `auth.json` on a machine: it saves what the CLI refreshed (a refresh the vault doesn't have yet could be reused by no one else), and puts
- * a login another run refreshed into this workspace, where a CLI that reloads its login before it refreshes (Codex) finds it, instead of spending
+ * a login another run refreshed into this workspace, where a CLI that reloads its login before it refreshes (Claude Code, Codex) finds it, instead of spending
  * a token that was already spent, and where the next turn starts from it. A copy that is no login (`loginProblem`) is never saved; the vault's
- * last good one is put back instead. Returns what the workspace now holds.
+ * last good one is put back instead. For a harness in `LOGIN_ALONE`, only the login file counts as changed and is put into the workspace.
+ * Returns what the workspace now holds.
  */
 export async function syncHarnessCredentials(vault: CodingVault, owns: Ownership, restored: Restored, target: HarnessTarget): Promise<Restored> {
 	if (target.userId !== restored.userId || target.ref.sessionId !== restored.sessionId) throw new VaultOwnershipError();
@@ -291,9 +326,9 @@ export async function syncHarnessCredentials(vault: CodingVault, owns: Ownership
 			// The run's copy is no login (a null token, a cut-off file, or gone): it is never saved, and the vault's last good login is put back in its place.
 			const entry = await vault.load(userId, harness);
 			if (!entry.files || loginProblem(harness, entry.files) !== null) return restored;
-			const installed = await install(target.workspace, harness, entry.files);
+			const replaced = await replaceLogin(target.workspace, restored, entry.files);
 			console.warn(JSON.stringify({ event: "pim.coding.vault_sync", user: userId, session: restored.sessionId, harness, outcome: "repaired", version: entry.version, reason: problem }));
-			return { ...restored, version: entry.version, fingerprint: installed };
+			return { ...restored, version: entry.version, ...replaced };
 		}
 	}
 	if (Array.isArray(files) && files.length > 0) {
@@ -304,10 +339,11 @@ export async function syncHarnessCredentials(vault: CodingVault, owns: Ownership
 			if (!(error instanceof ArchiveError)) throw error;
 		}
 		const changed = archive ? await fingerprint(archive) : null;
-		if (changed && changed !== restored.fingerprint) {
+		const login = await loginPrint(harness, files);
+		if (changed && (LOGIN_ALONE.has(harness) ? login !== restored.login : changed !== restored.fingerprint)) {
 			const written = await saveNewest(vault, restored, files);
 			console.info(JSON.stringify({ event: "pim.coding.vault_sync", user: userId, session: restored.sessionId, harness, outcome: written.ok ? "saved" : "stale", version: written.version }));
-			if (written.ok) return { ...restored, version: written.version, fingerprint: changed };
+			if (written.ok) return { ...restored, version: written.version, fingerprint: changed, login };
 			// A login refreshed later is in the vault: this one is stale, and replaced below.
 		}
 	}
@@ -316,9 +352,11 @@ export async function syncHarnessCredentials(vault: CodingVault, owns: Ownership
 	const entry = await vault.load(userId, harness);
 	// Disconnected, or unreadable: the run goes on with what it has, and its write-back is refused.
 	if (!entry.files || loginProblem(harness, entry.files) !== null) return restored;
-	const installed = await install(target.workspace, harness, entry.files);
+	// The version moved and the login didn't (another run saved only what its CLI keeps beside it): nothing to put anywhere.
+	if (LOGIN_ALONE.has(harness) && (await loginPrint(harness, entry.files)) === restored.login) return { ...restored, version: entry.version };
+	const replaced = await replaceLogin(target.workspace, restored, entry.files);
 	console.info(JSON.stringify({ event: "pim.coding.vault_sync", user: userId, session: restored.sessionId, harness, outcome: "pulled", version: entry.version }));
-	return { ...restored, version: entry.version, fingerprint: installed };
+	return { ...restored, version: entry.version, ...replaced };
 }
 
 /** How long `syncHarnessCredentials` waits, when a login file is no login, to see whether it was only being written. */
@@ -329,22 +367,31 @@ export const RENEW_WAIT_MS = 15_000;
 const RENEW_POLL_MS = 1000;
 
 /**
- * After a CLI's refresh was refused: puts the vault's login into the workspace once it is newer than the one the run holds, waiting a
- * little for the run that refreshed it to save it. A refresh is refused when another run spent the token first, and that run's login is the
- * one to go on with. Null when none came, or the vault's is the login the run already has: the refusal then stands.
+ * After a CLI's refresh was refused: puts the vault's login into the workspace once it is newer than `restored`, the one the refused
+ * attempt started with, waiting a little for the run that refreshed it to save it. A refresh is refused when another run spent the token
+ * first, and that run's login is the one to go on with, even when `syncHarnessCredentials` already put it in the workspace as the attempt
+ * ran. Null when none came, or the vault's is the login the attempt already had: the refusal then stands.
  */
 export async function renewHarnessCredentials(vault: CodingVault, owns: Ownership, restored: Restored, target: HarnessTarget, options: { waitMs?: number; pollMs?: number } = {}): Promise<Restored | null> {
 	if (target.userId !== restored.userId || target.ref.sessionId !== restored.sessionId) throw new VaultOwnershipError();
 	await assertOwned(owns, target);
 	const { harness, userId } = restored;
 	const deadline = Date.now() + (options.waitMs ?? RENEW_WAIT_MS);
-	while ((await vault.status(userId)).find((status) => status.harness === harness)?.version === restored.version) {
+	let seen = restored.version;
+	for (;;) {
+		const version = (await vault.status(userId)).find((status) => status.harness === harness)?.version;
+		if (version !== seen) {
+			seen = version ?? seen;
+			const entry = await vault.load(userId, harness);
+			if (!entry.files || loginProblem(harness, entry.files) !== null) return null;
+			// A version that moved without the login (`LOGIN_ALONE`) is no newer login: keep waiting for one.
+			if (!LOGIN_ALONE.has(harness) || (await loginPrint(harness, entry.files)) !== restored.login) {
+				const replaced = await replaceLogin(target.workspace, restored, entry.files);
+				console.info(JSON.stringify({ event: "pim.coding.vault_renewed", user: userId, session: restored.sessionId, harness, version: entry.version }));
+				return !LOGIN_ALONE.has(harness) && replaced.fingerprint === restored.fingerprint ? null : { ...restored, version: entry.version, ...replaced };
+			}
+		}
 		if (Date.now() >= deadline) return null;
 		await new Promise((resolve) => setTimeout(resolve, options.pollMs ?? RENEW_POLL_MS));
 	}
-	const entry = await vault.load(userId, harness);
-	if (!entry.files || loginProblem(harness, entry.files) !== null) return null;
-	const installed = await install(target.workspace, harness, entry.files);
-	console.info(JSON.stringify({ event: "pim.coding.vault_renewed", user: userId, session: restored.sessionId, harness, version: entry.version }));
-	return installed === restored.fingerprint ? null : { ...restored, version: entry.version, fingerprint: installed };
 }

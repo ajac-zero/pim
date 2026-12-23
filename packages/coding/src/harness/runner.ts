@@ -21,11 +21,11 @@ import type { CliHarness, HarnessEvent, HarnessFiles, HarnessQuotaSnapshot, Harn
  * removes it from the workspace), whatever happened in between. Only one
  * such run per person and harness goes on at a time (`lock`), since two
  * CLIs refreshing one login would race, unless the harness's runs can share
- * the login (`concurrentLogin`: Codex, Muse Code and Antigravity): each run
- * then has a copy of its own, and while it goes on the copy is kept in step
- * with the vault (`credentials.sync`). A turn that ends because its refresh
- * was refused (another run spent the token first) is tried once more with
- * the vault's newest login (`credentials.renew`).
+ * the login (`concurrentLogin`: Claude Code, Codex, Muse Code and
+ * Antigravity): each run then has a copy of its own, and while it goes on
+ * the copy is kept in step with the vault (`credentials.sync`). A turn that
+ * ends because its refresh was refused (another run spent the token first)
+ * is tried once more with the vault's newest login (`credentials.renew`).
  *
  * What the thread keeps of the run while it goes on (`RunRecord`, in its
  * `journal`) is enough for a thread that restarted mid-run to finish it off
@@ -236,17 +236,20 @@ export class HarnessRunner {
 			ended = resolve;
 		});
 		try {
+			// The login this attempt starts with: the sync steps move the record's on as it runs.
+			const started = record.restored;
 			const result = await this.#execute(record, turn, timeoutMs);
 			if (result.reason !== "login_required" || !this.#refused || this.#aborted) return result;
 			// The CLI's refresh was refused, most likely because another run spent the token first and saved the next: go on with the vault's newest login, once.
-			const restored = this.#record?.restored;
-			const renewed = restored && this.#deps.credentials.renew ? await this.#deps.credentials.renew(restored).catch(() => null) : null;
+			const renewed = started && this.#deps.credentials.renew ? await this.#deps.credentials.renew(started).catch(() => null) : null;
 			if (!renewed || this.#aborted) return result;
 			this.#keep({ ...this.#record!, restored: renewed });
 			// What the first try did stays in the session: carry on from it when it got as far as the model, else say it all again.
 			// Resuming carries the original prompt with it: a resumed session that turns out to be new must not lose the task and its restrictions to a bare continuation.
 			const again: HarnessTurn = this.#progressed && result.sessionId ? { ...turn, resume: true, sessionId: result.sessionId, prompt: `${turn.prompt}\n\nContinue where you left off from the repository state as it stands; do not redo work it already reflects.` } : turn;
-			return await this.#execute(this.#record!, again, timeoutMs);
+			const retried = await this.#execute(this.#record!, again, timeoutMs);
+			// The turn used what both tries did.
+			return { ...retried, usage: sum([result.usage, retried.usage]) };
 		} finally {
 			this.#running = false;
 			ended();
@@ -439,7 +442,7 @@ export class HarnessRunner {
 		}
 
 		const { sessionId, model, result, authFailed, stderr, exit, sessionUsage, quotaBefore, quotaAfter, lines: count } = seen;
-		const ended = (reason: RunFailure, detail: string): RunResult => ({ status: "unanswered", reason, detail, sessionId, sessionCostUsd: result?.sessionCostUsd ?? null, usage: sum(usage), sessionUsage, quotaBefore, quotaAfter, model, lines: count });
+		const ended = (reason: RunFailure, detail: string): RunResult => ({ status: "unanswered", reason, detail, sessionId, sessionCostUsd: result?.sessionCostUsd ?? null, usage: sum(usage.values()), sessionUsage, quotaBefore, quotaAfter, model, lines: count });
 		const how = exit === null ? "ended without an exit" : exit.code === null ? "was killed" : `exited ${exit.code}`;
 		if (this.#aborted) return ended("aborted", "Stopped");
 		if (this.#timedOut) return ended("timeout", `The turn ran out of time after ${Math.round((timeoutMs ?? 0) / 60_000)} minutes`);
@@ -453,7 +456,7 @@ export class HarnessRunner {
 			return ended("login_required", `${harness.name} isn't signed in: connect it again`);
 		}
 		if (result) {
-			if (result.ok) return { status: "done", sessionId, sessionCostUsd: result.sessionCostUsd, usage: sum(usage), sessionUsage, quotaBefore, quotaAfter, model, lines: count };
+			if (result.ok) return { status: "done", sessionId, sessionCostUsd: result.sessionCostUsd, usage: sum(usage.values()), sessionUsage, quotaBefore, quotaAfter, model, lines: count };
 			if (result.reason === "budget") return ended("budget", "The turn reached its budget");
 			if (result.reason === "max_turns") return ended("max_turns", "The turn reached its most steps");
 			const said = [...result.errors, result.text ?? ""].join("\n").trim();
@@ -569,9 +572,9 @@ async function signal(deps: Pick<RunnerDeps, "harness" | "workspace">, sessionId
 }
 
 
-function sum(usage: Map<string, HarnessUsage>): HarnessUsage {
+function sum(usage: Iterable<HarnessUsage>): HarnessUsage {
 	let total = NO_USAGE;
-	for (const each of usage.values()) {
+	for (const each of usage) {
 		total = { input: total.input + each.input, output: total.output + each.output, cacheRead: total.cacheRead + each.cacheRead, cacheWrite: total.cacheWrite + each.cacheWrite };
 	}
 	return total;

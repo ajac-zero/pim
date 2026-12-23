@@ -167,3 +167,74 @@ fn sidebar_polish_icon_favorites_collapsed_clearance_footer_and_pinned_chats() {
     let (_, title_y) = h.rt.find("chat-title").expect("chat-title in collapsed headbar");
     assert!(title_y < body_y, "chat header should move into the collapsed top headbar");
 }
+
+/// The web view is a native view above Rune's canvas, so whatever Rune paints over it has to be cut out of it by the
+/// same frame that paints it. A hole that is placed separately trails a dragged PiP and tears it.
+#[test]
+fn the_web_view_is_cut_out_exactly_under_the_pip_in_every_frame_of_a_drag() {
+    let mut h = Harness::boot(|s| scenes::open_chat(s, false));
+    h.fake.answer(
+        "GET",
+        "/api/computer-apps/app-42",
+        200,
+        json!({ "id": "app-42", "title": "Map", "root": "/workspace/apps/map", "entry": "index.html", "assetBase": "/assets/" }),
+    );
+    h.rt.update(|s, tx| s.open_link("/computer-apps/app-42", tx));
+    h.until("the web app resolves", |s| s.canvas.file.as_ref().is_some_and(|f| !f.loading && f.web_url.is_some()));
+    h.frames(3);
+
+    let cut_out_is_the_pip = |h: &Harness| {
+        let (pip, _) = h.rt.presented("pip-chat").expect("pip-chat");
+        let views = h.rt.native_views();
+        assert_eq!(views.len(), 1, "the web app is one hosted native view");
+        let holes: Vec<[f32; 4]> = views[0].occluders.iter().map(|o| o.rect).collect();
+        assert_eq!(holes, vec![pip], "the only hole in the web view is the PiP, where this frame drew it");
+        pip
+    };
+    let start = cut_out_is_the_pip(&h);
+
+    let (x, y) = (start[0] + 120.0, start[1] + 22.0);
+    h.rt.pointer_down(x, y);
+    let mut last = start;
+    for step in 1..=20 {
+        h.rt.pointer_move(x - 23.0 * step as f32, y - 11.0 * step as f32);
+        h.rt.frame(1.0 / 60.0);
+        let now = cut_out_is_the_pip(&h);
+        assert!(now[0] < last[0] && now[1] < last[1], "the PiP follows the pointer: {last:?} to {now:?}");
+        last = now;
+    }
+    h.rt.pointer_up(x - 460.0, y - 220.0);
+
+    // An overlay over the whole window cuts the whole web view out, and leaves it loaded.
+    h.rt.update(|s, _| s.open_palette());
+    h.frames(30);
+    let view = &h.rt.native_views()[0];
+    assert!(
+        view.occluders.iter().any(|o| o.rect[0] <= view.rect[0]
+            && o.rect[1] <= view.rect[1]
+            && o.rect[0] + o.rect[2] >= view.rect[0] + view.rect[2]
+            && o.rect[1] + o.rect[3] >= view.rect[1] + view.rect[3]),
+        "{:?}",
+        view.occluders
+    );
+
+    h.rt.update(|s, _| {
+        s.close_palette();
+        s.close_canvas();
+    });
+    h.frames(3);
+    assert!(h.rt.native_views().is_empty(), "a closed canvas hosts nothing");
+}
+
+#[test]
+fn an_html_file_is_in_the_web_view_and_its_source_is_not() {
+    let mut h = Harness::boot(|s| {
+        scenes::canvas_notes(s);
+        let file = s.canvas.file.as_mut().unwrap();
+        file.path = "/workspace/page.html".into();
+        file.kind = crate::state::FileKind2::Html;
+    });
+    assert_eq!(h.rt.native_views().len(), 1);
+    h.click("canvas-mode");
+    assert!(h.rt.native_views().is_empty(), "the source is text Rune draws");
+}

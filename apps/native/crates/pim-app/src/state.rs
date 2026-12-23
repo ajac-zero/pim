@@ -16,7 +16,7 @@ use pim_client::model::*;
 use pim_client::transcript::ui_turn;
 use pim_client::view::{ChatView, SidebarState};
 use pim_client::{Client, Engine, Error, Event};
-use rune::{AppHandle, TextEdit, Tx};
+use rune::{AppHandle, NativeView, TextEdit, Tx};
 
 use crate::hub::{AgentsPage, CodingPage, FilesUi, MemoryPage, TriggersPage};
 use crate::images::ImageCache;
@@ -238,6 +238,8 @@ pub struct Canvas {
 }
 
 pub struct Pim {
+    /// Where the Canvas puts its web view (see `webview`).
+    pub web_view: NativeView,
     pub config_dir: PathBuf,
     pub prefs: Prefs,
     pub store: Arc<dyn CredentialStore>,
@@ -397,6 +399,7 @@ impl Pim {
             _ => String::new(),
         };
         Pim {
+            web_view: NativeView::new(),
             auth: AuthForm::new(&server),
             prefs,
             config_dir,
@@ -1061,7 +1064,6 @@ impl Pim {
         self.standalone_canvas = false;
         self.tabs.open_new_tab();
         self.tabs.active_tab_mut().canvas_open = false;
-        crate::webview::hide(true);
         self.sync_active_tab();
     }
 
@@ -1126,7 +1128,6 @@ impl Pim {
         }
         self.tabs.open_new_tab();
         self.tabs.active_tab_mut().canvas_open = false;
-        crate::webview::hide(true);
         self.sync_active_tab();
     }
 
@@ -1134,7 +1135,6 @@ impl Pim {
         self.standalone_canvas = false;
         self.tabs.open_page(page);
         self.tabs.active_tab_mut().canvas_open = false;
-        crate::webview::hide(true);
         self.sync_active_tab();
     }
 
@@ -1738,7 +1738,6 @@ impl Pim {
         self.canvas.inline_ui_title = None;
         self.canvas_tabs.clear();
         self.canvas_active = None;
-        crate::webview::hide(true);
         if let TabKind::NewChat { agent_id } = self.tabs.active_tab().kind.clone() {
             if agent_id.is_some() {
                 self.new_tab.agent = agent_id;

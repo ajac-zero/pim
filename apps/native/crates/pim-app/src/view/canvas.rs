@@ -4,6 +4,7 @@ use rune_kit::Kit;
 use crate::state::{FileKind2, OpenFile, Pim};
 use crate::theme::Tokens;
 use crate::view::chat;
+use crate::webview::WebContent;
 use crate::widgets::*;
 
 /// Single unified Canvas header bar (tabs + file/app actions). Rendered inside the inset card when
@@ -191,7 +192,7 @@ fn file_view(s: &Pim, file: &OpenFile, content_w: f32, t: &Tokens, k: &Kit, laye
         return centered_spinner(s.spin_phase, t);
     }
     if file.kind == FileKind2::WebApp || (file.kind == FileKind2::Html && !file.editing) {
-        return web_app_host(file, t);
+        return web_app_host(s, file, t);
     }
 
     let is_openui = file.kind == FileKind2::OpenUi && !file.editing;
@@ -239,8 +240,23 @@ fn file_view(s: &Pim, file: &OpenFile, content_w: f32, t: &Tokens, k: &Kit, laye
         .child(inner)
 }
 
-/// Placeholder surface underneath the native macOS WKWebView (also shown in headless snapshots or on errors).
-fn web_app_host(file: &OpenFile, t: &Tokens) -> El {
+/// What the web view loads for `file`, when the Canvas shows it in one.
+pub fn web_content(file: &OpenFile) -> Option<WebContent<'_>> {
+    if file.loading || file.error.is_some() {
+        return None;
+    }
+    let url = file.web_url.as_deref();
+    let html = match file.kind {
+        FileKind2::WebApp => None,
+        FileKind2::Html if !file.editing => Some(file.saved.as_str()).filter(|page| url.is_none() && !page.is_empty()),
+        _ => return None,
+    };
+    (url.is_some() || html.is_some()).then_some(WebContent { url, html, reload_seq: file.reload_seq })
+}
+
+/// The web app's surface: the native macOS web view, over a placeholder that headless snapshots, other platforms and
+/// errors show.
+fn web_app_host(s: &Pim, file: &OpenFile, t: &Tokens) -> El {
     let title = file.title.as_deref().unwrap_or_else(|| file.path.rsplit('/').next().unwrap_or("Web App"));
     let mut inner = col().items_center().gap(10.0).max_w(420.0);
     if let Some(err) = &file.error {
@@ -254,7 +270,13 @@ fn web_app_host(file: &OpenFile, t: &Tokens) -> El {
             .child(text(title.to_string()).font(font(15.0, 600.0)).color(t.foreground))
             .child(meta("Interactive web app", t.muted_foreground));
     }
-    col().key("canvas-webapp").w_full().grow(1.0).min_h(0.0).center().child(inner)
+    let mut host = col().key("canvas-webapp").w_full().grow(1.0).min_h(0.0).radius(11.0).center().child(inner);
+    if let Some(content) = web_content(file) {
+        crate::webview::show(&s.web_view, content);
+        host = host.native_view(&s.web_view);
+    }
+    // Inside the inset card's border.
+    col().w_full().grow(1.0).min_h(0.0).px(1.0).pb(1.0).child(host)
 }
 
 fn inline_openui(s: &Pim, key: &str, content_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {

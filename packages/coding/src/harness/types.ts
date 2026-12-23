@@ -215,7 +215,7 @@ export interface CliHarness {
 	 * Whether several runs of one person may use the login at once, which the others may not (the runner then takes the person's lock). Each run
 	 * has a copy of the login in its own workspace, and `credentials.sync` keeps every copy in step with the vault: what a run refreshed is saved,
 	 * and a login another run refreshed is put into the others, so that none spends a refresh token that was already spent. It is for a CLI whose
-	 * copies can't hurt each other: one that reads the login again before it refreshes (Codex), one that never refreshes it (Muse Code), or one
+	 * copies can't hurt each other: one that reads the login again before it refreshes (Claude Code, Codex), one that never refreshes it (Muse Code), or one
 	 * whose refresh doesn't invalidate the other copies' (Antigravity), with a `refreshFailure` for a refresh that is refused all the same.
 	 */
 	readonly concurrentLogin?: boolean;

@@ -20,7 +20,7 @@ import type { TestRun } from "../src/tools/index";
 import { type Restored, loginFreshness, loginProblem } from "../src/vault/inject";
 import { type ExecEvent, type ExecOptions, type Workspace, WorkspaceFileError } from "../src/workspace/types";
 import { ANTIGRAVITY_SESSION, antigravityFixture, antigravityLines, antigravityToken } from "./support/antigravity";
-import { CLAUDE_SESSION, claudeFixture, claudeLines } from "./support/claude-code";
+import { CLAUDE_SESSION, claudeCredentials, claudeFixture, claudeLines } from "./support/claude-code";
 import { CODEX_SESSION, codexFixture, codexLines } from "./support/codex";
 import { MUSE_SESSION, museAuth, museFixture, museLines } from "./support/muse";
 import { VIBE_META, VIBE_SESSION, vibeExport, vibeLines, vibeOutput } from "./support/vibe";
@@ -206,6 +206,10 @@ describe("Claude Code's command line", () => {
 		const printed = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference&code_challenge=oqqhCAcs&code_challenge_method=S256&state=tziRlIhp";
 		expect(claudeCode.login!.authorizationUrl(`Opening browser to sign in…\nIf the browser didn't open, visit: ${printed}\nPaste code here if prompted > `)).toBe(printed);
 		expect(claudeCode.env).toMatchObject({ CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" });
+		// A person's runs share the login, and what the CLI says when another run spent the refresh token first is retried.
+		expect(claudeCode.concurrentLogin).toBe(true);
+		expect(JSON.parse(lines("expired").at(-1)!).result).toMatch(claudeCode.refreshFailure!);
+		expect(JSON.parse(lines("login").at(-1)!).result).not.toMatch(claudeCode.refreshFailure!);
 		expect(claudeCode.egress).toEqual(["api.anthropic.com", "claude.ai", "platform.claude.com"]);
 	});
 });
@@ -1311,13 +1315,16 @@ const lines = claudeLines;
 
 const RESTORED: Restored = { userId: "ada", sessionId: "thread-1", harness: "claude-code", version: 3, connected: true, fingerprint: "f" };
 
+/** Claude Code's script as a harness whose runs can't share a login, which takes the person's lock (Mistral Vibe with a subscription is one). */
+const alone: CliHarness = { ...claudeCode, concurrentLogin: false };
+
 /** The runner's other parts, each recording what happens to it in `log`. */
 function deps(workspace: Workspace, log: string[], overrides: Partial<RunnerDeps> & { connected?: boolean; free?: boolean } = {}) {
 	const records: (RunRecord | null)[] = [];
 	const events: HarnessEvent[] = [];
 	const tests: TestRun[] = [];
 	const options: RunnerDeps = {
-		harness: claudeCode,
+		harness: alone,
 		workspace,
 		auth: { mode: "subscription" },
 		credentials: {
@@ -1358,13 +1365,13 @@ async function prepared(options: RunnerDeps, resume = false) {
 describe("a CLI harness run", () => {
 	it("restores the login, runs the CLI in the checkout, hands on its events and test runs, and writes the login back after", async () => {
 		const { workspace, commands, log } = scripted(() => prints(lines("turn")));
-		const { options, records, events, tests } = deps(workspace, log);
+		const { options, records, events, tests } = deps(workspace, log, { harness: claudeCode });
 		const runner = await prepared(options);
 		const result = await runner.run(TURN, 60_000);
 		expect(result).toMatchObject({ status: "done", sessionId: SESSION, sessionCostUsd: 0.0841, model: "claude-sonnet-5", lines: 32 });
 		// Each model response counted once, though the CLI printed msg_01A three times.
 		expect(result.usage).toEqual({ input: 2114 + 431 + 12 + 12, output: 184 + 96 + 58 + 58, cacheRead: 13008 + 20242 + 20673 + 20673, cacheWrite: 5120 + 0 + 620 + 620 });
-		expect(log).toEqual(["lock", "restore", "claude", "write back", "unlock"]);
+		expect(log).toEqual(["restore", "claude", "write back"]);
 		const [run] = commands;
 		expect(run!.cmd).toEqual(claudeCode.buildCommand(TURN));
 		expect(run!.options).toMatchObject({ cwd: "/workspace/repo", env: { HOME: "/workspace", CLAUDE_CONFIG_DIR: "/workspace/.claude", DISABLE_TELEMETRY: "1" } });
@@ -1372,8 +1379,8 @@ describe("a CLI harness run", () => {
 		expect(events.map((event) => event.type)).toEqual(parse(fixture("turn")).map((event) => event.type));
 		// `npm test` printed vitest's summary and failed with its exit code.
 		expect(tests).toEqual([expect.objectContaining({ command: "npm test", exitCode: 1, timedOut: false, summary: { format: "vitest", passed: 3, failed: 1, skipped: 0, total: 4 } })]);
-		// The run was kept with its login and lock while it went on, and its progress line by line; then forgotten.
-		expect(records[1]).toMatchObject({ operationId: "op-1", sessionId: SESSION, resume: false, restored: RESTORED, locked: true, lines: 0 });
+		// The run was kept with its login, and no lock, while it went on, and its progress line by line. Then it was forgotten.
+		expect(records[1]).toMatchObject({ operationId: "op-1", sessionId: SESSION, resume: false, restored: RESTORED, locked: false, lines: 0 });
 		expect(records.at(-2)).toMatchObject({ lines: 32 });
 		expect(records.at(-1)).toBeNull();
 	});
@@ -1387,7 +1394,7 @@ describe("a CLI harness run", () => {
 		expect(records.at(-1)).toBeNull();
 	});
 
-	it("runs one at a time per person: busy while another run holds the lock, touching nothing", async () => {
+	it("runs a harness that can't share a login one at a time per person: busy while another run holds the lock, touching nothing", async () => {
 		const { workspace, log } = scripted(() => prints([]));
 		const { options, records } = deps(workspace, log, { free: false });
 		expect(await new HarnessRunner(options).prepare("op-1", { sessionId: SESSION, resume: false })).toEqual({ status: "busy" });
@@ -1598,6 +1605,72 @@ describe("a CLI harness run", () => {
 	});
 });
 
+describe("a Claude Code run that shares the person's login", () => {
+	it("takes no lock, so it runs while another run holds it, and runs again from its session with the newest login when its refresh was refused", async () => {
+		let call = 0;
+		const { workspace, commands, log } = scripted(() => (call++ === 0 ? prints(lines("expired"), 1) : prints(lines("turn"))));
+		const renewed: Restored = { ...RESTORED, version: 9, login: "new" };
+		const asked: Restored[] = [];
+		const credentials = {
+			restore: async () => ({ ...RESTORED, login: "old" }),
+			writeBack: async (restored: Restored) => void log.push(`write back v${restored.version}`),
+			// The run that spent the token saved the next one, and a step put it here before the CLI was done failing.
+			sync: async (restored: Restored) => ({ ...restored, version: 8, login: "new" }),
+			renew: async (restored: Restored) => (asked.push(restored), renewed),
+		};
+		const { options } = deps(workspace, log, { harness: claudeCode, credentials, syncMs: 1, free: false, onEvent: () => new Promise((resolve) => setTimeout(resolve, 5)) });
+		const result = await (await prepared(options)).run(TURN, 60_000);
+		expect(result).toMatchObject({ status: "done", sessionId: SESSION });
+		// It asks for a login newer than the one the refused try started with, not the one a step has since put in.
+		expect(asked.map((restored) => restored.login)).toEqual(["old"]);
+		// The CLI reported the session, so it is resumed: naming its id as a new session again is refused ("already in use").
+		const runs = commands.filter((command) => command.cmd[0] === "claude");
+		expect(runs).toHaveLength(2);
+		expect(runs[1]!.cmd).toEqual(claudeCode.buildCommand({ ...TURN, resume: true, prompt: `${TURN.prompt}\n\nContinue where you left off from the repository state as it stands; do not redo work it already reflects.` }));
+		expect(log.filter((entry) => entry.includes("lock"))).toEqual([]);
+		expect(log.at(-1)).toMatch(/^write back v/);
+	});
+
+	it("counts the tokens of both tries when the refusal came in the middle of the turn", async () => {
+		const refused = lines("expired").slice(1);
+		let call = 0;
+		const { workspace, log } = scripted(() => (call++ === 0 ? prints([...lines("turn").slice(0, -1), ...refused], 1) : prints(lines("turn"))));
+		const credentials = { restore: async () => RESTORED, writeBack: async () => {}, renew: async (restored: Restored) => ({ ...restored, version: restored.version + 1 }) };
+		const { options } = deps(workspace, log, { harness: claudeCode, credentials });
+		const result = await (await prepared(options)).run(TURN, 60_000);
+		expect(result.status).toBe("done");
+		expect(result.usage.output).toBe(2 * (184 + 96 + 58 + 58));
+	});
+
+	it("is left for the person to sign in again when no newer login came", async () => {
+		const { workspace, commands, log } = scripted(() => prints(lines("expired"), 1));
+		const credentials = { restore: async () => RESTORED, writeBack: async () => void log.push("write back"), renew: async () => null };
+		const { options } = deps(workspace, log, { harness: claudeCode, credentials });
+		expect(await (await prepared(options)).run(TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "login_required" });
+		expect(commands.filter((command) => command.cmd[0] === "claude")).toHaveLength(1);
+		expect(log.at(-1)).toBe("write back");
+	});
+
+	it("stops on abort and after a restart with its login written back and no lock to let go", async () => {
+		const { workspace, log, signals } = scripted(async function* (options, signals) {
+			yield { type: "stdout", data: `${lines("turn")[0]}\n` };
+			await signals.wait("INT", options.signal);
+			yield { type: "exit", code: 130 };
+		});
+		const { options } = deps(workspace, log, { harness: claudeCode });
+		const runner = await prepared(options);
+		const running = runner.run(TURN, 60_000);
+		await vi.waitFor(() => expect(log).toContain("claude"));
+		await runner.abort();
+		expect(await running).toMatchObject({ reason: "aborted" });
+		expect(signals.sent).toEqual(["INT"]);
+		expect(log).toEqual(["restore", "claude", "signal -INT", "write back"]);
+		const after = scripted(() => prints([]));
+		await recoverRun(deps(after.workspace, after.log, { harness: claudeCode }).options, { operationId: "op-1", sessionId: SESSION, resume: true, startedAt: 0, lines: 1, restored: RESTORED, locked: false });
+		expect(after.log).toEqual(["signal -KILL", "write back"]);
+	});
+});
+
 describe("a Codex run", () => {
 	const CODEX_TURN: HarnessTurn = { ...TURN, sessionId: "5d3c7a9e-1b2f-4c6d-8e0a-9f1b2c3d4e5f" };
 	const codexDeps = (workspace: Workspace, log: string[], overrides: Partial<RunnerDeps> & { connected?: boolean } = {}) =>
@@ -1775,7 +1848,7 @@ describe("a Codex run", () => {
 
 	it("still takes the lock for a harness whose runs can't share a login", async () => {
 		const { workspace, log } = scripted(() => prints(lines("turn")));
-		const { options } = deps(workspace, log, { syncMs: 5 });
+		const { options } = deps(workspace, log, { harness: alone, syncMs: 5 });
 		await (await prepared(options)).run(TURN, 60_000);
 		expect(log).toEqual(["lock", "restore", "claude", "write back", "unlock"]);
 	});
@@ -2431,13 +2504,20 @@ describe("a model failure, read from what a provider or CLI said", () => {
 });
 
 
-describe("the login files Muse Code and Antigravity keep", () => {
+describe("the login files Claude Code, Muse Code and Antigravity keep", () => {
 	const file = (path: string, text: string) => [{ path, mode: 0o600, data: new TextEncoder().encode(text) }];
 	const MUSE = "muse/auth.json";
 	const AGY = "antigravity-cli/antigravity-oauth-token";
+	const CLAUDE = ".credentials.json";
 
 	it("takes whole logins as logins, and never a null, empty, cut-off or missing one", () => {
 		expect(loginProblem("muse", file(MUSE, museAuth()))).toBeNull();
+		expect(loginProblem("claude-code", file(CLAUDE, claudeCredentials()))).toBeNull();
+		// What the CLI leaves once its refresh token was refused, and other files of its that are no login.
+		for (const text of [claudeCredentials({ access: "", refresh: "", expiresAt: 0 }), "", "{}", '{"claudeAiOauth":null}', claudeCredentials().slice(0, 30)]) {
+			expect(loginProblem("claude-code", file(CLAUDE, text)), text).not.toBeNull();
+		}
+		expect(loginProblem("claude-code", file(".claude.json", "{}"))).not.toBeNull();
 		expect(loginProblem("antigravity", file(AGY, antigravityToken()))).toBeNull();
 		// A token without a refresh token is still a login until it expires; a settings file beside the login changes nothing.
 		expect(loginProblem("antigravity", [...file(AGY, antigravityToken({ refresh: "" })), ...file("antigravity-cli/settings.json", "{}")])).toBeNull();
@@ -2466,6 +2546,9 @@ describe("the login files Muse Code and Antigravity keep", () => {
 		expect(loginFreshness("muse", file(MUSE, museAuth({ expiresAt: 1800000000 })))).toBe(1800000000_000);
 		expect(loginFreshness("muse", file(MUSE, museAuth({ expiresAt: 1800000000, key: "LLM_1_other" })))).toBe(loginFreshness("muse", file(MUSE, museAuth({ expiresAt: 1800000000 }))));
 		expect(loginFreshness("muse", file(MUSE, "{}"))).toBeNull();
-		expect(loginFreshness("claude-code", file(".credentials.json", "{}"))).toBeNull();
+		// Claude Code: when its access token ends.
+		expect(loginFreshness("claude-code", file(CLAUDE, claudeCredentials({ expiresAt: 1800000000123 })))).toBe(1800000000123);
+		expect(loginFreshness("claude-code", file(CLAUDE, claudeCredentials({ access: "", refresh: "", expiresAt: 0 })))).toBeNull();
+		expect(loginFreshness("claude-code", file(CLAUDE, "{}"))).toBeNull();
 	});
 });

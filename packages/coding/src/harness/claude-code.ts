@@ -74,6 +74,10 @@ export const claudeCode: CliHarness = {
 	parser: () => new ClaudeStreamParser(),
 	reportsCost: true,
 	shellTool: "Bash",
+	// A person's runs share the login without a lock, each on a copy of its own that the vault keeps in step (docs/coding-claude-code.md, "Several threads at once"). The CLI reads `.credentials.json` again when
+	// it changes and before it refreshes, and saves only over the token it spent. A token another run spent is refused: the CLI blanks its copy and fails with the message below (`refreshFailure`).
+	concurrentLogin: true,
+	refreshFailure: /OAuth session expired and could not be refreshed|Login expired/i,
 	// Only what the CLI needs to talk to the model and sign in: no telemetry, error reports, surveys or self-updates.
 	env: {
 		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",

@@ -1,106 +1,79 @@
-//! Native embedded WebView host for static Canvas web apps and HTML files.
+//! The web view a Canvas web app or HTML file is shown in.
 //!
-//! On macOS, mounts a `WKWebView` subview aligned to the Canvas inset card and punches a masked,
-//! hit-test-transparent cutout for the floating PiP chat popup so Rune's popup stays visible and
-//! interactive above live WebGL/HTML apps. On non-macOS or headless runs, all calls are no-ops.
+//! On macOS it is a `WKWebView` inside a [`NativeView`] that the Canvas places with `El::native_view`. Rune sizes it,
+//! cuts out whatever is painted above it (the PiP chat, popovers, scrims) and commits both in the same transaction as
+//! the frame, so a dragged PiP and the hole for it never disagree. Do not move or mask the web view from here: anything
+//! that bypasses the frame lags behind it. On other platforms and in headless tests, the calls are no-ops.
 
 use std::sync::Mutex;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WebViewRect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub radius: f32,
-}
+use rune::NativeView;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WebViewState {
-    pub frame: WebViewRect,
-    pub excluded: Option<WebViewRect>,
-    pub url: Option<String>,
-    pub html: Option<String>,
+/// What the web view shows: an address, or else the page itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WebContent<'a> {
+    pub url: Option<&'a str>,
+    pub html: Option<&'a str>,
+    /// Loads the same content again when it changes.
     pub reload_seq: u64,
 }
 
-static LAST: Mutex<Option<Option<WebViewState>>> = Mutex::new(None);
+/// What was last loaded, so a frame that changes nothing loads nothing.
+type Loaded = (Option<String>, Option<String>, u64);
+
+static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
 mod ffi {
-    use std::ffi::c_char;
+    use std::ffi::{c_char, c_void};
 
     unsafe extern "C" {
-        pub fn pim_macos_webview_hide(clear_content: i32);
-        pub fn pim_macos_webview_sync(
-            visible: i32,
-            x: f64,
-            y: f64,
-            w: f64,
-            h: f64,
-            corner_r: f64,
-            has_excl: i32,
-            ex: f64,
-            ey: f64,
-            ew: f64,
-            eh: f64,
-            er: f64,
-            url: *const c_char,
-            html: *const c_char,
-            reload_seq: u64,
-        );
+        pub fn pim_macos_webview_load(host: *mut c_void, url: *const c_char, html: *const c_char);
+        pub fn pim_macos_webview_clear();
     }
 }
 
-pub fn sync(state: Option<WebViewState>, clear_on_hide: bool) {
-    let Ok(mut guard) = LAST.lock() else { return };
-    if guard.as_ref() == Some(&state) {
+/// Shows `content` in `host`, loading it if it is not what is already there. Call it from the view function, which runs
+/// on the main thread.
+#[cfg(target_os = "macos")]
+pub fn show(host: &NativeView, content: WebContent) {
+    use std::ffi::CString;
+
+    use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    // Unbacked in headless tests: there is no view to load into.
+    let Ok(handle) = host.window_handle() else { return };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return };
+    let Ok(mut loaded) = LOADED.lock() else { return };
+    let next = (content.url.map(str::to_string), content.html.map(str::to_string), content.reload_seq);
+    if loaded.as_ref() == Some(&next) {
         return;
     }
-    *guard = Some(state.clone());
-    drop(guard);
-
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        match state {
-            None => unsafe {
-                ffi::pim_macos_webview_hide(if clear_on_hide { 1 } else { 0 });
-            },
-            Some(st) => {
-                let url_c = st.url.as_deref().and_then(|s| CString::new(s).ok());
-                let html_c = st.html.as_deref().and_then(|s| CString::new(s).ok());
-                let (has_excl, ex, ey, ew, eh, er) = match st.excluded {
-                    Some(r) => (1, r.x as f64, r.y as f64, r.w as f64, r.h as f64, r.radius as f64),
-                    None => (0, 0.0, 0.0, 0.0, 0.0, 0.0),
-                };
-                unsafe {
-                    ffi::pim_macos_webview_sync(
-                        1,
-                        st.frame.x as f64,
-                        st.frame.y as f64,
-                        st.frame.w as f64,
-                        st.frame.h as f64,
-                        st.frame.radius as f64,
-                        has_excl,
-                        ex,
-                        ey,
-                        ew,
-                        eh,
-                        er,
-                        url_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-                        html_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-                        st.reload_seq,
-                    );
-                }
-            }
-        }
+    let url = content.url.and_then(|s| CString::new(s).ok());
+    let html = content.html.and_then(|s| CString::new(s).ok());
+    // SAFETY: `ns_view` is the live container `host` owns, and this is the main thread.
+    unsafe {
+        ffi::pim_macos_webview_load(
+            appkit.ns_view.as_ptr(),
+            url.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            html.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        );
     }
-
-    #[cfg(not(target_os = "macos"))]
-    let _ = (state, clear_on_hide);
+    *loaded = Some(next);
 }
 
-pub fn hide(clear_content: bool) {
-    sync(None, clear_content);
+#[cfg(not(target_os = "macos"))]
+pub fn show(_host: &NativeView, _content: WebContent) {}
+
+/// Unloads the page, so an app that was closed stops running.
+pub fn clear() {
+    let Ok(mut loaded) = LOADED.lock() else { return };
+    if loaded.take().is_none() {
+        return;
+    }
+    // SAFETY: something was loaded, so this is the app's main thread, where `show` ran.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        ffi::pim_macos_webview_clear();
+    }
 }

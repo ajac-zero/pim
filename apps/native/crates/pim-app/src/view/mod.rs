@@ -16,10 +16,9 @@ pub mod tab_bar;
 
 use rune::{Color, Cx, El, ScrollSpec, SurfaceFit, col, el, row, text};
 
-use crate::state::{FileKind2, Phase, Pim};
+use crate::state::{Phase, Pim};
 use crate::tabs::{PageKind, TabKind, effective_tab_bar_leading_inset};
 use crate::theme::Tokens;
-use crate::webview::{WebViewRect, WebViewState};
 use crate::widgets::*;
 
 pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
@@ -37,9 +36,12 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
     let active_pop = if s.phase == Phase::Ready { popovers::active_popover(s, &t) } else { None };
     let active_pal = if s.phase == Phase::Ready { palette::palette(s, &t) } else { None };
     let active_lb = if s.phase == Phase::Ready { lightbox_overlay(s, &t, viewport) } else { None };
-    let overlay_open = active_pop.is_some() || active_pal.is_some() || active_lb.is_some() || s.menu.is_some() || !layer.is_empty();
 
-    sync_canvas_webview(s, viewport, overlay_open);
+    // A closed web app must stop running; hiding it under something else is Rune's job (see `webview`).
+    let web_app_open = s.phase == Phase::Ready && s.canvas_open() && s.canvas.file.as_ref().and_then(canvas::web_content).is_some();
+    if !web_app_open {
+        crate::webview::clear();
+    }
 
     let mut pop_host = el()
         .key("popover-host")
@@ -62,63 +64,6 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
         root = root.child(lb);
     }
     rune_kit::root(root, layer)
-}
-
-fn sync_canvas_webview(s: &Pim, viewport: (f32, f32), overlay_open: bool) {
-    if s.phase != Phase::Ready || !s.canvas_open() {
-        crate::webview::hide(true);
-        return;
-    }
-    let Some(file) = s.canvas.file.as_ref() else {
-        crate::webview::hide(true);
-        return;
-    };
-    let wants_webview = match file.kind {
-        FileKind2::WebApp => !file.loading && file.error.is_none() && file.web_url.is_some(),
-        FileKind2::Html => !file.loading && !file.editing && file.error.is_none() && (file.web_url.is_some() || !file.saved.is_empty()),
-        _ => false,
-    };
-    if !wants_webview {
-        crate::webview::hide(true);
-        return;
-    }
-    if overlay_open {
-        // Temporarily hide without unloading while a popover/palette is open above the canvas.
-        crate::webview::hide(false);
-        return;
-    }
-
-    let sidebar_w = if s.sidebar_open { sidebar::SIDEBAR_WIDTH } else { 0.0 };
-    let bezel_l = if s.sidebar_open { 0.0 } else { 8.0 };
-    let stage_w = (viewport.0 - sidebar_w - bezel_l - 8.0).max(320.0);
-
-    // When sidebar is open, Canvas header (48px + 1px hairline) sits inside the 8px top bezel + 1px card border.
-    // When sidebar is closed, Canvas header is hoisted into collapsed_top_bar (TOP_BAR_HEIGHT), so the WebView starts at top of the inset card.
-    let top_inset = if s.sidebar_open { 8.0 + 49.0 } else { sidebar::TOP_BAR_HEIGHT + 1.0 };
-    let wv_x = sidebar_w + bezel_l + 1.0;
-    let wv_y = top_inset;
-    let wv_w = (stage_w - 2.0).max(0.0);
-    let wv_h = (viewport.1 - top_inset - 9.0).max(0.0);
-
-    let excluded = if s.active_chat_id().is_some() {
-        let (px, py) = s.pip.resolved_pos(viewport);
-        let (pw, ph) = s.pip.size();
-        let pr = if s.pip.minimized { ph / 2.0 } else { 16.0 };
-        Some(WebViewRect { x: px, y: py, w: pw, h: ph, radius: pr })
-    } else {
-        None
-    };
-
-    crate::webview::sync(
-        Some(WebViewState {
-            frame: WebViewRect { x: wv_x, y: wv_y, w: wv_w, h: wv_h, radius: 11.0 },
-            excluded,
-            url: file.web_url.clone(),
-            html: if file.web_url.is_none() { Some(file.saved.clone()) } else { None },
-            reload_seq: file.reload_seq,
-        }),
-        false,
-    );
 }
 
 fn notice(line: &str, t: &Tokens) -> El {

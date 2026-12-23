@@ -77,6 +77,7 @@ memory so a chat seen lately opens at once. Close code 4003, or a snapshot refus
 agent's tool calls into steps; its block ids match the web app's (`uiBlockId`).
 
 **`pim-app`** keeps all state in `state.rs` (tabs in `tabs.rs`, branching turns in `tree.rs`, PiP geometry in `pip.rs`), draws it in `view/`, and does network work only off the UI thread. `theme.rs` provides Apple Daylight (default) and Warm Tinted Dark with Global and Per-Agent Customize overrides persisted in `prefs.json`.
+A web app on the Canvas is a `WKWebView` hosted by Rune's `El::native_view` (`webview.rs`): Rune cuts the PiP chat and any other overlay out of it in the frame that draws them, so do not give it a window or a mask of its own.
 
 ### OpenUI
 

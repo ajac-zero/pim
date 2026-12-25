@@ -10,6 +10,7 @@ pub mod model;
 pub mod pages;
 pub mod store;
 pub mod transcript;
+pub mod vault;
 pub mod view;
 
 pub use api::{Client, Transport, UreqTransport};

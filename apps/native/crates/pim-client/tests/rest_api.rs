@@ -450,7 +450,7 @@ fn coding_threads_are_read_steered_stopped_and_started() {
     c.steer_coding("t1", "use tabs", true).unwrap();
     c.abort_coding("t1").unwrap();
     let form =
-        StartCoding { repo: "https://github.com/a/b".into(), task: "Fix".into(), harness: "pi".into(), provider: "own:gw".into(), model: "small".into() };
+        StartCoding { repo: "https://github.com/a/b".into(), task: "Fix".into(), harness: "pi".into(), provider: "own:gw".into(), model: "small".into(), outpost: None };
     assert_eq!(c.start_coding(&form).unwrap().id, "t2");
     let requests = t.requests.lock().unwrap();
     assert_eq!(body(&requests[4])["text"], "use tabs");
@@ -467,7 +467,7 @@ fn coding_threads_are_read_steered_stopped_and_started() {
 #[test]
 fn a_coding_form_that_cannot_be_sent_is_never_sent() {
     let (c, t) = client(vec![]);
-    let form = StartCoding { repo: "nope".into(), task: "x".into(), harness: "pi".into(), provider: String::new(), model: String::new() };
+    let form = StartCoding { repo: "nope".into(), task: "x".into(), harness: "pi".into(), provider: String::new(), model: String::new(), outpost: None };
     assert!(matches!(c.start_coding(&form), Err(Error::Config(_))));
     assert!(t.requests.lock().unwrap().is_empty());
 }
@@ -505,4 +505,76 @@ fn file_names_are_checked_before_they_are_made() {
     for bad in ["", "  ", ".", "..", "a/b", ".keep", "x\ny"] {
         assert!(!valid_file_name(bad), "{bad:?}");
     }
+}
+
+#[test]
+fn the_vault_routes_match_the_server() {
+    let status = |harness: &str, connected: bool| json!({ "harness": harness, "connected": connected, "updatedAt": null, "byteLength": null });
+    let sign_in = json!({ "harness": "codex", "state": "waiting_code", "url": "https://auth.example/device", "userCode": "AB-12", "error": null });
+    let (c, t) = client(vec![
+        ok(json!({ "harnesses": [status("codex", false)], "supported": ["codex"] })),
+        ok(json!({ "harness": "codex", "quota": null })),
+        ok(sign_in.clone()),
+        ok(sign_in.clone()),
+        ok(sign_in.clone()),
+        ok(sign_in),
+        ok(status("amp", true)),
+        ok(status("amp", false)),
+    ]);
+    c.coding_vault().unwrap();
+    assert_eq!(c.refresh_coding_quota("codex").unwrap().quota, None);
+    assert_eq!(c.start_harness_login("codex").unwrap().user_code.as_deref(), Some("AB-12"));
+    c.harness_login("codex").unwrap();
+    c.send_harness_login_code("codex", "xyz").unwrap();
+    c.cancel_harness_login("codex").unwrap();
+    assert!(c.save_harness_api_key("amp", "sgamp_0123456789abcdef").unwrap().connected);
+    assert!(!c.disconnect_harness("amp").unwrap().connected);
+    let requests = t.requests.lock().unwrap();
+    let seen: Vec<(Method, &str)> = requests.iter().map(|r| (r.method, r.url.trim_start_matches("https://pim.example.com"))).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (Method::Get, "/api/coding/vault"),
+            (Method::Post, "/api/coding/vault/codex/quota/refresh"),
+            (Method::Post, "/api/coding/vault/codex/login"),
+            (Method::Get, "/api/coding/vault/codex/login"),
+            (Method::Post, "/api/coding/vault/codex/login/code"),
+            (Method::Delete, "/api/coding/vault/codex/login"),
+            (Method::Put, "/api/coding/vault/amp/api-key"),
+            (Method::Delete, "/api/coding/vault/amp"),
+        ]
+    );
+    assert_eq!(body(&requests[4]), json!({ "code": "xyz" }));
+    assert_eq!(body(&requests[6]), json!({ "apiKey": "sgamp_0123456789abcdef" }));
+}
+
+#[test]
+fn threads_are_archived_cancelled_and_started_on_an_outpost() {
+    let done = || ok(json!({ "ok": true }));
+    let (c, t) = client(vec![done(), done(), done(), ok(json!({ "poolId": "outpost-op1", "computerId": "op1", "name": "Mac" })), ok(json!({ "id": "t9" }))]);
+    c.archive_coding("t1", false).unwrap();
+    c.archive_coding("t1", true).unwrap();
+    c.cancel_coding("t1").unwrap();
+    let form = StartCoding { repo: "https://github.com/a/b".into(), task: "Fix".into(), harness: "codex".into(), provider: String::new(), model: "default".into(), outpost: Some("op1".into()) };
+    assert_eq!(c.start_coding(&form).unwrap().id, "t9");
+    let requests = t.requests.lock().unwrap();
+    assert_eq!(requests[0].url, "https://pim.example.com/api/coding/threads/t1/archive");
+    assert_eq!((body(&requests[0]), body(&requests[1])), (json!({}), json!({ "discardUnsaved": true })));
+    assert_eq!(requests[2].url, "https://pim.example.com/api/coding/threads/t1/cancel");
+    assert_eq!((requests[3].url.as_str(), body(&requests[3])), ("https://pim.example.com/api/coding/destinations", json!({ "computerId": "op1" })));
+    assert_eq!(body(&requests[4])["pool"], "outpost-op1");
+}
+
+#[test]
+fn a_thread_reads_its_quota_and_the_last_turns_share_of_it() {
+    let (c, _) = client(vec![ok(json!({
+        "id": "t1", "state": "idle", "harness": "codex", "workspaceProvider": "outpost:x", "workspacePresent": true,
+        "quota": { "harness": "codex", "capturedAt": "2026-01-01T00:00:00Z", "buckets": [{ "id": "5h", "label": "5h", "usedPercent": 10, "remainingPercent": 90 }] },
+        "lastQuotaDelta": { "harness": "codex", "capturedAt": "2026-01-01T00:00:00Z", "sharedOverlap": true, "buckets": [{ "id": "5h", "usedPercent": 3, "reset": true }] }
+    }))]);
+    let thread = c.coding_thread("t1").unwrap();
+    assert_eq!(thread.quota.as_ref().unwrap().buckets[0].remaining_percent, 90.0);
+    let delta = thread.last_quota_delta.as_ref().unwrap();
+    assert!(delta.shared_overlap && delta.buckets[0].reset);
+    assert!(thread.workspace_retained());
 }

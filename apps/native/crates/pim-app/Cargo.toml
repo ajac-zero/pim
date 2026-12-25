@@ -17,6 +17,7 @@ rune = { workspace = true, features = ["tooling"] }
 rune-kit = { workspace = true }
 openui-rune = { workspace = true }
 openui-lang = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 # Form fields keep the order the document declares them in.
 serde_json = { version = "1", features = ["preserve_order"] }
 uuid = { version = "1", features = ["v4"] }

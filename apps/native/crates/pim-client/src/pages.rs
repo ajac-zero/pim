@@ -5,6 +5,8 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::vault::{HarnessQuotaDelta, HarnessQuotaSnapshot};
+
 // ---- approvals ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -357,9 +359,29 @@ pub struct CodingDetail {
     pub queue: Option<QueuePlace>,
     #[serde(default)]
     pub unread: bool,
+    /// Why the thread stopped, such as `login_required` or `workspace_retained`.
+    #[serde(default)]
+    pub state_reason: Option<String>,
+    #[serde(default)]
+    pub workspace_provider: String,
+    /// Whether the workspace's files are still there.
+    #[serde(default)]
+    pub workspace_present: bool,
+    /// The harness's subscription quota as last read, when it can be asked.
+    #[serde(default)]
+    pub quota: Option<HarnessQuotaSnapshot>,
+    /// What the last turn consumed of that quota.
+    #[serde(default)]
+    pub last_quota_delta: Option<HarnessQuotaDelta>,
 }
 
 impl CodingDetail {
+    /// Whether the workspace's files are kept and only an explicit discard deletes them (`web/src/components/coding.tsx`).
+    pub fn workspace_retained(&self) -> bool {
+        self.state_reason.as_deref() == Some("workspace_retained")
+            || (self.workspace_provider.starts_with("outpost:") && self.workspace_present && !self.is_active())
+    }
+
     /// Whether the agent is working, or about to be: what Stop applies to.
     pub fn is_active(&self) -> bool {
         matches!(self.state.as_str(), "running" | "provisioning" | "queued")
@@ -466,6 +488,8 @@ pub struct StartCoding {
     /// A Pi thread's model provider (the model's own is `model`); the others do not use it.
     pub provider: String,
     pub model: String,
+    /// The paired Outpost to run on; none lets Pim place it.
+    pub outpost: Option<String>,
 }
 
 /// The coding harnesses a thread can start on, by id and name.
@@ -587,6 +611,7 @@ mod tests {
             harness: "codex".into(),
             provider: String::new(),
             model: "default".into(),
+            outpost: None,
         };
         assert!(form("", "do it").problem().unwrap().contains("repository"));
         assert!(form("git@github.com:a/b.git", "do it").problem().unwrap().contains("https"));

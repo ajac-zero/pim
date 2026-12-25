@@ -184,7 +184,7 @@ impl Client {
         }
     }
 
-    fn call<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<&Value>) -> Result<T> {
+    pub(crate) fn call<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<&Value>) -> Result<T> {
         let response = self.send(self.request(method, path, body, &[]))?;
         serde_json::from_slice(&response.body).map_err(|e| Error::Decode(format!("{path}: {e}")))
     }
@@ -388,7 +388,8 @@ impl Client {
             threads: Vec<CodingThread>,
         }
         let path = format!("/api/coding/threads{}", if archived { "?archived=1" } else { "" });
-        Ok(self.call::<Body>(Method::Get, &path, None)?.threads)
+        // A guest is refused with 403: that is said, and does not end their session.
+        Ok(self.call::<Body>(Method::Get, &path, None).map_err(not_allowed)?.threads)
     }
 
     /// Bytes at an address on Pim (a picture's `/api/images/…`, an agent's `/api/agents/:id/icon`, or a file's content address).
@@ -681,18 +682,44 @@ impl Client {
         self.call_unit(Method::Post, &format!("/api/coding/threads/{}/seen", encode(id)), Some(&json!({})))
     }
 
+    /// Archives a thread. With `discard_unsaved` its workspace's files are deleted too.
+    pub fn archive_coding(&self, id: &str, discard_unsaved: bool) -> Result<()> {
+        let body = if discard_unsaved { json!({ "discardUnsaved": true }) } else { json!({}) };
+        self.call_unit(Method::Post, &format!("/api/coding/threads/{}/archive", encode(id)), Some(&body)).map_err(not_allowed)
+    }
+
+    /// Cancels a thread that has not started yet.
+    pub fn cancel_coding(&self, id: &str) -> Result<()> {
+        self.call_unit(Method::Post, &format!("/api/coding/threads/{}/cancel", encode(id)), Some(&json!({}))).map_err(not_allowed)
+    }
+
+    /// Makes a paired Outpost the person's own coding pool, answering its pool id.
+    pub fn register_coding_outpost(&self, computer_id: &str) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body {
+            pool_id: String,
+        }
+        let body = json!({ "computerId": computer_id });
+        Ok(self.call::<Body>(Method::Post, "/api/coding/destinations", Some(&body)).map_err(not_allowed)?.pool_id)
+    }
+
     /// Starts a thread. The form is checked first ([`StartCoding::problem`]); a form that cannot be sent is a [`Error::Config`].
     pub fn start_coding(&self, form: &StartCoding) -> Result<Created> {
         if let Some(problem) = form.problem() {
             return Err(Error::Config(problem.to_string()));
         }
-        let body = form.body(&uuid::Uuid::new_v4().to_string()).ok_or_else(|| Error::Config("Choose the model the thread runs on.".into()))?;
+        let mut body = form.body(&uuid::Uuid::new_v4().to_string()).ok_or_else(|| Error::Config("Choose the model the thread runs on.".into()))?;
+        // Amp runs in its own orbs; any other harness is pinned to the Outpost by the pool registered for it.
+        if let Some(computer) = form.outpost.as_deref().filter(|_| form.harness != "amp") {
+            body["pool"] = self.register_coding_outpost(computer)?.into();
+        }
         self.call(Method::Post, "/api/coding/threads", Some(&body)).map_err(not_allowed)
     }
 }
 
 /// A 403 on something a person does is Pim saying they may not, not that their token is bad: it is said, and the session stays.
-fn not_allowed(error: Error) -> Error {
+pub(crate) fn not_allowed(error: Error) -> Error {
     match error {
         Error::Unauthorized { status: 403 } => Error::Status { status: 403, message: "Pim says you are not allowed to do that here.".into() },
         other => other,

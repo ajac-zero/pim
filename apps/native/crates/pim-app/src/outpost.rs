@@ -128,6 +128,7 @@ impl Pim {
         let snap = engine.snapshot();
         if self.outpost.snap.as_ref().is_none_or(|old| old.generation != snap.generation) {
             self.outpost.snap = Some(snap);
+            self.publish_menubar();
             tx.instant();
         }
     }
@@ -136,6 +137,7 @@ impl Pim {
         if let Some(engine) = &self.outpost.engine {
             self.outpost.snap = Some(engine.snapshot());
         }
+        self.publish_menubar();
     }
 
     /// The one primary action of a computer that is not paired: pair it under the name in the field and connect it.

@@ -88,6 +88,8 @@ pub struct StartForm {
     pub harness: String,
     /// A Pi thread runs on one of the space's models.
     pub pi_model: Option<ModelRef>,
+    /// The paired Outpost to run on; none lets Pim place it.
+    pub outpost: Option<String>,
     pub error: Option<String>,
     pub busy: bool,
 }
@@ -102,6 +104,7 @@ impl StartForm {
             model: line(""),
             harness: "pi".into(),
             pi_model: default_model.map(|m| ModelRef { provider: m.provider.clone(), id: m.id.clone() }),
+            outpost: None,
             error: None,
             busy: false,
         }
@@ -112,7 +115,7 @@ impl StartForm {
             ("pi", Some(m)) => (m.provider.clone(), m.id.clone()),
             _ => (String::new(), self.model.text.clone()),
         };
-        StartCoding { repo: self.repo.text.clone(), task: self.task.text.clone(), harness: self.harness.clone(), provider, model }
+        StartCoding { repo: self.repo.text.clone(), task: self.task.text.clone(), harness: self.harness.clone(), provider, model, outpost: self.outpost.clone() }
     }
 }
 
@@ -128,6 +131,18 @@ pub struct CodingPage {
     pub form: Option<StartForm>,
     /// A steer or stop is on its way.
     pub acting: bool,
+    /// The action pressed once and waiting to be confirmed.
+    pub confirm: Option<ThreadAction>,
+}
+
+/// What ends a thread's part in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadAction {
+    Archive,
+    /// Delete the files of a workspace that was kept.
+    Discard,
+    /// Give up a thread that has not started.
+    Cancel,
 }
 
 impl Default for CodingPage {
@@ -144,6 +159,7 @@ impl Default for CodingPage {
             interrupt: false,
             form: None,
             acting: false,
+            confirm: None,
         }
     }
 }
@@ -487,7 +503,8 @@ impl Pim {
         page.selected = Some(id.to_string());
         self.reload_thread();
         let id = id.to_string();
-        self.run_with(move |c| c.coding_seen(&id), |_, _, _| {}, |_, _, _| {});
+        // Read again once Pim knows, so the sidebar's unread mark goes.
+        self.run_with(move |c| c.coding_seen(&id), |s, _, _| s.load_coding(), |_, _, _| {});
     }
 
     pub fn close_thread(&mut self) {
@@ -575,7 +592,40 @@ impl Pim {
         );
     }
 
+    /// Archives the open thread, discards its kept workspace or cancels it, on the second press.
+    pub fn end_thread(&mut self, action: ThreadAction) {
+        let Some(id) = self.coding_ui.selected.clone() else { return };
+        if self.coding_ui.confirm != Some(action) {
+            self.coding_ui.confirm = Some(action);
+            return;
+        }
+        if self.coding_ui.acting {
+            return;
+        }
+        self.coding_ui.confirm = None;
+        self.coding_ui.acting = true;
+        self.run_with(
+            move |c| match action {
+                ThreadAction::Archive => c.archive_coding(&id, false),
+                ThreadAction::Discard => c.archive_coding(&id, true),
+                ThreadAction::Cancel => c.cancel_coding(&id),
+            },
+            |s, _, _| {
+                s.coding_ui.acting = false;
+                s.reload_thread();
+                s.load_coding();
+            },
+            |s, e, _| {
+                s.coding_ui.acting = false;
+                s.fail(e);
+            },
+        );
+    }
+
     pub fn new_thread_form(&mut self) {
+        if self.outposts.data.is_none() {
+            self.load_outposts();
+        }
         self.coding_ui.form = Some(StartForm::new(self.default_model.as_ref()));
         self.coding_ui.selected = None;
         self.menu = None;

@@ -18,6 +18,7 @@ use crate::theme::Appearance;
 
 mod activity;
 mod codemode;
+mod coding;
 mod followup;
 mod outpost;
 mod pages;

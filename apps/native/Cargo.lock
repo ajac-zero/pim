@@ -2097,6 +2097,7 @@ dependencies = [
  "resvg",
  "rune",
  "rune-kit",
+ "serde",
  "serde_json",
  "tempfile",
  "tungstenite",

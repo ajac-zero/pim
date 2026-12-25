@@ -6,11 +6,12 @@ use pim_client::transcript::{Item, build_transcript};
 use rune::{El, col, el, row, spacer, text, text_input};
 use rune_kit::{ControlSize, Kit, Markdown, Select, SelectOption};
 
-use crate::hub::StartForm;
+use crate::hub::{StartForm, ThreadAction};
 use crate::state::{Loadable, Menu, Pim};
 use crate::theme::Tokens;
 use crate::view::chat::markdown_style;
 use crate::view::pages::{note, page, row_card};
+use crate::view::subscriptions::{delta_line, quota_bars, subscriptions};
 use crate::widgets::*;
 
 /// How many of a thread's latest lines the page draws.
@@ -23,12 +24,29 @@ pub fn coding(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.coding_ui.selected.is_some() {
         return workspace(s, t, k);
     }
-    let trailing =
-        row().gap(6.0).child(ghost("coding-refresh", "Refresh", t, |s| s.load_coding())).child(pill("coding-new", "New thread", t, |s| s.new_thread_form()));
-    let mut body = col().w_full().gap(10.0).child(note(&s.coding.error, t));
-    match &s.coding {
+    let trailing = row()
+        .gap(6.0)
+        .child(ghost("coding-refresh", "Refresh", t, |s| {
+            s.load_coding();
+            s.load_vault();
+        }))
+        .child(pill("coding-new", "New thread", t, |s| s.new_thread_form()));
+    let archived = s.coding_archived;
+    let list = if archived { &s.coding_archive } else { &s.coding };
+    let threads_header = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(meta("Threads", t.muted_foreground))
+        .child(spacer())
+        .child(filter("coding-filter-active", "Active", !archived, t, |s| s.show_archived_threads(false)))
+        .child(filter("coding-filter-archived", "Archived", archived, t, |s| s.show_archived_threads(true)));
+    let mut body = col().w_full().gap(10.0).child(subscriptions(s, t)).child(threads_header).child(note(&list.error, t));
+    match list {
         Loadable { data: None, loading: true, .. } => body = body.child(meta("Loading…", t.muted_foreground)),
-        Loadable { data: Some(list), .. } if list.is_empty() => body = body.child(meta("No coding threads yet", t.muted_foreground)),
+        Loadable { data: Some(list), .. } if list.is_empty() => {
+            body = body.child(meta(if archived { "No archived threads" } else { "No coding threads yet" }, t.muted_foreground))
+        }
         Loadable { data: Some(list), .. } => {
             for thread in list {
                 body = body.child(thread_row(thread, t));
@@ -39,8 +57,24 @@ pub fn coding(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     page(s, t, "Coding", Some(trailing), body)
 }
 
+fn filter(key: &str, label: &str, on: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
+    row()
+        .key(key.to_string())
+        .h(26.0)
+        .px(10.0)
+        .radius(13.0)
+        .center()
+        .role("button")
+        .label(label.to_string())
+        .checked(on)
+        .focusable(true)
+        .fill(if on { t.secondary } else { rune::Color::TRANSPARENT })
+        .hover_fill(t.secondary)
+        .child(text(label.to_string()).font(font(META, 500.0)).color(if on { t.foreground } else { t.muted_foreground }))
+        .on_press(on_press)
+}
+
 fn thread_row(c: &CodingThread, t: &Tokens) -> El {
-    let working = matches!(c.state.as_str(), "running" | "starting" | "queued" | "provisioning");
     let id = c.id.clone();
     row_card(t)
         .key(format!("thread-{}", c.id))
@@ -50,9 +84,9 @@ fn thread_row(c: &CodingThread, t: &Tokens) -> El {
         .hover_fill(t.secondary)
         .child(dot(
             8.0,
-            if c.unread {
+            if c.has_unread() {
                 t.link
-            } else if working {
+            } else if c.is_working() {
                 t.success
             } else {
                 t.muted_foreground
@@ -158,10 +192,35 @@ fn summary(s: &Pim, d: &CodingDetail, t: &Tokens) -> El {
         let budget = d.budget_usd.map(|b| format!(" of ${b:.2}")).unwrap_or_default();
         card = card.child(meta(&format!("Spent ${spent:.2}{budget}"), t.muted_foreground));
     }
-    if d.is_active() {
-        card = card.child(row().child(pill("coding-stop", if s.coding_ui.acting { "Stopping…" } else { "Stop" }, t, |s| s.interrupt_thread())));
+    if let Some(quota) = d.quota.as_ref().filter(|q| !q.buckets.is_empty()) {
+        card = card.child(quota_bars(s, "thread", quota, t));
     }
-    card
+    if let Some(line) = d.last_quota_delta.as_ref().and_then(|delta| delta_line(delta, d.quota.as_ref())) {
+        card = card.child(meta(&line, t.muted_foreground).wrap().key("coding-quota-delta"));
+    }
+    card.child(controls(s, d, t))
+}
+
+/// Stop, cancel, archive and discard, each where the thread's state allows it. The last three ask first.
+fn controls(s: &Pim, d: &CodingDetail, t: &Tokens) -> El {
+    let mut out = row().gap(8.0).center_y();
+    if d.is_active() {
+        out = out.child(pill("coding-stop", if s.coding_ui.acting { "Stopping…" } else { "Stop" }, t, |s| s.interrupt_thread()));
+    }
+    let ask = |key: &str, label: &str, sure: &str, action: ThreadAction, row_: El| {
+        let pressed = s.coding_ui.confirm == Some(action);
+        row_.child(pill(key, if pressed { sure } else { label }, t, move |s| s.end_thread(action)))
+    };
+    if d.state == "queued" {
+        out = ask("coding-cancel", "Cancel", "Really cancel?", ThreadAction::Cancel, out);
+    }
+    if d.state != "archived" {
+        out = ask("coding-archive", "Archive", "Really archive?", ThreadAction::Archive, out);
+    }
+    if d.workspace_retained() {
+        out = ask("coding-discard", "Discard workspace", "Delete its files?", ThreadAction::Discard, out);
+    }
+    out
 }
 
 fn section(key: &str, title: &str, t: &Tokens, rows: Vec<El>) -> El {
@@ -394,6 +453,30 @@ fn start_form(s: &Pim, form: &StartForm, t: &Tokens, k: &Kit, layer: &mut Vec<El
             |s| &mut s.coding_ui.form.as_mut().expect("the form is open").model,
         ))
     };
+    // Amp runs in its own orbs, so it has no destination to choose.
+    let destination: El = if form.harness == "amp" {
+        el().size(0.0, 0.0)
+    } else {
+        let mut options = vec![SelectOption::new("auto".to_string(), "Auto / Cloud".to_string())];
+        options.extend(s.outposts.data.iter().flatten().map(|o| {
+            SelectOption::new(o.id.clone(), if o.online { o.name.clone() } else { format!("{} (offline)", o.name) })
+        }));
+        let select = Select::options("coding-destination", options)
+            .current(Some(form.outpost.as_deref().unwrap_or("auto")))
+            .open(s.menu == Some(Menu::CodingDestination))
+            .control_size(ControlSize::Large)
+            .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::CodingDestination))
+            .on_close(|s: &mut Pim| s.menu = None)
+            .on_choose(|s: &mut Pim, id: &str, _| {
+                if let Some(form) = s.coding_ui.form.as_mut() {
+                    form.outpost = (id != "auto").then(|| id.to_string());
+                }
+                s.menu = None;
+            })
+            .build(k, layer)
+            .label("Destination");
+        col().w_full().gap(6.0).child(meta("Destination", t.muted_foreground)).child(row().child(select))
+    };
     let mut card = col()
         .key("coding-form")
         .w_full()
@@ -401,6 +484,7 @@ fn start_form(s: &Pim, form: &StartForm, t: &Tokens, k: &Kit, layer: &mut Vec<El
         .child(field("Repository", repo, t))
         .child(col().w_full().gap(6.0).child(meta("Harness", t.muted_foreground)).child(row().child(harness)))
         .child(col().w_full().gap(6.0).child(meta("Model", t.muted_foreground)).child(model))
+        .child(destination)
         .child(
             col()
                 .w_full()

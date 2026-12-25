@@ -19,6 +19,9 @@ use pim_client::{Client, Engine, Error, Event};
 use rune::{AppHandle, NativeView, TextEdit, Tx};
 
 use crate::hub::{AgentsPage, CodingPage, FilesUi, MemoryPage, TriggersPage};
+use crate::menubar::MenuBarSink;
+use crate::vault::VaultUi;
+use pim_client::vault::VaultSummary;
 use crate::images::ImageCache;
 use crate::notify::Notifier;
 use crate::outpost::OutpostPanel;
@@ -74,9 +77,10 @@ pub enum Menu {
     Model,
     Thinking,
     Agent,
-    /// The harness a new coding thread runs on, and the model of a Pi thread.
+    /// The harness a new coding thread runs on, the model of a Pi thread, and where it runs.
     Harness,
     CodingModel,
+    CodingDestination,
     /// The model of the agent being edited.
     AgentModel,
 }
@@ -310,6 +314,23 @@ pub struct Pim {
     /// This computer as an Outpost: its engine and the last picture of it.
     pub outpost: OutpostPanel,
     pub coding: Loadable<Vec<CodingThread>>,
+    /// A read of the thread list is out, and whether something changed since it was asked.
+    pub coding_in_flight: bool,
+    pub coding_again: bool,
+    /// Whether the Coding page lists archived threads, and those threads.
+    pub coding_archived: bool,
+    pub coding_archive: Loadable<Vec<CodingThread>>,
+    /// Who is signed in to each coding harness, with their subscription quota.
+    pub vault: Loadable<VaultSummary>,
+    pub vault_ui: VaultUi,
+    pub vault_fetched_ms: Option<i64>,
+    pub vault_generation: u64,
+    pub sign_in_generation: u64,
+    /// How long between looks at a sign-in that finishes by itself.
+    pub sign_in_poll: std::time::Duration,
+    /// The menu bar's popover, where there is one, and what it was last told.
+    pub menubar: Option<MenuBarSink>,
+    pub menubar_last: String,
     pub ui: UiHost,
     /// A line shown over the window for a moment: what failed, or what was copied.
     pub notice: Option<String>,
@@ -444,6 +465,18 @@ impl Pim {
             outposts: Loadable::default(),
             outpost: OutpostPanel::new(),
             coding: Loadable::default(),
+            coding_in_flight: false,
+            coding_again: false,
+            coding_archived: false,
+            coding_archive: Loadable::default(),
+            vault: Loadable::default(),
+            vault_ui: VaultUi::default(),
+            vault_fetched_ms: None,
+            vault_generation: 0,
+            sign_in_generation: 0,
+            sign_in_poll: std::time::Duration::from_secs(3),
+            menubar: None,
+            menubar_last: String::new(),
             ui: UiHost::new(),
             notice: None,
             notice_age: 0.0,
@@ -612,6 +645,8 @@ impl Pim {
         self.load_notifications();
         self.load_mcp_servers();
         self.load_apps();
+        self.load_coding();
+        self.load_vault();
         if let Some(kind) = self.launch_tab.take() {
             self.open_tab_kind(kind);
         }
@@ -822,6 +857,8 @@ impl Pim {
         self.auth = AuthForm::new(self.prefs.server.as_deref().unwrap_or(""));
         self.auth.error = reason;
         self.phase = Phase::SignedOut;
+        self.clear_vault();
+        self.publish_menubar();
     }
 
     /// Takes what Live and the loads told since the last frame.
@@ -832,9 +869,14 @@ impl Pim {
             match event {
                 Event::Status(s) => self.status = s,
                 Event::Connection(up) => {
+                    let reconnected = up && !self.socket_up;
                     self.socket_up = up;
                     if up {
                         self.rewatch_files();
+                    }
+                    // Coding notices sent while the socket was down are gone.
+                    if reconnected {
+                        self.load_coding();
                     }
                 }
                 Event::Sidebar(s) => {
@@ -875,9 +917,10 @@ impl Pim {
 
     /// Handles one LiveSocket notice (used both by [`Pim::drain`] and directly in tests).
     pub fn handle_notice(&mut self, kind: &str, data: &serde_json::Value, tx: &mut Tx) {
-        if kind == "coding" && self.active_page() == Some(PageKind::Coding) {
+        if kind == "coding" || kind == "coding.summary" {
+            // The sidebar and the menu bar show threads wherever the person is.
             self.load_coding();
-            if self.coding_ui.selected.is_some() {
+            if self.active_page() == Some(PageKind::Coding) && self.coding_ui.selected.is_some() {
                 self.reload_thread();
             }
         }
@@ -1040,7 +1083,11 @@ impl Pim {
                         }
                     }
                     PageKind::Apps => self.load_apps(),
-            PageKind::Coding => self.load_coding(),
+            PageKind::Coding => {
+                        self.load_coding();
+                        self.load_vault();
+                        self.load_outposts();
+                    }
                     PageKind::Files => self.load_files(),
                     PageKind::Settings => {}
                 }
@@ -2358,7 +2405,7 @@ impl Pim {
         self.canvas.file.as_ref().is_some_and(|f| f.loading)
             || self.apps_entries.loading
             || self.canvas.entries.loading
-            || self.coding.loading
+            || (self.coding.loading && self.coding.data.is_none())
             || self.outposts.loading
             || self.approvals.loading
             || self.triggers.list.loading
@@ -2381,20 +2428,58 @@ impl Pim {
         self.open_canvas_tab(path);
     }
 
+    /// Reads the thread list. Notices come in bursts and a read is costly for Pim, so only one is out at a time.
     pub fn load_coding(&mut self) {
+        if self.conn.is_none() || self.handle.is_none() {
+            return;
+        }
+        if self.coding_in_flight {
+            self.coding_again = true;
+            return;
+        }
+        self.coding_in_flight = true;
         self.coding.loading = true;
         self.run_with(
             |c| c.coding_threads(false),
-            |s, list, _| s.coding = Loadable { data: Some(list), loading: false, error: None },
+            |s, list, _| {
+                s.coding = Loadable { data: Some(list), loading: false, error: None };
+                s.coding_read();
+            },
             |s, e, _| {
                 s.coding.loading = false;
                 if e.is_unauthorized() {
                     s.fail(e);
                 } else {
                     s.coding.error = Some(e.message());
+                    s.coding_read();
                 }
             },
         );
+        if self.coding_archived {
+            self.load_coding_archive();
+        }
+    }
+
+    fn coding_read(&mut self) {
+        self.coding_in_flight = false;
+        if std::mem::take(&mut self.coding_again) {
+            self.load_coding();
+        }
+        self.publish_menubar();
+    }
+
+    pub fn load_coding_archive(&mut self) {
+        self.load_into(
+            |s| &mut s.coding_archive,
+            |c| Ok(c.coding_threads(true)?.into_iter().filter(|t| t.state == "archived").collect()),
+        );
+    }
+
+    pub fn show_archived_threads(&mut self, archived: bool) {
+        self.coding_archived = archived;
+        if archived {
+            self.load_coding_archive();
+        }
     }
 
     // ---- Customize (Global + Per-Agent) ----

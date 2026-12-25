@@ -77,6 +77,7 @@ pub enum LucideIcon {
     PinOff,
     Download,
     Trash2,
+    CornerDownRight,
     MoreHorizontal,
     Loader2,
     Check,
@@ -132,6 +133,7 @@ impl LucideIcon {
         LucideIcon::PinOff,
         LucideIcon::Download,
         LucideIcon::Trash2,
+        LucideIcon::CornerDownRight,
         LucideIcon::MoreHorizontal,
         LucideIcon::Loader2,
         LucideIcon::Check,
@@ -226,6 +228,7 @@ impl LucideIcon {
             LucideIcon::Trash2 => {
                 r#"<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#
             }
+            LucideIcon::CornerDownRight => r#"<polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>"#,
             LucideIcon::MoreHorizontal => r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#,
             LucideIcon::Loader2 => r#"<path d="M21 12a9 9 0 1 1-6.219-8.56"/>"#,
             LucideIcon::Check => r#"<path d="M20 6 9 17l-5-5"/>"#,

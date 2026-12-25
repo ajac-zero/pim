@@ -134,7 +134,7 @@ everything else works. `terminal` and `apps` are `unsupported` on every platform
 | Memory | The memories, by scope, with a search that asks Pim once typing pauses. The search is sent as the text typed, not as a pattern. |
 | Notifications | What Pim told you, with an unread count in the sidebar, **Mark read** and **Mark all read**; a press opens the chat. |
 | Outpost | This computer as an Outpost (below), and your other computers. |
-| Coding | The threads; open one for its state, branch and pull request, what it changed (files, lines added and removed), its checks and what it said; steer it (optionally interrupting first), stop it, or start a new one (repository, harness, model, task). |
+| Coding | **Subscriptions & Harnesses**: each harness's connection, a bar per subscription quota window, Refresh, Connect (subscription sign-in or API key) and Disconnect. Then the threads, active or archived; open one for its state, quota and what the last turn used, branch and pull request, changes, checks and conversation; steer, stop, cancel, archive or discard its kept workspace; or start a new one (repository, harness, model, task, and Auto/Cloud or an Outpost). The sidebar has a Coding tile and lists each chat's threads under it. |
 | Files | Browse, search by name, make a file or a folder, delete (asked first); a picture (PNG, JPEG, WebP, GIF) is drawn, other files open as text. Pim keeps files, not folders, so a new folder holds an empty `.keep` file, which the lists hide. |
 | Settings | Theme, **Keep Outpost running when window closes**, **Desktop notifications**, the account and the shortcuts. |
 
@@ -154,6 +154,10 @@ nothing waits for it.
 
 `scripts/build-macos-app.sh` makes `Pim.icns` from `assets/pim-icon.png` with `sips` and `iconutil` and names it in `Info.plist`; on a machine without them
 it says so and builds the bundle without an icon.
+
+### The menu bar
+
+The app (not a headless run or a detached window) puts Pim's mark in the menu bar. Its popover shows the Outpost's state, the quota bars of every connected harness, the threads that are working or waiting for you, and Open Pim, Coding and Quit Pim. The vault is read at sign-in, when the popover opens if the reading is over a minute old, and every five minutes. The icon lasts as long as the app does: where closing the window quits Pim (see above), it goes too. `macos_menubar.m` draws what `menubar.rs` sends it.
 
 ## Not yet
 

@@ -8,6 +8,7 @@ mod icons;
 mod images;
 mod keys;
 mod math;
+mod menubar;
 mod notify;
 mod webview;
 mod outpost;
@@ -22,6 +23,7 @@ mod tabs;
 mod theme;
 mod tree;
 mod ui_host;
+mod vault;
 mod view;
 mod widgets;
 
@@ -94,6 +96,10 @@ fn main() {
                 }
             }));
             pim.launch_at_login = background::is_installed();
+            // A detached window is another process: only the main one puts an icon in the menu bar.
+            if let Some(handle) = pim.handle.clone().filter(|_| pim.launch_tab.is_none()) {
+                menubar::install(&mut pim, handle);
+            }
         }
         // A headless run never starts an Outpost: it must not connect, touch the Keychain or run anything.
         pim.outpost.enabled = !headless;

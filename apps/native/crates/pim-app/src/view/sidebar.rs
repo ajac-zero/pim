@@ -1,8 +1,9 @@
 //! Arc-inspired left sidebar: traffic-light bar with collapse & unread bell, ⌘K search pill,
-//! single-row icon Favorites bar (Files, Coding, Schedule, Computers), Pinned chats (hidden when empty),
+//! single-row icon Favorites bar (Files, Coding, Apps, Schedule, Computers), Pinned chats (hidden when empty),
 //! + New Chat, age-grouped chat list with per-chat pin buttons, and collapsed User/Account + Settings footer.
 
-use pim_client::model::Session;
+use pim_client::model::{CodingThread, Session};
+use pim_client::vault::harness_name;
 use rune::{Color, El, ScrollSpec, col, el, row, text};
 
 use crate::state::{Pim, Popover};
@@ -231,6 +232,9 @@ fn favorites_row(s: &Pim, t: &Tokens) -> El {
         .w_full()
         .gap(6.0)
         .child(fav_tile("hd-files", LucideIcon::Folder, "Files", page == Some(PageKind::Files), None, t, |s| s.open_page(PageKind::Files)))
+        .child(fav_tile("hd-coding", LucideIcon::Code2, "Coding", page == Some(PageKind::Coding), coding_dot(s, t), t, |s| {
+            s.open_page(PageKind::Coding)
+        }))
         .child(fav_tile("hd-apps", LucideIcon::LayoutGrid, "Apps", page == Some(PageKind::Apps), None, t, |s| s.open_page(PageKind::Apps)))
         .child(fav_tile("hd-schedule", LucideIcon::Clock, "Schedule", page == Some(PageKind::Triggers), None, t, |s| s.open_page(PageKind::Triggers)))
         .child(fav_tile(
@@ -242,6 +246,62 @@ fn favorites_row(s: &Pim, t: &Tokens) -> El {
             t,
             |s| s.toggle_popover(Popover::Outposts),
         ))
+}
+
+/// Lit while a coding thread works, or has output nobody has seen.
+fn coding_dot(s: &Pim, t: &Tokens) -> Option<Color> {
+    let threads = s.coding.data.as_deref().unwrap_or_default();
+    if threads.iter().any(CodingThread::is_working) {
+        Some(t.success)
+    } else {
+        threads.iter().any(|c| c.state != "archived" && c.has_unread()).then_some(t.link)
+    }
+}
+
+/// The coding threads started from a chat, oldest first.
+fn subthreads<'a>(s: &'a Pim, chat: &str) -> Vec<&'a CodingThread> {
+    let mut threads: Vec<&CodingThread> =
+        s.coding.data.iter().flatten().filter(|c| c.state != "archived" && c.chat.as_deref() == Some(chat)).collect();
+    threads.sort_by_key(|c| c.created_at);
+    threads
+}
+
+/// A coding thread under the chat it was started from: a corner mark, its status, its task and its harness.
+fn subthread_row(s: &Pim, c: &CodingThread, t: &Tokens) -> El {
+    let id = c.id.clone();
+    let title = c.title();
+    let active = s.active_page() == Some(PageKind::Coding) && s.coding_ui.selected.as_deref() == Some(c.id.as_str());
+    let harness = harness_name(c.harness.as_deref().unwrap_or("pi")).to_string();
+    let status = match c.state.as_str() {
+        "waiting_input" => Some(t.warning),
+        "failed" => Some(t.destructive),
+        _ if c.is_working() => Some(t.success),
+        _ => c.has_unread().then_some(t.link),
+    };
+    let mut r = row()
+        .key(format!("sb-coding-{}", c.id))
+        .w_full()
+        .h(28.0)
+        .pl(18.0)
+        .pr(8.0)
+        .gap(6.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center_y()
+        .role("button")
+        .label(title.clone())
+        .help(format!("{harness}: {title}"))
+        .checked(active)
+        .focusable(true)
+        .fill(if active { t.frame_active } else { Color::TRANSPARENT })
+        .hover_fill(if active { t.frame_active } else { t.frame_tile_hover })
+        .child(icon_el(LucideIcon::CornerDownRight, 12.0, t.muted_foreground.alpha(0.7)))
+        .child(text(title).font(font(12.0, 400.0)).color(t.foreground.alpha(0.8)).truncate().shrink().grow(1.0))
+        .child(text(harness).font(font(10.0, 500.0)).color(t.muted_foreground));
+    if let Some(color) = status {
+        r = r.child(dot(6.0, color).key(format!("sb-coding-dot-{}", c.id)));
+    }
+    r.on_press(move |s: &mut Pim| s.open_coding_thread(&id))
 }
 
 fn fav_tile(
@@ -272,7 +332,7 @@ fn fav_tile(
         .child(icon_el(icon, 15.5, if active { t.foreground } else { t.muted_foreground }));
 
     if let Some(c) = status_dot {
-        tile = tile.child(el().absolute(39.0, 6.0).size(6.0, 6.0).radius(3.0).fill(c));
+        tile = tile.child(el().absolute(29.0, 5.0).size(6.0, 6.0).radius(3.0).fill(c));
     }
 
     tile.on_press(on_press)
@@ -307,6 +367,9 @@ fn pinned_chats_section(s: &Pim, t: &Tokens) -> Option<El> {
     for sess in pinned {
         let is_active = active_chat == Some(sess.id.as_str());
         section = section.child(chat_row(s, sess, is_active, true, t));
+        for thread in subthreads(s, &sess.id) {
+            section = section.child(subthread_row(s, thread, t));
+        }
     }
     Some(section)
 }
@@ -378,6 +441,9 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
         for sess in group {
             let is_active = active_chat.as_deref() == Some(sess.id.as_str());
             sec = sec.child(chat_row(s, sess, is_active, false, t));
+            for thread in subthreads(s, &sess.id) {
+                sec = sec.child(subthread_row(s, thread, t));
+            }
         }
         list = list.child(sec);
     }

@@ -626,9 +626,44 @@ pub struct CodingThread {
     pub created_at: Option<i64>,
     #[serde(default)]
     pub updated_at: Option<i64>,
+    /// The chat it was started from, which the sidebar shows it under.
+    #[serde(default)]
+    pub chat: Option<String>,
+    /// When its latest turn ended: `Some(None)` before the first, `None` where the server says nothing of turns.
+    #[serde(default, deserialize_with = "said")]
+    pub last_turn_ended_at: Option<Option<i64>>,
+    #[serde(default)]
+    pub last_seen_at: Option<i64>,
+}
+
+/// A field that was sent, even as `null`.
+fn said<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 impl CodingThread {
+    /// Whether the agent is working, or about to be.
+    pub fn is_working(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "starting" | "queued" | "provisioning")
+    }
+
+    /// Whether there is output the person has not seen: a turn that ended after they last looked, as the web app
+    /// reads it, or Pim's own `unread` where it says nothing of turns.
+    pub fn has_unread(&self) -> bool {
+        match self.last_turn_ended_at {
+            Some(ended) => ended.is_some_and(|ended| ended > self.last_seen_at.unwrap_or(0)),
+            None => self.unread,
+        }
+    }
+
+    /// The first line of the task, or the repository when there is none.
+    pub fn title(&self) -> String {
+        match self.task.trim().lines().next() {
+            Some(line) if !line.is_empty() => line.to_string(),
+            _ => self.repo_name(),
+        }
+    }
+
     /// The repository's name for a row: `repo` is a URL string in the list, an object in a thread's page.
     pub fn repo_name(&self) -> String {
         let url = match &self.repo {

@@ -12,6 +12,7 @@ mod palette;
 pub mod pip;
 mod popovers;
 pub mod sidebar;
+pub mod subscriptions;
 pub mod tab_bar;
 
 use rune::{Color, Cx, El, ScrollSpec, SurfaceFit, col, el, row, text};

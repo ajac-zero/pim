@@ -335,7 +335,7 @@ pub fn outpost_snapshot(link: pim_outpost::LinkState, paused: bool, tasks: bool,
 
 pub fn threads() -> Vec<CodingThread> {
     serde_json::from_value(json!([
-        { "id": "t1", "repo": "https://github.com/ajac-zero/pim.git", "branch": "pim/fix-login", "task": "Fix the login redirect loop", "state": "running", "harness": "amp", "unread": true, "spentUsd": 0.42, "createdAt": 1, "updatedAt": 2 },
+        { "id": "t1", "repo": "https://github.com/ajac-zero/pim.git", "branch": "pim/fix-login", "task": "Fix the login redirect loop", "state": "running", "harness": "amp", "unread": true, "chat": "c3", "spentUsd": 0.42, "createdAt": 1, "updatedAt": 2 },
         { "id": "t2", "repo": "https://github.com/ajac-zero/site.git", "branch": "", "task": "Update the pricing page", "state": "done", "harness": "claude", "unread": false, "createdAt": 1, "updatedAt": 2 }
     ]))
     .unwrap()
@@ -374,6 +374,18 @@ pub fn memories() -> Vec<MemoryEntry> {
         { "id": 5, "date": "2026-12-02", "text": "Prefers window seats on flights and travels light.", "scope": "trips" }
     ]))
     .unwrap()
+}
+
+pub fn vault() -> pim_client::vault::VaultSummary {
+    let window = |id: &str, label: &str, left: i64| json!({ "id": id, "label": label, "usedPercent": 100 - left, "remainingPercent": left, "resetsAt": "2030-01-01T00:00:00Z" });
+    let status = |harness: &str, connected: bool| json!({ "harness": harness, "connected": connected });
+    serde_json::from_value(json!({ "harnesses": [
+        status("claude-code", true),
+        { "harness": "codex", "connected": true, "quota": { "harness": "codex", "plan": "plus", "buckets": [window("5h", "5h", 72), window("weekly", "Weekly", 18)], "resetCredits": [{ "title": "Reset" }] } },
+        { "harness": "antigravity", "connected": true, "quota": { "harness": "antigravity", "buckets": [window("g", "Gemini · Weekly", 6)] } },
+        status("muse", false), status("mistral-vibe", false), status("amp", false)
+    ] }))
+    .expect("the scene's vault")
 }
 
 pub fn coding_thread(s: &mut Pim) {
@@ -530,6 +542,7 @@ pub const SCENES: &[Scene] = &[
         signed_in(s);
         s.tabs.open_page(PageKind::Coding);
         s.coding = Loadable { data: Some(threads()), loading: false, error: None };
+        s.vault = Loadable { data: Some(vault()), loading: false, error: None };
     }),
     ("settings", |s| {
         signed_in(s);

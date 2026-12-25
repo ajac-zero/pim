@@ -337,6 +337,9 @@ pub struct Pim {
     /// Frames since the notice appeared, so it goes away by itself.
     pub notice_age: f64,
     pub clock: f64,
+    /// Set by the mascot compositor while only slow-moving mascots are on screen, and when they were last redrawn.
+    pub mascots_calm: bool,
+    pub mascots_drawn_at: f64,
     /// A fixed time for snapshots; the clock otherwise.
     pub now_ms: Option<i64>,
     /// A link a card asked to open, taken by the next frame (which has the `Tx` to open it with).
@@ -481,6 +484,8 @@ impl Pim {
             notice: None,
             notice_age: 0.0,
             clock: 0.0,
+            mascots_calm: false,
+            mascots_drawn_at: 0.0,
             now_ms: None,
             pending_open: None,
             confirm_sign_out: false,

@@ -7,6 +7,7 @@ use rune::{El, col, el, row, spacer, text, text_input};
 use rune_kit::{ControlSize, Kit, Markdown, Select, SelectOption};
 
 use crate::hub::{StartForm, ThreadAction};
+use crate::mascot::{is_claude_code, mascot_el};
 use crate::state::{Loadable, Menu, Pim};
 use crate::theme::Tokens;
 use crate::view::chat::markdown_style;
@@ -76,34 +77,44 @@ fn filter(key: &str, label: &str, on: bool, t: &Tokens, on_press: impl Fn(&mut P
 
 fn thread_row(c: &CodingThread, t: &Tokens) -> El {
     let id = c.id.clone();
-    row_card(t)
+    let claude = is_claude_code(c.harness.as_deref());
+    let mut row = row_card(t)
         .key(format!("thread-{}", c.id))
         .role("button")
         .label(c.task.clone())
         .focusable(true)
         .hover_fill(t.secondary)
-        .child(dot(
-            8.0,
-            if c.has_unread() {
-                t.link
-            } else if c.is_working() {
-                t.success
-            } else {
-                t.muted_foreground
-            },
-        ))
+        .child(if claude {
+            mascot_el(&c.id, &c.state, 34.0)
+        } else {
+            dot(
+                8.0,
+                if c.has_unread() {
+                    t.link
+                } else if c.is_working() {
+                    t.success
+                } else {
+                    t.muted_foreground
+                },
+            )
+        })
         .child(
             col().grow(1.0).min_w(0.0).gap(2.0).child(text(c.task.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink()).child(
                 meta(&format!("{} · {} · {}", c.repo_name(), if c.branch.is_empty() { "no branch" } else { &c.branch }, c.state), t.muted_foreground)
                     .truncate()
                     .shrink(),
             ),
-        )
-        .child(match &c.harness {
-            Some(h) => tag(h, t),
-            None => el().size(0.0, 0.0),
-        })
-        .on_press(move |s: &mut Pim| s.open_thread(&id))
+        );
+    if claude {
+        // The mascot shows what the thread is doing, not whether it has been read.
+        row = row.help(format!("Claude Code: {}", c.title()));
+        if c.has_unread() {
+            row = row.child(dot(8.0, t.link).key(format!("thread-unread-{}", c.id)));
+        }
+    } else if let Some(h) = &c.harness {
+        row = row.child(tag(h, t));
+    }
+    row.on_press(move |s: &mut Pim| s.open_thread(&id))
 }
 
 fn workspace(s: &Pim, t: &Tokens, k: &Kit) -> El {
@@ -139,20 +150,26 @@ fn summary(s: &Pim, d: &CodingDetail, t: &Tokens) -> El {
         _ => t.muted_foreground,
     };
     let mut card = col().key("coding-summary").w_full().px(16.0).py(14.0).gap(8.0).radius(12.0).border(1.0, t.border);
-    card = card.child(text(d.task.clone()).font(font(BODY, 500.0)).color(t.foreground).wrap().selectable(true));
+    let claude = is_claude_code(d.harness.as_deref());
+    let task = text(d.task.clone()).font(font(BODY, 500.0)).color(t.foreground).wrap().selectable(true);
     let mut line = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .child(dot(8.0, state_color))
         .child(text(d.state_label().to_string()).key("coding-state").font(font(META, 500.0)).color(state_color));
-    if let Some(h) = &d.harness {
+    if let Some(h) = d.harness.as_ref().filter(|_| !claude) {
         line = line.child(tag(h, t));
     }
     if let Some(q) = &d.queue {
         line = line.child(meta(&format!("Place {} in the queue", q.position), t.muted_foreground));
     }
-    card = card.child(line);
+    card = if claude {
+        let hero = mascot_el(&d.id, &d.state, 52.0).help("Claude Code");
+        card.child(row().w_full().gap(12.0).center_y().child(hero).child(col().grow(1.0).min_w(0.0).gap(6.0).child(task).child(line)))
+    } else {
+        card.child(task).child(line)
+    };
     card = card.child(
         meta(&format!("{} · {}", d.repo_name(), if d.repo.branch.is_empty() { "no branch yet" } else { &d.repo.branch }), t.muted_foreground)
             .key("coding-branch"),

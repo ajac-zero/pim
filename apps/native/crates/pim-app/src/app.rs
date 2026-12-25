@@ -3,7 +3,7 @@
 use rune::{AppSpec, Tx};
 
 use crate::state::Pim;
-use crate::{keys, scenes, view};
+use crate::{keys, mascot, scenes, view};
 
 pub fn spec() -> AppSpec<Pim> {
     AppSpec::<Pim> {
@@ -30,6 +30,10 @@ pub fn poll(s: &mut Pim, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= s.tick_pages(now, tx);
+    if let Some((due, wait)) = mascot::pace(s, now) {
+        changed |= due;
+        tx.wake_after(wait);
+    }
     s.request_images();
     let before = s.notice.clone();
     changed |= s.act_on_ui(tx);

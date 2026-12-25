@@ -6,6 +6,7 @@ use pim_client::model::{CodingThread, Session};
 use pim_client::vault::harness_name;
 use rune::{Color, El, ScrollSpec, col, el, row, text};
 
+use crate::mascot::{is_claude_code, mascot_el};
 use crate::state::{Pim, Popover};
 use crate::tabs::{PageKind, TabKind};
 use crate::theme::Tokens;
@@ -266,7 +267,8 @@ fn subthreads<'a>(s: &'a Pim, chat: &str) -> Vec<&'a CodingThread> {
     threads
 }
 
-/// A coding thread under the chat it was started from: a corner mark, its status, its task and its harness.
+/// A coding thread under the chat it was started from: a corner mark, its status, its task and its harness, which is
+/// the mascot for Claude Code.
 fn subthread_row(s: &Pim, c: &CodingThread, t: &Tokens) -> El {
     let id = c.id.clone();
     let title = c.title();
@@ -297,7 +299,11 @@ fn subthread_row(s: &Pim, c: &CodingThread, t: &Tokens) -> El {
         .hover_fill(if active { t.frame_active } else { t.frame_tile_hover })
         .child(icon_el(LucideIcon::CornerDownRight, 12.0, t.muted_foreground.alpha(0.7)))
         .child(text(title).font(font(12.0, 400.0)).color(t.foreground.alpha(0.8)).truncate().shrink().grow(1.0))
-        .child(text(harness).font(font(10.0, 500.0)).color(t.muted_foreground));
+        .child(if is_claude_code(c.harness.as_deref()) {
+            mascot_el(&c.id, &c.state, 22.0)
+        } else {
+            text(harness).font(font(10.0, 500.0)).color(t.muted_foreground)
+        });
     if let Some(color) = status {
         r = r.child(dot(6.0, color).key(format!("sb-coding-dot-{}", c.id)));
     }

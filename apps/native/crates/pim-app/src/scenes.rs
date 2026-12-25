@@ -336,7 +336,7 @@ pub fn outpost_snapshot(link: pim_outpost::LinkState, paused: bool, tasks: bool,
 pub fn threads() -> Vec<CodingThread> {
     serde_json::from_value(json!([
         { "id": "t1", "repo": "https://github.com/ajac-zero/pim.git", "branch": "pim/fix-login", "task": "Fix the login redirect loop", "state": "running", "harness": "amp", "unread": true, "chat": "c3", "spentUsd": 0.42, "createdAt": 1, "updatedAt": 2 },
-        { "id": "t2", "repo": "https://github.com/ajac-zero/site.git", "branch": "", "task": "Update the pricing page", "state": "done", "harness": "claude", "unread": false, "createdAt": 1, "updatedAt": 2 }
+        { "id": "t2", "repo": "https://github.com/ajac-zero/site.git", "branch": "", "task": "Update the pricing page", "state": "done", "harness": "claude-code", "unread": false, "createdAt": 1, "updatedAt": 2 }
     ]))
     .unwrap()
 }
@@ -409,6 +409,36 @@ pub fn coding_thread(s: &mut Pim) {
             { "id": "1", "role": "user", "parts": [{ "type": "text", "text": "Fix the redirect loop after sign-in." }], "timestamp": 1 },
             { "id": "2", "role": "assistant", "parts": [{ "type": "text", "text": "The loop comes from the **session middleware**: it redirects before the cookie is set." }], "timestamp": 2 }
         ]))
+        .unwrap(),
+    );
+}
+
+/// A Claude Code thread in each state a mascot shows, under the chats they were started from.
+pub fn mascot_threads() -> Vec<CodingThread> {
+    let thread = |id: &str, chat: &str, task: &str, state: &str| json!({ "id": id, "repo": "https://github.com/ajac-zero/pim.git", "branch": "pim/mascot", "task": task, "state": state, "harness": "claude-code", "unread": false, "chat": chat, "createdAt": 1, "updatedAt": 2 });
+    serde_json::from_value(json!([
+        thread("m1", "c1", "Migrate the sessions table", "running"),
+        thread("m2", "c1", "Choose a date library", "waiting_input"),
+        thread("m3", "c2", "Tidy the release notes", "idle"),
+        thread("m4", "c3", "Upgrade the test runner", "failed"),
+        { "id": "m5", "repo": "https://github.com/ajac-zero/site.git", "branch": "", "task": "Another harness keeps its name", "state": "running", "harness": "codex", "chat": "c2", "createdAt": 1, "updatedAt": 2 }
+    ]))
+    .unwrap()
+}
+
+pub fn coding_mascots(s: &mut Pim) {
+    signed_in(s);
+    s.tabs.open_page(PageKind::Coding);
+    s.coding = crate::hub::loaded(mascot_threads());
+}
+
+/// The workspace of one of [`mascot_threads`], in `state`.
+pub fn coding_mascot_thread(s: &mut Pim, state: &str) {
+    coding_mascots(s);
+    s.coding_ui.selected = Some("m1".into());
+    s.coding_ui.detail = crate::hub::loaded(
+        serde_json::from_value(json!({ "id": "m1", "task": "Migrate the sessions table", "state": state, "harness": "claude-code",
+            "repo": { "url": "https://github.com/ajac-zero/pim.git", "ref": "main", "branch": "pim/mascot" } }))
         .unwrap(),
     );
 }
@@ -490,6 +520,18 @@ pub const SCENES: &[Scene] = &[
         s.palette.as_mut().unwrap().input.replace_text("p");
     }),
     ("coding-thread", coding_thread),
+    ("coding-mascots", coding_mascots),
+    ("coding-mascots-dark", |s| {
+        coding_mascots(s);
+        dark(s);
+    }),
+    ("coding-mascot-running", |s| coding_mascot_thread(s, "running")),
+    ("coding-mascot-waiting", |s| coding_mascot_thread(s, "waiting_input")),
+    ("coding-mascot-idle", |s| coding_mascot_thread(s, "idle")),
+    ("coding-mascot-failed", |s| {
+        coding_mascot_thread(s, "failed");
+        dark(s);
+    }),
     ("agents", |s| {
         signed_in(s);
         s.tabs.open_page(PageKind::Agents);

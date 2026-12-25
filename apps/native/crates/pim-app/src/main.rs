@@ -7,6 +7,7 @@ mod hub;
 mod icons;
 mod images;
 mod keys;
+mod mascot;
 mod math;
 mod menubar;
 mod notify;
@@ -65,6 +66,8 @@ fn main() {
     let mut app = App::new_with(app::spec(), || unreachable!("replaced below"))
         .color_scheme(scheme)
         .transparent(true)
+        // Paints the coding mascots in their slots, in the window and in headless snapshots alike.
+        .compositor(mascot::Mascots::default())
         // Where a Mac's Outpost lives: closing the window hides it, and `window_closed` quits unless it keeps this computer connected.
         .on_close(|s, tx| s.window_closed(tx))
         .on_focus(|s, focused, _| s.focused = focused)

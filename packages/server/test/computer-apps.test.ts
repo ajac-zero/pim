@@ -19,7 +19,9 @@ describe("Computer app iframe boundary", () => {
 			"https://pim.test/api/computer-app-assets/owner/id/digest/token/",
 		);
 		expect(csp).toContain("sandbox allow-scripts;");
-		expect(csp).toContain("connect-src 'none'");
+		// Only in-memory sources: no scheme, host or wildcard that would let the page reach a server.
+		const connect = csp.split("; ").find((d) => d.startsWith("connect-src "));
+		expect(connect).toBe("connect-src blob: data:");
 		expect(csp).toContain("form-action 'none'");
 		expect(csp).not.toContain("allow-same-origin");
 	});

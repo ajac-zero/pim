@@ -46,8 +46,9 @@ export function injectComputerBridge(html: string) {
 	const at = doctype?.[0].length ?? 0;
 	return html.slice(0, at) + computerBridge + html.slice(at);
 }
+// `connect-src` allows `blob:` and `data:` because loaders such as Three.js's read embedded textures with `fetch`; both are in-memory, so the page still reaches no server.
 export function staticCsp(base: string) {
-	return `sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' ${base}; style-src 'unsafe-inline' ${base}; img-src data: blob: ${base}; font-src ${base}; connect-src 'none'; media-src ${base}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`;
+	return `sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' ${base}; style-src 'unsafe-inline' ${base}; img-src data: blob: ${base}; font-src ${base}; connect-src blob: data:; media-src ${base}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`;
 }
 export const computerAppRoutes: Route[] = [
 	route("GET", "/api/computer-apps", async (c) =>

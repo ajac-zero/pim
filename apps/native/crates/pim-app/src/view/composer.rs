@@ -2,7 +2,7 @@
 //! specular rim and soft shadow. It holds the reply field (`Reply to <Agent>…`), attachment chips and path field, the
 //! agent / thinking / model pickers and the attach and send controls.
 
-use rune::{Color, El, SurfaceFit, col, el, row, spacer, text, text_input};
+use rune::{Color, El, Key, KeyEvent, SurfaceFit, col, el, row, spacer, text, text_input};
 use rune_kit::{ControlSize, Kit, Select, SelectOption};
 
 use crate::images::is_image_path;
@@ -49,6 +49,7 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_h(40.0)
         .max_h(150.0)
         .on_edit(|s: &mut Pim| &mut s.composer)
+        .on_input_key(paste_image_key)
         .on_submit(|s: &mut Pim, tx| s.send(tx));
 
     let mut pill_el = col().key("composer").w_full().max_w(PILL_MAX_WIDTH).px(16.0).py(13.0).gap(9.0).radius(18.0).continuous_corners().fill(t.surface).border(1.0, t.card_border).shadow(4.0, 20.0, t.shadow_color);
@@ -181,6 +182,13 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     pill_el.child(controls)
 }
 
+/// `Cmd+V` in a prompt field: a picture on the clipboard is attached; anything else is left for the field to paste.
+/// The window's own `Cmd+V` never sees it, since a focused field takes the key first.
+pub(crate) fn paste_image_key(s: &mut Pim, key: &KeyEvent, _: &mut rune::Tx) -> bool {
+    let paste = key.mods.cmd && !key.mods.shift && !key.mods.alt && matches!(key.key, Key::Command('v'));
+    paste && s.paste_image_if_available()
+}
+
 /// The agent picker (new chats only).
 fn agent_picker(s: &Pim, k: &Kit, layer: &mut Vec<El>) -> El {
     let options: Vec<SelectOption> = s.agents.iter().map(|a| SelectOption::new(a.id.clone(), a.name.clone())).collect();
@@ -223,10 +231,9 @@ pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<E
     let model = s.effective_model();
 
     if !s.models.is_empty() {
-        let options: Vec<SelectOption> = s.models.iter().map(|m| SelectOption::new(format!("{}|{}", m.provider, m.id), m.display_name().to_string())).collect();
+        let options = s.model_options();
         let current = model.as_ref().map(|m| format!("{}|{}", m.provider, m.id));
-        let (prov, mid, title) =
-            model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str(), m.display_name().to_string())).unwrap_or(("", "", "Model".to_string()));
+        let (prov, mid, title) = model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str(), s.model_title(m))).unwrap_or(("", "", "Model".to_string()));
         let short_name = title.clone();
         let trigger = row()
             .key("model-trigger")

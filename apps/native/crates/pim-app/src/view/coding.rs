@@ -427,7 +427,7 @@ fn start_form(s: &Pim, form: &StartForm, t: &Tokens, k: &Kit, layer: &mut Vec<El
         .build(k, layer)
         .label("Harness");
     let model: El = if form.harness == "pi" {
-        let options: Vec<SelectOption> = s.models.iter().map(|m| SelectOption::new(format!("{}|{}", m.provider, m.id), m.display_name().to_string())).collect();
+        let options = s.model_options();
         let current = form.pi_model.as_ref().map(|m| format!("{}|{}", m.provider, m.id));
         Select::options("coding-model", options)
             .current(current.as_deref())

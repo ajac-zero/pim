@@ -148,6 +148,12 @@ impl Default for NewTabPrompt {
 /// Hook for spawning a detached Pim window (real process spawn in production, recorded in tests).
 pub type DetachSpawner = Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
 
+/// The most pictures one message carries.
+const MAX_PASTED_IMAGES: usize = 4;
+
+/// Reads the clipboard's picture as a PNG (the OS clipboard in production, a stand-in in tests).
+pub type ClipboardImage = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
 /// Something loaded from Pim for a page: not yet, on its way, or here (with the last answer kept while it loads again).
 #[derive(Debug, Clone)]
 pub struct Loadable<T> {
@@ -261,6 +267,7 @@ pub struct Pim {
     pub sidebar: Arc<SidebarState>,
     pub agents: Vec<Agent>,
     pub models: Vec<ModelInfo>,
+    pub model_providers: ModelProviders,
     pub default_model: Option<ModelInfo>,
 
     /// The horizontal Liquid Glass tab strip (there is no permanent sidebar).
@@ -361,6 +368,7 @@ pub struct Pim {
     pub palette: Option<Palette>,
     /// Whether the window is the one the person is looking at.
     pub focused: bool,
+    pub clipboard_image: ClipboardImage,
     pub notifier: Notifier,
     pub launch_at_login: bool,
     /// Text a Copy button asked for, taken by the next frame (which has the `Tx` to copy with).
@@ -436,6 +444,7 @@ impl Pim {
             sidebar: Arc::default(),
             agents: Vec::new(),
             models: Vec::new(),
+            model_providers: ModelProviders::default(),
             default_model: None,
             tabs: TabStrip::new(),
             launch_tab: None,
@@ -497,6 +506,7 @@ impl Pim {
             image_scan: (0, String::new()),
             palette: None,
             focused: true,
+            clipboard_image: Arc::new(crate::notify::clipboard_image_png),
             notifier: Arc::new(|_, _, _| {}),
             launch_at_login: false,
             pending_copy: None,
@@ -720,6 +730,7 @@ impl Pim {
         self.run(
             |c| c.models(),
             |s, models, _| {
+                s.model_providers = models.model_providers();
                 s.models = models.choices;
                 s.default_model = Some(models.model);
             },
@@ -831,6 +842,7 @@ impl Pim {
         self.mcp_servers = Loadable::default();
         self.agents.clear();
         self.models.clear();
+        self.model_providers = ModelProviders::default();
         self.outposts = Loadable::default();
         self.coding = Loadable::default();
         self.approvals = Loadable::default();
@@ -1268,14 +1280,31 @@ impl Pim {
         );
     }
 
-    /// Reads an image from the OS clipboard and attaches it to the active prompt (New Tab or chat composer).
+    /// The window gained or lost focus. Coming back checks the Live socket at once: it may have died unnoticed while the
+    /// computer slept or changed networks, and what arrived since is then caught up.
+    pub fn set_focused(&mut self, focused: bool) {
+        if focused
+            && !self.focused
+            && let Some(conn) = &self.conn
+        {
+            conn.engine.probe();
+        }
+        self.focused = focused;
+    }
+
+    /// Reads an image from the OS clipboard and attaches it to the active prompt (New Tab or chat composer). `false`
+    /// when nothing was attached, so that the paste goes on to the text field.
     pub fn paste_image_if_available(&mut self) -> bool {
         let on_new_tab = self.tabs.active_tab().kind.is_new_tab();
         let on_chat = matches!(self.tabs.active_tab().kind, TabKind::Chat { .. } | TabKind::NewChat { .. });
         if !on_new_tab && !on_chat {
             return false;
         }
-        let Some(png) = crate::notify::clipboard_image_png() else { return false };
+        let attached = if on_new_tab { self.new_tab.pasted_images.len() } else { self.pasted_images.len() };
+        if attached >= MAX_PASTED_IMAGES {
+            return false;
+        }
+        let Some(png) = (self.clipboard_image)() else { return false };
         let Ok(decoded) = image::load_from_memory(&png) else { return false };
         let rgba = decoded.to_rgba8();
         let (w, h) = rgba.dimensions();
@@ -1286,10 +1315,8 @@ impl Pim {
         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
         let item = PastedImage { base64: b64, mime_type: "image/png".into(), pixels, width: w, height: h };
         if on_new_tab {
-            if self.new_tab.pasted_images.len() < 4 {
-                self.new_tab.pasted_images.push(item);
-            }
-        } else if self.pasted_images.len() < 4 {
+            self.new_tab.pasted_images.push(item);
+        } else {
             self.pasted_images.push(item);
         }
         true
@@ -1398,6 +1425,16 @@ impl Pim {
             .or_else(chats)
             .or_else(agents)
             .or_else(|| self.default_model.clone().map(|m| find(&ModelRef { provider: m.provider.clone(), id: m.id.clone() }).unwrap_or(m)))
+    }
+
+    /// A model's name, with its provider when the name alone would not say which it is.
+    pub fn model_title(&self, model: &ModelInfo) -> String {
+        self.model_providers.title(model, &self.models)
+    }
+
+    /// The choices of a model picker, each saying who serves it.
+    pub fn model_options(&self) -> Vec<rune_kit::SelectOption> {
+        self.models.iter().map(|m| rune_kit::SelectOption::new(format!("{}|{}", m.provider, m.id), self.model_providers.label(m))).collect()
     }
 
     pub fn effective_thinking(&self) -> Option<String> {

@@ -11,6 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use socket2::{SockRef, TcpKeepalive};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message as WsMessage, WebSocket};
@@ -27,6 +28,24 @@ const SIDEBAR_PAGE: u32 = 50;
 const SIDEBAR_MAX: usize = 300;
 /// How long the thread waits for the socket before looking at its own queue again.
 const POLL: Duration = Duration::from_millis(40);
+
+/// How the thread notices a socket that is open but dead, as one is after the computer slept, changed networks or a NAT
+/// forgot an idle connection: nothing fails to read, nothing just arrives.
+#[derive(Debug, Clone, Copy)]
+pub struct Liveness {
+    /// Silence after which a ping is sent.
+    pub ping_after: Duration,
+    /// How long after that ping any frame has to arrive before the socket is given up.
+    pub pong_wait: Duration,
+    /// The same for the ping of [`Engine::probe`], when the person is waiting.
+    pub probe_wait: Duration,
+}
+
+impl Default for Liveness {
+    fn default() -> Self {
+        Liveness { ping_after: Duration::from_secs(25), pong_wait: Duration::from_secs(10), probe_wait: Duration::from_secs(5) }
+    }
+}
 
 /// What the UI is told.
 #[derive(Debug, Clone)]
@@ -53,6 +72,7 @@ enum Msg {
     LoadEarlier,
     Say(String, Option<Value>),
     Stop,
+    Probe,
     Forget(String),
     Snapshot { topic: String, ask: u64, reason: SnapshotReason, result: Box<Result<Loaded, Error>> },
     SidebarOlder(SidebarPage),
@@ -82,8 +102,14 @@ impl Engine {
     /// Starts following. `events` receives what changed; `wake` is called after each event is sent, so a UI that
     /// sleeps between frames can wake and read them.
     pub fn start(client: Client, events: Sender<Event>, wake: Arc<dyn Fn() + Send + Sync>) -> Engine {
+        Self::start_with(client, events, wake, Liveness::default())
+    }
+
+    /// [`Engine::start`] with its own liveness timings.
+    pub fn start_with(client: Client, events: Sender<Event>, wake: Arc<dyn Fn() + Send + Sync>, liveness: Liveness) -> Engine {
         let (tx, rx) = mpsc::channel();
-        let inner = Inner::new(client, events, wake, tx.clone(), rx);
+        let mut inner = Inner::new(client, events, wake, tx.clone(), rx);
+        inner.liveness = liveness;
         let thread = std::thread::Builder::new().name("pim-live".into()).spawn(move || inner.run()).expect("spawn the live thread");
         Engine { tx, thread: Some(thread) }
     }
@@ -108,6 +134,12 @@ impl Engine {
         let _ = self.tx.send(Msg::Forget(chat.to_string()));
     }
 
+    /// Checks on the connection now: an open socket is pinged and dropped unless something arrives shortly, and a wait
+    /// to reconnect is cut short.
+    pub fn probe(&self) {
+        let _ = self.tx.send(Msg::Probe);
+    }
+
     /// Stops following and closes the socket.
     pub fn stop(&self) {
         let _ = self.tx.send(Msg::Stop);
@@ -130,6 +162,11 @@ struct Inner {
     rx: Receiver<Msg>,
     core: LiveCore,
     socket: Option<Ws>,
+    liveness: Liveness,
+    /// When the last frame of any kind arrived on the socket.
+    last_heard: Instant,
+    /// By when something must arrive, once a ping is out.
+    ping_deadline: Option<Instant>,
     timers: Vec<(Instant, Timer)>,
     sidebar: SidebarState,
     sidebar_loaded: bool,
@@ -158,6 +195,9 @@ impl Inner {
             rx,
             core: LiveCore::new(random),
             socket: None,
+            liveness: Liveness::default(),
+            last_heard: Instant::now(),
+            ping_deadline: None,
             timers: Vec::new(),
             sidebar: SidebarState::default(),
             sidebar_loaded: false,
@@ -179,6 +219,8 @@ impl Inner {
             self.fire_due_timers();
             // The socket is read with a short timeout, which doubles as the wait for the next message.
             let waited = if self.socket.is_some() { self.read_socket() } else { false };
+            // After the read, so an answer already waiting is counted before the deadline is judged.
+            self.check_liveness();
             let wait = if waited { Duration::ZERO } else { self.next_wait() };
             match self.rx.recv_timeout(wait) {
                 Ok(msg) => self.handle(msg),
@@ -218,8 +260,19 @@ impl Inner {
     fn read_socket(&mut self) -> bool {
         let Some(socket) = self.socket.as_mut() else { return false };
         let read = socket.read();
-        let _ = socket.flush();
-        match read {
+        // Sends what reading queued (the answer to a server's ping) and what an earlier write could not.
+        let flushed = match &read {
+            Ok(WsMessage::Close(_)) => {
+                let _ = socket.flush();
+                Ok(())
+            }
+            _ => socket.flush(),
+        };
+        if read.is_ok() {
+            self.last_heard = Instant::now();
+            self.ping_deadline = None;
+        }
+        let handled = match read {
             Ok(WsMessage::Text(text)) => {
                 let out = self.core.socket_frame(text.as_str());
                 self.perform(out);
@@ -235,11 +288,50 @@ impl Inner {
             Ok(_) => true,
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => false,
             Err(_) => {
-                self.socket = None;
-                let out = self.core.socket_closed(1006);
-                self.perform(out);
-                true
+                self.lose_socket();
+                return true;
             }
+        };
+        if flushed.is_err_and(|e| is_fatal(&e)) {
+            self.lose_socket();
+        }
+        handled
+    }
+
+    /// Drops a socket that no longer works, without saying goodbye on it, and lets the core reconnect.
+    fn lose_socket(&mut self) {
+        if self.socket.take().is_some() {
+            let out = self.core.socket_closed(1006);
+            self.perform(out);
+        }
+    }
+
+    /// Writes one frame; `false` when the socket is beyond use. A write that only timed out stays queued.
+    fn write(&mut self, message: WsMessage) -> bool {
+        match self.socket.as_mut().map(|socket| socket.send(message)) {
+            Some(Err(e)) => !is_fatal(&e),
+            _ => true,
+        }
+    }
+
+    /// Pings, expecting to hear something within `wait`; a sooner deadline already set stays.
+    fn ping(&mut self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        self.ping_deadline = Some(self.ping_deadline.map_or(deadline, |d| d.min(deadline)));
+        if !self.write(WsMessage::Ping(Default::default())) {
+            self.lose_socket();
+        }
+    }
+
+    fn check_liveness(&mut self) {
+        if self.socket.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        match self.ping_deadline {
+            Some(deadline) if now >= deadline => self.lose_socket(),
+            None if now.duration_since(self.last_heard) >= self.liveness.ping_after => self.ping(self.liveness.pong_wait),
+            _ => {}
         }
     }
 
@@ -264,6 +356,14 @@ impl Inner {
             Msg::Say(kind, data) => {
                 let (_, out) = self.core.say(&kind, data);
                 self.perform(out);
+            }
+            Msg::Probe => {
+                if self.socket.is_some() {
+                    self.ping(self.liveness.probe_wait);
+                } else {
+                    let out = self.core.retry_now();
+                    self.perform(out);
+                }
             }
             Msg::Forget(id) => {
                 self.cache.forget(&id);
@@ -296,6 +396,8 @@ impl Inner {
                 Ok(mut socket) => {
                     set_read_timeout(&mut socket, Some(POLL));
                     self.socket = Some(socket);
+                    self.last_heard = Instant::now();
+                    self.ping_deadline = None;
                     let out = self.core.socket_opened();
                     // Nobody wants this socket any more (everything was let go while it connected).
                     if !self.core.connected()
@@ -336,6 +438,8 @@ impl Inner {
     }
 
     fn perform(&mut self, outputs: Vec<Output>) {
+        // A send that fails is acted on after the rest of this batch, which was decided while the socket was up.
+        let mut lost = false;
         for output in outputs {
             match output {
                 Output::OpenSocket => self.open_socket(),
@@ -345,8 +449,9 @@ impl Inner {
                     }
                 }
                 Output::Send(text) => {
-                    if let Some(socket) = self.socket.as_mut() {
-                        let _ = socket.send(WsMessage::text(text));
+                    if !self.write(WsMessage::text(text)) {
+                        self.socket = None;
+                        lost = true;
                     }
                 }
                 Output::LoadSnapshot { topic, ask, reason } => self.load_snapshot(topic, ask, reason),
@@ -377,6 +482,10 @@ impl Inner {
                     self.timers.push((Instant::now() + delay, Timer::SnapshotRetry { topic, ask, reason }))
                 }
             }
+        }
+        if lost {
+            let out = self.core.socket_closed(1006);
+            self.perform(out);
         }
     }
 
@@ -508,6 +617,11 @@ impl Inner {
     }
 }
 
+/// Whether a write failed for good. A timeout leaves the frame queued for the next flush.
+fn is_fatal(error: &tungstenite::Error) -> bool {
+    !matches!(error, tungstenite::Error::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted))
+}
+
 fn set_read_timeout(socket: &mut Ws, timeout: Option<Duration>) {
     match socket.get_mut() {
         MaybeTlsStream::Plain(stream) => {
@@ -546,6 +660,8 @@ fn connect(client: &Client) -> Result<Ws, Error> {
     }
     let stream = connected.ok_or(failure)?;
     let _ = stream.set_nodelay(true);
+    let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(10));
+    let _ = SockRef::from(&stream).set_tcp_keepalive(&keepalive);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     match tungstenite::client_tls_with_config(request, stream, None, None) {
@@ -554,5 +670,38 @@ fn connect(client: &Client) -> Result<Ws, Error> {
             Err(Error::Unauthorized { status: response.status().as_u16() })
         }
         Err(e) => Err(Error::Network(e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Shutdown, TcpListener};
+
+    use super::*;
+    use crate::config::{Credentials, ServerUrl};
+
+    #[test]
+    fn a_send_that_fails_drops_the_socket_and_schedules_a_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || tungstenite::accept(listener.accept().unwrap().0).unwrap());
+        let client = Client::new(Credentials::new(ServerUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap(), "t"));
+        let (events, seen) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let mut inner = Inner::new(client.clone(), events, Arc::new(|| {}), tx, rx);
+        // Follow by hand, so that only the socket is involved: no snapshot is loaded.
+        inner.core.follow(&["sidebar"]);
+        inner.handle(Msg::Socket(Box::new(connect(&client))));
+        assert!(inner.core.connected());
+        let _server = server.join().unwrap();
+
+        let MaybeTlsStream::Plain(stream) = inner.socket.as_ref().unwrap().get_ref() else { panic!("a plain socket") };
+        stream.shutdown(Shutdown::Write).unwrap();
+        inner.handle(Msg::Say("watch_file".into(), None));
+
+        assert!(inner.socket.is_none());
+        assert!(!inner.core.connected());
+        assert!(inner.timers.iter().any(|(_, t)| matches!(t, Timer::Reconnect(_))));
+        assert!(seen.try_iter().any(|e| matches!(e, Event::Connection(false))));
     }
 }

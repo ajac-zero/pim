@@ -484,6 +484,82 @@ pub struct ModelSettings {
     pub model: ModelInfo,
     #[serde(default)]
     pub choices: Vec<ModelInfo>,
+    /// The providers the person added, and those an admin shared with everyone.
+    #[serde(default)]
+    pub providers: Vec<ModelProvider>,
+    #[serde(default)]
+    pub chatgpt: Option<ChatGpt>,
+}
+
+impl ModelSettings {
+    pub fn model_providers(&self) -> ModelProviders {
+        ModelProviders { added: self.providers.clone(), chatgpt: self.chatgpt.as_ref().is_some_and(|c| c.connected) }
+    }
+}
+
+/// Whether the person's ChatGPT subscription is signed in.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatGpt {
+    #[serde(default)]
+    pub connected: bool,
+}
+
+/// One of `/api/model`'s `providers`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ModelProvider {
+    /// What a choice's `provider` says: `own:<id>` or `shared:<id>`.
+    pub provider: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub shared: bool,
+}
+
+/// Who serves each model, by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelProviders {
+    pub added: Vec<ModelProvider>,
+    /// Signed in to ChatGPT, whose plan then serves the `openai` models.
+    pub chatgpt: bool,
+}
+
+impl ModelProviders {
+    /// The row a choice's `provider` names. A provider an admin shared is also offered under its bare id.
+    fn row(&self, provider: &str) -> Option<&ModelProvider> {
+        self.added.iter().find(|p| p.provider == provider).or_else(|| self.added.iter().find(|p| p.id == provider))
+    }
+
+    /// The short name shown beside a model to say who serves it.
+    pub fn name(&self, provider: &str) -> String {
+        if let Some(row) = self.row(provider).filter(|r| !r.name.trim().is_empty()) {
+            // The person's own provider and a shared one may be called the same.
+            let namesake = row.shared && self.added.iter().any(|p| !p.shared && p.name == row.name);
+            return if namesake { format!("{} (shared)", row.name) } else { row.name.clone() };
+        }
+        match provider {
+            "openai" if self.chatgpt => "ChatGPT".into(),
+            "openai-codex" => "ChatGPT".into(),
+            "openai" => "OpenAI".into(),
+            "anthropic" => "Anthropic".into(),
+            "google" => "Google".into(),
+            "gateway" => "Gateway".into(),
+            "cloudflare" => "Cloudflare".into(),
+            other => other.strip_prefix("own:").or_else(|| other.strip_prefix("shared:")).unwrap_or(other).to_string(),
+        }
+    }
+
+    /// A model with who serves it, as a list of choices shows it: `GPT-6 · ChatGPT`.
+    pub fn label(&self, model: &ModelInfo) -> String {
+        format!("{} · {}", model.display_name(), self.name(&model.provider))
+    }
+
+    /// The model's name alone, unless another of `choices` from a different provider shares it.
+    pub fn title(&self, model: &ModelInfo, choices: &[ModelInfo]) -> String {
+        let ambiguous = choices.iter().any(|c| c.provider != model.provider && c.display_name() == model.display_name());
+        if ambiguous { self.label(model) } else { model.display_name().to_string() }
+    }
 }
 
 /// The thinking levels, least to most effort (`packages/shared/src/thinking.ts`).

@@ -15,7 +15,7 @@ pub mod view;
 
 pub use api::{Client, Transport, UreqTransport};
 pub use config::{Credentials, ServerUrl};
-pub use engine::{Engine, Event};
+pub use engine::{Engine, Event, Liveness};
 pub use error::{Error, Result};
 
 /// Where the token is kept, and which server and token a client uses.

@@ -578,3 +578,37 @@ fn a_thread_reads_its_quota_and_the_last_turns_share_of_it() {
     assert!(delta.shared_overlap && delta.buckets[0].reset);
     assert!(thread.workspace_retained());
 }
+
+#[test]
+fn models_that_share_a_name_are_told_apart_by_who_serves_them() {
+    let sol = |provider: &str| json!({ "provider": provider, "id": "gpt-6.1-sol", "name": "GPT-6.1 Sol" });
+    let body = |connected: bool| {
+        ok(json!({ "model": sol("openai"), "choices": [sol("openai"), sol("own:ai-gateway"), sol("shared:u2"), sol("u2"), sol("gateway"),
+                       { "provider": "anthropic", "id": "claude", "name": "Claude" }],
+                   "chatgpt": { "connected": connected, "email": null, "error": null },
+                   "providers": [
+                       { "provider": "own:ai-gateway", "id": "ai-gateway", "name": "AI Gateway", "shared": false, "models": [] },
+                       { "provider": "shared:u2", "id": "u2", "name": "AI Gateway", "shared": true, "models": [] } ] }))
+    };
+    let (c, _) = client(vec![body(true), body(false)]);
+    let models = c.models().unwrap();
+    let providers = models.model_providers();
+    let labels: Vec<String> = models.choices.iter().map(|m| providers.label(m)).collect();
+    assert_eq!(
+        labels,
+        [
+            "GPT-6.1 Sol · ChatGPT",
+            "GPT-6.1 Sol · AI Gateway",
+            "GPT-6.1 Sol · AI Gateway (shared)",
+            "GPT-6.1 Sol · AI Gateway (shared)",
+            "GPT-6.1 Sol · Gateway",
+            "Claude · Anthropic",
+        ]
+    );
+    // The name alone is enough only where one provider has it.
+    assert_eq!(providers.title(&models.choices[0], &models.choices), "GPT-6.1 Sol · ChatGPT");
+    assert_eq!(providers.title(&models.choices[5], &models.choices), "Claude");
+
+    // Without the subscription, `openai` is not ChatGPT.
+    assert_eq!(c.models().unwrap().model_providers().name("openai"), "OpenAI");
+}

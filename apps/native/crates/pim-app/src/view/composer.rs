@@ -1,10 +1,11 @@
 //! The signature floating Liquid Glass composer pill: a thick frosted capsule hovering near the bottom of the chat with a
-//! specular rim and soft shadow. It holds the reply field (`Reply to <Agent>…`), attachment chips and path field, the
+//! specular rim and soft shadow. It holds the reply field (`Reply to <Agent>…`), attachment chips, the
 //! agent / thinking / model pickers and the attach and send controls.
 
 use rune::{Color, El, Key, KeyEvent, SurfaceFit, col, el, row, spacer, text, text_input};
 use rune_kit::{ControlSize, Kit, Select, SelectOption};
 
+use crate::attach::{AttachStatus, AttachTarget};
 use crate::images::is_image_path;
 use crate::state::{Menu, Pim};
 use crate::tabs::TabKind;
@@ -35,8 +36,8 @@ pub fn composer_overlay(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El
 fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     let agent_name = s.current_agent().map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
     let running = s.active_chat_id().is_some() && s.chat.as_ref().is_some_and(|c| c.running());
-    let (attachments, attaching) = s.reply_mode.as_ref().map(|r| (r.attachments.clone(), r.attaching)).unwrap_or_default();
-    let has_text = !s.composer.text.trim().is_empty() || !attachments.is_empty() || !s.pasted_images.is_empty();
+    let has_text = !s.composer.text.trim().is_empty() || !s.composer_files.is_empty() || !s.pasted_images.is_empty();
+    let uploading = s.uploading(AttachTarget::Composer);
     let is_new_chat = matches!(s.tabs.active_tab().kind, TabKind::NewChat { .. });
 
     let placeholder = if is_new_chat { format!("Message {agent_name}…") } else { format!("Reply to {agent_name}…") };
@@ -72,36 +73,8 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
 
-    if !attachments.is_empty() {
-        let mut chips = row().w_full().gap(6.0).center_y();
-        for (idx, path) in attachments.iter().enumerate() {
-            let short = path.rsplit('/').next().unwrap_or(path);
-            chips = chips.child(
-                row()
-                    .key(format!("reply-attachment-{idx}"))
-                    .h(26.0)
-                    .px(10.0)
-                    .radius(13.0)
-                    .gap(6.0)
-                    .center_y()
-                    .fill(t.secondary)
-                    .child(icon_el(if is_image_path(path) { LucideIcon::Image } else { LucideIcon::Paperclip }, 12.5, t.muted_foreground))
-                    .child(text(short.to_string()).font(font(12.0, 500.0)).color(t.foreground))
-                    .child(
-                        row()
-                            .key(format!("reply-attachment-rm-{idx}"))
-                            .size(16.0, 16.0)
-                            .radius(8.0)
-                            .center()
-                            .role("button")
-                            .label("Remove attachment")
-                            .focusable(true)
-                            .child(icon_el(LucideIcon::X, 10.5, t.muted_foreground))
-                            .on_press(move |s: &mut Pim| s.remove_reply_attachment(idx)),
-                    ),
-            );
-        }
-        pill_el = pill_el.child(chips);
+    if !s.composer_files.is_empty() {
+        pill_el = pill_el.child(attachment_chips(s, AttachTarget::Composer, "reply-attachment", t));
     }
 
     if !s.pasted_images.is_empty() {
@@ -113,42 +86,11 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     pill_el = pill_el.child(input);
 
-    if let Some(rm) = &s.reply_mode
-        && attaching
-    {
-        let field = text_input(&rm.attach_input, t.meta_font(400.0))
-            .key("reply-attach-input")
-            .label("Attach workspace file or image path")
-            .placeholder("/workspace/notes.md or /workspace/photo.png", t.muted_foreground)
-            .color(t.foreground)
-            .grow(1.0)
-            .on_edit(|s: &mut Pim| &mut s.reply_mode.as_mut().expect("reply mode active").attach_input)
-            .on_submit(|s: &mut Pim, _| {
-                let p = s.reply_mode.as_ref().map(|r| r.attach_input.text.clone()).unwrap_or_default();
-                s.attach_to_reply(&p);
-            });
-        pill_el = pill_el.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(row().grow(1.0).h(32.0).px(12.0).radius(10.0).center_y().fill(t.surface.alpha(0.7)).border(1.0, t.input).child(field))
-                .child(
-                    pill("reply-attach-add", "Attach", t, |s| {
-                        let p = s.reply_mode.as_ref().map(|r| r.attach_input.text.clone()).unwrap_or_default();
-                        s.attach_to_reply(&p);
-                    })
-                    .h(32.0)
-                    .px(12.0),
-                ),
-        );
-    }
-
     let mut controls = row()
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(row().key("composer-attach").size(28.0, 28.0).radius(14.0).center().role("button").label("Attach a workspace file").help("Attach a workspace file").focusable(true).fill(t.frame_tile).border(1.0, t.border).hover_fill(t.frame_tile_hover).child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground)).on_press(|s: &mut Pim| s.toggle_chat_attach()));
+        .child(row().key("composer-attach").size(28.0, 28.0).radius(14.0).center().role("button").label("Attach files").help("Attach files").focusable(true).fill(t.frame_tile).border(1.0, t.border).hover_fill(t.frame_tile_hover).child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground)).on_press(|s: &mut Pim| s.pick_attachments(AttachTarget::Composer)));
     if is_new_chat && s.agents.len() > 1 {
         controls = controls.child(agent_picker(s, k, layer));
     }
@@ -157,7 +99,7 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     let stop = running && !has_text;
     let (icon, fill, ink, label) = if stop {
         (LucideIcon::Square, t.foreground, t.background, "Stop")
-    } else if has_text {
+    } else if has_text && !uploading {
         (LucideIcon::ArrowUp, t.foreground, t.background, if running { "Queue" } else { "Send" })
     } else {
         (LucideIcon::ArrowUp, t.secondary, t.muted_foreground, "Send")
@@ -174,12 +116,66 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(icon_el(icon, 16.0, ink));
     if stop {
         send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim| s.abort());
-    } else if has_text {
+    } else if has_text && !uploading {
         send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send(tx));
     }
     controls = controls.child(send);
 
     pill_el.child(controls)
+}
+
+/// The files attached to a draft: each with its name, how its upload stands, and a button to take it off.
+pub(crate) fn attachment_chips(s: &Pim, target: AttachTarget, prefix: &str, t: &Tokens) -> El {
+    let mut rows = col().w_full().gap(6.0);
+    let mut chips = row().w_full().gap(6.0).center_y();
+    for (idx, file) in s.attachments(target).iter().enumerate() {
+        // Three to a row, so that ten files stay inside the prompt.
+        if idx > 0 && idx % 3 == 0 {
+            rows = rows.child(std::mem::replace(&mut chips, row().w_full().gap(6.0).center_y()));
+        }
+        let id = file.id;
+        let (status, ink) = match file.status {
+            AttachStatus::Uploading => ("Uploading…", t.muted_foreground),
+            AttachStatus::Saved(_) => ("Saved", t.muted_foreground),
+            AttachStatus::Failed => ("Failed", t.destructive),
+        };
+        chips = chips.child(
+            row()
+                .key(format!("{prefix}-{idx}"))
+                .h(26.0)
+                .px(10.0)
+                .radius(13.0)
+                .gap(6.0)
+                .center_y()
+                .fill(t.frame_tile)
+                .border(1.0, t.border)
+                .child(icon_el(if is_image_path(&file.name) { LucideIcon::Image } else { LucideIcon::Paperclip }, 12.5, t.muted_foreground))
+                .child(text(short_name(&file.name)).font(font(12.0, 500.0)).color(t.foreground))
+                .child(text(status.to_string()).key(format!("{prefix}-status-{idx}")).font(font(11.0, 400.0)).color(ink))
+                .child(
+                    row()
+                        .key(format!("{prefix}-rm-{idx}"))
+                        .size(16.0, 16.0)
+                        .radius(8.0)
+                        .center()
+                        .role("button")
+                        .label(format!("Remove {}", file.name))
+                        .focusable(true)
+                        .child(icon_el(LucideIcon::X, 10.5, t.muted_foreground))
+                        .on_press(move |s: &mut Pim| s.remove_attachment(target, id)),
+                ),
+        );
+    }
+    rows.child(chips)
+}
+
+/// A name cut in the middle to fit a chip, keeping its end and so its extension.
+fn short_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= 22 {
+        return name.to_string();
+    }
+    format!("{}…{}", chars[..12].iter().collect::<String>(), chars[chars.len() - 9..].iter().collect::<String>())
 }
 
 /// `Cmd+V` in a prompt field: a picture on the clipboard is attached; anything else is left for the field to paste.

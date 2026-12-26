@@ -37,6 +37,8 @@ mod macos {
         fn pim_macos_hide_app();
         fn pim_macos_clipboard_image_png(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
         fn pim_macos_clipboard_free(ptr: *mut u8);
+        fn pim_macos_pick_files(out_ptr: *mut *mut u8) -> usize;
+        fn pim_macos_pick_files_free(ptr: *mut u8);
     }
 
     extern "C" fn on_notification_click(raw: *const c_char) {
@@ -74,6 +76,23 @@ mod macos {
         unsafe { pim_macos_clipboard_free(ptr) };
         Some(bytes)
     }
+
+    pub fn pick_files() -> Vec<std::path::PathBuf> {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let len = unsafe { pim_macos_pick_files(&mut ptr) };
+        if ptr.is_null() || len == 0 {
+            return Vec::new();
+        }
+        let paths = super::paths_from_nul_delimited(unsafe { std::slice::from_raw_parts(ptr, len) });
+        unsafe { pim_macos_pick_files_free(ptr) };
+        paths
+    }
+}
+
+/// The paths in a buffer of NUL-terminated UTF-8 strings, as the file panel hands them over.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn paths_from_nul_delimited(bytes: &[u8]) -> Vec<std::path::PathBuf> {
+    bytes.split(|b| *b == 0).filter(|p| !p.is_empty()).filter_map(|p| std::str::from_utf8(p).ok()).map(std::path::PathBuf::from).collect()
 }
 
 /// Hides the app window on macOS (used for --background LaunchAgent startup).
@@ -118,6 +137,19 @@ pub fn clipboard_image_png() -> Option<Vec<u8>> {
     }
 }
 
+/// Asks the person for files with the Finder's open panel (macOS only; empty elsewhere and when cancelled). It blocks
+/// until the panel closes, so it is called off the UI thread.
+pub fn pick_files() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pick_files()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +161,12 @@ mod tests {
         let (program, args) = helper_command("Pim", "has a new reply").unwrap();
         assert_eq!(program, "notify-send");
         assert_eq!(args.last().unwrap(), "has a new reply");
+    }
+
+    #[test]
+    fn picked_paths_are_split_at_each_nul() {
+        let paths = paths_from_nul_delimited("/tmp/a b.pdf\0/tmp/señal.glb\0".as_bytes());
+        assert_eq!(paths, [std::path::PathBuf::from("/tmp/a b.pdf"), "/tmp/señal.glb".into()]);
+        assert!(paths_from_nul_delimited(b"").is_empty());
     }
 }

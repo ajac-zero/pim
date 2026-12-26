@@ -18,6 +18,7 @@ use pim_client::view::{ChatView, SidebarState};
 use pim_client::{Client, Engine, Error, Event};
 use rune::{AppHandle, NativeView, TextEdit, Tx};
 
+use crate::attach::{AttachTarget, Attachment, FilePicker, UploadState};
 use crate::hub::{AgentsPage, CodingPage, FilesUi, MemoryPage, TriggersPage};
 use crate::menubar::MenuBarSink;
 use crate::vault::VaultUi;
@@ -92,20 +93,14 @@ pub struct ReplyMode {
     pub target_node_id: Option<String>,
     /// 1-based turn index shown in `"Replying to <Agent> · Turn N"`.
     pub target_turn: usize,
-    /// Workspace paths or image references attached to the draft.
-    pub attachments: Vec<String>,
-    /// Whether the inline attachment path picker is expanded.
-    pub attaching: bool,
-    pub attach_input: TextEdit,
 }
 
 impl ReplyMode {
     pub fn targeting(node_id: Option<String>, turn: usize) -> ReplyMode {
-        ReplyMode { target_node_id: node_id, target_turn: turn, attachments: Vec::new(), attaching: false, attach_input: line("") }
+        ReplyMode { target_node_id: node_id, target_turn: turn }
     }
 }
 
-/// The New Tab screen's prompt bar: what is typed, which agent it goes to, and attached workspace paths.
 /// An image pasted from the clipboard into the prompt bar, ready to preview and send.
 #[derive(Clone)]
 pub struct PastedImage {
@@ -122,20 +117,19 @@ impl std::fmt::Debug for PastedImage {
     }
 }
 
+/// The New Tab screen's prompt bar: what is typed, which agent it goes to, and the files and pictures attached.
 #[derive(Debug, Clone)]
 pub struct NewTabPrompt {
     pub input: TextEdit,
     /// The agent chosen in the picker; `None` is the default agent.
     pub agent: Option<String>,
-    pub attachments: Vec<String>,
+    pub files: Vec<Attachment>,
     pub pasted_images: Vec<PastedImage>,
-    pub attaching: bool,
-    pub attach_input: TextEdit,
 }
 
 impl NewTabPrompt {
     pub fn new() -> NewTabPrompt {
-        NewTabPrompt { input: TextEdit::new(""), agent: None, attachments: Vec::new(), pasted_images: Vec::new(), attaching: false, attach_input: line("") }
+        NewTabPrompt { input: TextEdit::new(""), agent: None, files: Vec::new(), pasted_images: Vec::new() }
     }
 }
 
@@ -149,7 +143,7 @@ impl Default for NewTabPrompt {
 pub type DetachSpawner = Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
 
 /// The most pictures one message carries.
-const MAX_PASTED_IMAGES: usize = 4;
+pub(crate) const MAX_PASTED_IMAGES: usize = 4;
 
 /// Reads the clipboard's picture as a PNG (the OS clipboard in production, a stand-in in tests).
 pub type ClipboardImage = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
@@ -298,6 +292,8 @@ pub struct Pim {
 
     pub composer: TextEdit,
     pub pasted_images: Vec<PastedImage>,
+    /// Files attached in the chat composer. Like its text, they outlast closing a reply or changing tabs.
+    pub composer_files: Vec<Attachment>,
     /// Chosen in the composer, applied to the chat with the next message.
     pub pending_model: Option<ModelRef>,
     pub pending_thinking: Option<String>,
@@ -369,6 +365,8 @@ pub struct Pim {
     /// Whether the window is the one the person is looking at.
     pub focused: bool,
     pub clipboard_image: ClipboardImage,
+    pub file_picker: FilePicker,
+    pub uploads: UploadState,
     pub notifier: Notifier,
     pub launch_at_login: bool,
     /// Text a Copy button asked for, taken by the next frame (which has the `Tx` to copy with).
@@ -460,6 +458,7 @@ impl Pim {
             mcp_servers: Loadable::default(),
             composer: TextEdit::new(""),
             pasted_images: Vec::new(),
+            composer_files: Vec::new(),
             pending_model: None,
             pending_thinking: None,
             menu: None,
@@ -507,6 +506,8 @@ impl Pim {
             palette: None,
             focused: true,
             clipboard_image: Arc::new(crate::notify::clipboard_image_png),
+            file_picker: Arc::new(crate::notify::pick_files),
+            uploads: UploadState::default(),
             notifier: Arc::new(|_, _, _| {}),
             launch_at_login: false,
             pending_copy: None,
@@ -837,6 +838,7 @@ impl Pim {
         self.tabs = TabStrip::new();
         self.popover = None;
         self.reply_mode = None;
+        self.forget_attachments();
         self.session_context = None;
         self.session_cost = None;
         self.mcp_servers = Loadable::default();
@@ -1230,33 +1232,22 @@ impl Pim {
         self.popover = None;
     }
 
-    pub fn attach_to_new_tab(&mut self, path: &str) {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if !self.new_tab.attachments.iter().any(|a| a == trimmed) {
-            self.new_tab.attachments.push(trimmed.to_string());
-        }
-        self.new_tab.attach_input.clear();
-        self.new_tab.attaching = false;
-    }
-
     /// Starts a chat with what the New Tab prompt bar holds, right in that tab: the tab becomes the new chat once it exists.
     pub fn send_new_tab(&mut self, tx: &mut Tx) {
         let raw = self.new_tab.input.text.trim().to_string();
-        let attachments = self.new_tab.attachments.clone();
-        let images: Vec<(String, String)> = self.new_tab.pasted_images.iter().map(|i| (i.base64.clone(), i.mime_type.clone())).collect();
-        if (raw.is_empty() && attachments.is_empty() && images.is_empty()) || self.conn.is_none() || !self.tabs.active_tab().kind.is_new_tab() {
+        let empty = raw.is_empty() && self.new_tab.files.is_empty() && self.new_tab.pasted_images.is_empty();
+        if empty || self.conn.is_none() || !self.tabs.active_tab().kind.is_new_tab() {
             return;
         }
         let Some(agent) = self.new_tab_agent().map(|a| a.id.clone()) else { return };
-        let text = with_attachments(raw, &attachments);
+        if !self.attachments_ready(AttachTarget::NewTab) {
+            return;
+        }
+        let (text, images) = self.message_with_attachments(AttachTarget::NewTab, raw);
         let tab_id = self.tabs.active_tab().id;
         self.new_tab.input.clear();
-        self.new_tab.attachments.clear();
+        self.new_tab.files.clear();
         self.new_tab.pasted_images.clear();
-        self.new_tab.attaching = false;
         self.menu = None;
         let (model, thinking) = (self.pending_model.take(), self.pending_thinking.take());
         tx.instant();
@@ -1332,13 +1323,6 @@ impl Pim {
         if index < self.new_tab.pasted_images.len() {
             self.new_tab.pasted_images.remove(index);
         }
-    }
-
-    /// Opens or closes the attachment path field of the chat composer.
-    pub fn toggle_chat_attach(&mut self) {
-        let rm = self.reply_mode.get_or_insert_with(|| ReplyMode::targeting(None, 1));
-        rm.attaching = !rm.attaching;
-        self.composer.focused = !rm.attaching;
     }
 
     pub fn toggle_popover(&mut self, pop: Popover) {
@@ -1472,39 +1456,16 @@ impl Pim {
         self.menu = None;
     }
 
-    /// Adds an attachment path/reference to the active Reply Mode draft.
-    pub fn attach_to_reply(&mut self, path: &str) {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Some(rm) = self.reply_mode.as_mut() {
-            if !rm.attachments.iter().any(|a| a == trimmed) {
-                rm.attachments.push(trimmed.to_string());
-            }
-            rm.attach_input.clear();
-            rm.attaching = false;
-        }
-    }
-
-    pub fn remove_reply_attachment(&mut self, index: usize) {
-        if let Some(rm) = self.reply_mode.as_mut()
-            && index < rm.attachments.len()
-        {
-            rm.attachments.remove(index);
-        }
-    }
-
     /// Sends what is in the composer linearly (no UI forks).
     pub fn send(&mut self, tx: &mut Tx) {
         let raw_text = self.composer.text.trim().to_string();
-        let attachments = self.reply_mode.as_ref().map(|r| r.attachments.clone()).unwrap_or_default();
-        let images: Vec<(String, String)> = self.pasted_images.iter().map(|i| (i.base64.clone(), i.mime_type.clone())).collect();
-        if (raw_text.is_empty() && attachments.is_empty() && images.is_empty()) || self.conn.is_none() {
+        let empty = raw_text.is_empty() && self.composer_files.is_empty() && self.pasted_images.is_empty();
+        if empty || self.conn.is_none() || !self.attachments_ready(AttachTarget::Composer) {
             return;
         }
-        let text = with_attachments(raw_text, &attachments);
+        let (text, images) = self.message_with_attachments(AttachTarget::Composer, raw_text);
         self.composer.clear();
+        self.composer_files.clear();
         self.pasted_images.clear();
         self.reply_mode = None;
         self.menu = None;
@@ -2668,15 +2629,6 @@ impl Pim {
 }
 
 /// A one-line field.
-/// A message with its attached workspace paths written under it.
-fn with_attachments(text: String, attachments: &[String]) -> String {
-    if attachments.is_empty() {
-        return text;
-    }
-    let refs = attachments.iter().map(|a| format!("[Attached: {a}]")).collect::<Vec<_>>().join("\n");
-    if text.is_empty() { refs } else { format!("{text}\n\n{refs}") }
-}
-
 pub fn line(text: &str) -> TextEdit {
     let mut edit = TextEdit::new(text);
     edit.set_single_line(true);

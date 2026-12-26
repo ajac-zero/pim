@@ -2,6 +2,7 @@
 //! window directly to that tab; `pim --snap out.png --scene chat` renders a scene headless.
 
 mod app;
+mod attach;
 mod background;
 mod hub;
 mod icons;

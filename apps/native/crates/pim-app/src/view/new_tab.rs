@@ -3,6 +3,7 @@
 
 use rune::{Color, El, SurfaceFit, col, el, row, spacer, text, text_input};
 
+use crate::attach::AttachTarget;
 use crate::images::{Slot, wallpaper_key};
 use crate::state::{Pim, Popover};
 use crate::theme::{Tokens, Wallpaper};
@@ -53,7 +54,8 @@ pub fn new_tab(s: &Pim, t: &Tokens, k: &rune_kit::Kit, _viewport: (f32, f32), la
 fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let agent = s.new_tab_agent();
     let agent_name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
-    let can_send = (!s.new_tab.input.text.trim().is_empty() || !s.new_tab.attachments.is_empty() || !s.new_tab.pasted_images.is_empty()) && s.conn.is_some();
+    let has_content = !s.new_tab.input.text.trim().is_empty() || !s.new_tab.files.is_empty() || !s.new_tab.pasted_images.is_empty();
+    let can_send = has_content && !s.uploading(AttachTarget::NewTab) && s.conn.is_some();
 
     let input = text_input(&s.new_tab.input, t.body_font(400.0))
         .key("new-tab-input")
@@ -73,14 +75,14 @@ fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El
         .radius(14.0)
         .center()
         .role("button")
-        .label("Attach a workspace file")
-        .help("Attach a workspace file")
+        .label("Attach files")
+        .help("Attach files")
         .focusable(true)
         .fill(t.frame_tile)
         .border(1.0, t.border)
         .hover_fill(t.frame_tile_hover)
         .child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground))
-        .on_press(|s: &mut Pim| s.new_tab.attaching = !s.new_tab.attaching);
+        .on_press(|s: &mut Pim| s.pick_attachments(AttachTarget::NewTab));
 
     let picker_open = s.popover == Some(Popover::NewTabAgent);
     let picker = row()
@@ -142,41 +144,8 @@ fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El
         .border(1.0, t.card_border)
         .shadow(4.0, 20.0, t.shadow_color);
 
-    if !s.new_tab.attachments.is_empty() {
-        let mut chips = row().w_full().gap(6.0).center_y();
-        for (idx, path) in s.new_tab.attachments.iter().enumerate() {
-            let short = path.rsplit('/').next().unwrap_or(path);
-            chips = chips.child(
-                row()
-                    .key(format!("new-tab-attachment-{idx}"))
-                    .h(26.0)
-                    .px(10.0)
-                    .radius(13.0)
-                    .gap(6.0)
-                    .center_y()
-                    .fill(t.frame_tile)
-                    .border(1.0, t.border)
-                    .child(icon_el(LucideIcon::Paperclip, 12.5, t.muted_foreground))
-                    .child(text(short.to_string()).font(font(12.0, 500.0)).color(t.foreground))
-                    .child(
-                        row()
-                            .key(format!("new-tab-attachment-rm-{idx}"))
-                            .size(16.0, 16.0)
-                            .radius(8.0)
-                            .center()
-                            .role("button")
-                            .label("Remove attachment")
-                            .focusable(true)
-                            .child(icon_el(LucideIcon::X, 10.5, t.muted_foreground))
-                            .on_press(move |s: &mut Pim| {
-                                if idx < s.new_tab.attachments.len() {
-                                    s.new_tab.attachments.remove(idx);
-                                }
-                            }),
-                    ),
-            );
-        }
-        bar = bar.child(chips);
+    if !s.new_tab.files.is_empty() {
+        bar = bar.child(crate::view::composer::attachment_chips(s, AttachTarget::NewTab, "new-tab-attachment", t));
     }
     if !s.new_tab.pasted_images.is_empty() {
         let mut previews = row().w_full().gap(8.0).center_y();
@@ -188,33 +157,5 @@ fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El
         bar = bar.child(previews);
     }
     bar = bar.child(input);
-    if s.new_tab.attaching {
-        let field = text_input(&s.new_tab.attach_input, t.meta_font(400.0))
-            .key("new-tab-attach-input")
-            .label("Attach workspace file path")
-            .placeholder("/workspace/notes.md", t.muted_foreground)
-            .color(t.foreground)
-            .grow(1.0)
-            .on_edit(|s: &mut Pim| &mut s.new_tab.attach_input)
-            .on_submit(|s: &mut Pim, _| {
-                let path = s.new_tab.attach_input.text.clone();
-                s.attach_to_new_tab(&path);
-            });
-        bar = bar.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(row().grow(1.0).h(32.0).px(12.0).radius(10.0).continuous_corners().center_y().fill(t.frame_tile).border(1.0, t.input).child(field))
-                .child(
-                    pill("new-tab-attach-add", "Attach", t, |s| {
-                        let path = s.new_tab.attach_input.text.clone();
-                        s.attach_to_new_tab(&path);
-                    })
-                    .h(32.0)
-                    .px(12.0),
-                ),
-        );
-    }
     bar.child(controls)
 }

@@ -179,3 +179,61 @@ void pim_macos_clipboard_free(uint8_t *ptr) {
         free(ptr);
     }
 }
+
+// Asks for files with the Finder's own panel. Returns how many bytes of NUL-terminated UTF-8 paths `*out_ptr` holds,
+// which is 0 when the panel was cancelled; the buffer is freed with pim_macos_pick_files_free. AppKit runs on the main
+// thread, so a caller on another thread waits for it: call this off the main thread, so that the panel is not run from
+// inside one of the window's own event handlers.
+static size_t pim_run_open_panel(uint8_t **out_ptr) {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = YES;
+    panel.resolvesAliases = YES;
+    panel.prompt = @"Attach";
+    if ([panel runModal] != NSModalResponseOK) {
+        return 0;
+    }
+    NSMutableData *paths = [NSMutableData data];
+    for (NSURL *url in panel.URLs) {
+        const char *path = url.fileSystemRepresentation;
+        if (url.isFileURL && path) {
+            [paths appendBytes:path length:strlen(path) + 1];
+        }
+    }
+    if (paths.length == 0) {
+        return 0;
+    }
+    uint8_t *buf = (uint8_t *)malloc(paths.length);
+    if (!buf) {
+        return 0;
+    }
+    memcpy(buf, paths.bytes, paths.length);
+    *out_ptr = buf;
+    return (size_t)paths.length;
+}
+
+size_t pim_macos_pick_files(uint8_t **out_ptr) {
+    if (!out_ptr) {
+        return 0;
+    }
+    *out_ptr = NULL;
+    __block size_t len = 0;
+    dispatch_block_t ask = ^{
+        @autoreleasepool {
+            len = pim_run_open_panel(out_ptr);
+        }
+    };
+    if ([NSThread isMainThread]) {
+        ask();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ask);
+    }
+    return len;
+}
+
+void pim_macos_pick_files_free(uint8_t *ptr) {
+    if (ptr) {
+        free(ptr);
+    }
+}

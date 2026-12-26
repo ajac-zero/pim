@@ -17,6 +17,7 @@ use crate::tabs::{PageKind, TabKind};
 use crate::theme::Appearance;
 
 mod activity;
+mod attach;
 mod codemode;
 mod coding;
 mod followup;
@@ -160,6 +161,8 @@ impl Harness {
         pim.transport = Some(fake.clone());
         // Never the real clipboard: a test that wants a picture says so.
         pim.clipboard_image = Arc::new(|| None);
+        // Nor the real file panel.
+        pim.file_picker = Arc::new(Vec::new);
         pim.phase = Phase::SignedOut;
         scene(&mut pim);
         if attach && pim.phase == Phase::Ready {

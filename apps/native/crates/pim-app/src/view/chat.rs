@@ -13,7 +13,7 @@ use pim_client::transcript::{Block, CodeRun, FenceKind, ImageSource, Step, StepS
 use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage};
 
-use crate::images::{Slot, fit, inline_key};
+use crate::images::{Slot, fit, inline_key, is_image_path};
 use crate::state::{Pim, Popover, ui_key};
 use crate::tabs::TabKind;
 use crate::theme::Tokens;
@@ -412,6 +412,21 @@ fn render_node_body(
             if *images > sources.len() {
                 let hidden = *images - sources.len();
                 stack = stack.child(meta(&format!("{hidden} image{}", if hidden == 1 { "" } else { "s" }), t.muted_foreground));
+            }
+            for (n, name) in uploaded_file_names(body).into_iter().enumerate() {
+                stack = stack.child(
+                    row()
+                        .key(format!("user-file-{}-{n}", node.id))
+                        .h(26.0)
+                        .px(10.0)
+                        .radius(13.0)
+                        .gap(6.0)
+                        .center_y()
+                        .fill(t.bubble)
+                        .border(1.0, t.card_border)
+                        .child(icon_el(LucideIcon::Paperclip, 12.5, t.muted_foreground))
+                        .child(text(name).font(font(12.0, 500.0)).color(t.bubble_foreground)),
+                );
             }
             if !clean_body.is_empty() {
                 let bubble = col()
@@ -1324,9 +1339,26 @@ pub(super) fn strip_upload_links(body: &str) -> String {
     .to_string()
 }
 
+/// The names of the attached files a user message links that are not pictures (those are drawn as pictures), so a
+/// message of files alone still shows what it carried.
+fn uploaded_file_names(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|line| {
+            let (name, path) = line.trim().strip_prefix('[')?.strip_suffix(">)")?.split_once("](</workspace/uploads/")?;
+            (!is_image_path(path)).then(|| name.to_string())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod image_position_tests {
-    use super::{MdPiece, split_markdown_images};
+    use super::{MdPiece, split_markdown_images, uploaded_file_names};
+
+    #[test]
+    fn names_attached_files_that_are_not_drawn_as_pictures() {
+        let body = "Look\n\n[a (2).pdf](</workspace/uploads/a (2).pdf>)\n[b.png](</workspace/uploads/b.png>)\n[elsewhere](</workspace/notes.md>)";
+        assert_eq!(uploaded_file_names(body), ["a (2).pdf"]);
+    }
 
     #[test]
     fn preserves_exact_position_of_images_between_paragraphs_and_lists() {

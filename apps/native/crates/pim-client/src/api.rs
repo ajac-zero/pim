@@ -335,6 +335,11 @@ impl Client {
     /// Writes a file's text. With `if_match` the write only happens while the file still has that hash; a refusal is
     /// [`Error::Conflict`]. With `create_only` it only happens when the file does not exist.
     pub fn write_file(&self, path: &str, text: &str, if_match: Option<&str>, create_only: bool) -> Result<FileWrite> {
+        self.write_file_bytes(path, text.as_bytes(), if_match, create_only)
+    }
+
+    /// [`Client::write_file`] for any bytes: a PDF, a picture, a model or an archive.
+    pub fn write_file_bytes(&self, path: &str, bytes: &[u8], if_match: Option<&str>, create_only: bool) -> Result<FileWrite> {
         let mut extra = vec![("content-type", "application/octet-stream".to_string())];
         if let Some(hash) = if_match {
             extra.push(("if-match", format!("\"{hash}\"")));
@@ -343,7 +348,7 @@ impl Client {
             extra.push(("if-none-match", "*".into()));
         }
         let mut request = self.request(Method::Put, &format!("/api/files/content?path={}", encode(path)), None, &extra);
-        request.body = Some(text.as_bytes().to_vec());
+        request.body = Some(bytes.to_vec());
         let response = self.send(request)?;
         serde_json::from_slice(&response.body).map_err(|e| Error::Decode(format!("write {path}: {e}")))
     }

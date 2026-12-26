@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pim_client::live::LiveStatus;
-use pim_client::{Client, Credentials, Engine, Event, ServerUrl};
+use pim_client::{Client, Credentials, Engine, Event, Liveness, ServerUrl};
 use serde_json::{Value, json};
 use tungstenite::protocol::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -19,6 +19,8 @@ enum ServerCmd {
     Send(Value),
     Close(u16),
     Drop,
+    /// Holds the connection open without reading it again, so pings go unanswered: a half-open socket.
+    Stall,
 }
 
 struct Server {
@@ -83,6 +85,9 @@ fn serve(
                     return;
                 }
                 Ok(ServerCmd::Drop) => return,
+                Ok(ServerCmd::Stall) => loop {
+                    std::thread::park();
+                },
                 Err(_) => {}
             }
         }
@@ -299,5 +304,61 @@ fn switching_chats_keeps_the_socket_and_a_chat_seen_lately_paints_from_the_cache
     wait_until("resubscribed from the cached cursor", || {
         server.received.lock().unwrap().iter().filter(|f| f["topic"] == "chat:c1" && f["type"] == "subscribe").count() == 2
     });
+    engine.stop();
+}
+
+/// An engine that is live on the sidebar, with these liveness timings.
+fn live_with(server: &Server, liveness: Liveness) -> (Engine, Probe) {
+    let (tx, events) = mpsc::channel();
+    let mut probe = Probe::new(events);
+    let engine = Engine::start_with(client(server.port, TOKEN), tx, Arc::new(|| {}), liveness);
+    engine.follow(None, true);
+    probe.wait("live", |p| p.sidebar.is_some() && p.statuses.last() == Some(&LiveStatus::Live));
+    (engine, probe)
+}
+
+fn subscribes(server: &Server) -> usize {
+    server.received.lock().unwrap().iter().filter(|f| f["type"] == "subscribe").count()
+}
+
+const QUIET: Duration = Duration::from_secs(60);
+
+#[test]
+fn a_ping_nobody_answers_reconnects_and_resumes() {
+    let server = start_server();
+    let liveness = Liveness { ping_after: Duration::from_millis(200), pong_wait: Duration::from_millis(300), probe_wait: QUIET };
+    let (engine, mut probe) = live_with(&server, liveness);
+
+    // A server that answers pings is silent for several of them and keeps its socket.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(server.sockets.load(Ordering::SeqCst), 1);
+
+    let mark = probe.statuses.len();
+    send(&server, ServerCmd::Stall);
+    probe.wait("a new socket that is live", |p| p.statuses[mark..].contains(&LiveStatus::Syncing) && p.statuses.last() == Some(&LiveStatus::Live));
+    wait_until("the resubscription", || subscribes(&server) == 2);
+    assert_eq!(server.sockets.load(Ordering::SeqCst), 2);
+    assert_eq!(server.received.lock().unwrap().last().unwrap()["cursor"], "s:1:5");
+    engine.stop();
+}
+
+#[test]
+fn probing_checks_an_open_socket_at_once() {
+    let server = start_server();
+    let liveness = Liveness { ping_after: QUIET, pong_wait: QUIET, probe_wait: Duration::from_millis(300) };
+    let (engine, mut probe) = live_with(&server, liveness);
+
+    // A healthy socket answers and stays.
+    engine.probe();
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(server.sockets.load(Ordering::SeqCst), 1);
+
+    let mark = probe.statuses.len();
+    send(&server, ServerCmd::Stall);
+    // Nothing would be noticed for a minute without the probe.
+    std::thread::sleep(Duration::from_millis(200));
+    engine.probe();
+    probe.wait("a new socket that is live", |p| p.statuses[mark..].contains(&LiveStatus::Syncing) && p.statuses.last() == Some(&LiveStatus::Live));
+    assert_eq!(server.sockets.load(Ordering::SeqCst), 2);
     engine.stop();
 }

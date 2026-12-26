@@ -67,7 +67,7 @@ fn main() {
         .transparent(true)
         // Where a Mac's Outpost lives: closing the window hides it, and `window_closed` quits unless it keeps this computer connected.
         .on_close(|s, tx| s.window_closed(tx))
-        .on_focus(|s, focused, _| s.focused = focused)
+        .on_focus(|s, focused, _| s.set_focused(focused))
         // Quitting says goodbye to Pim first, so agents are not left calling a computer that is gone.
         .on_quit(|s, _| s.shutdown_outpost());
     if cfg!(target_os = "macos") {

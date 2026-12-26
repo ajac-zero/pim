@@ -325,9 +325,9 @@ fn context_popover(s: &Pim, t: &Tokens) -> El {
     } else if let Some(chat_id) = s.active_chat_id()
         && let Some(tokens) = s.session(chat_id).and_then(|c| c.context_tokens)
     {
-        (format!("{} tokens ({pct}%)", format_tokens(tokens)), s.effective_model().map(|m| m.display_name().to_string()).unwrap_or_default(), String::new())
+        (format!("{} tokens ({pct}%)", format_tokens(tokens)), s.effective_model().map(|m| s.model_title(&m)).unwrap_or_default(), String::new())
     } else {
-        ("No active context yet".into(), s.effective_model().map(|m| m.display_name().to_string()).unwrap_or_default(), String::new())
+        ("No active context yet".into(), s.effective_model().map(|m| s.model_title(&m)).unwrap_or_default(), String::new())
     };
 
     let mut body = col()
@@ -377,7 +377,7 @@ fn session_info_popover(s: &Pim, t: &Tokens) -> El {
 
     if let Some(chat_id) = s.active_chat_id().map(str::to_string) {
         let session = s.session(&chat_id);
-        let model = s.effective_model().map(|m| m.display_name().to_string()).unwrap_or_else(|| "Default".into());
+        let model = s.effective_model().map(|m| s.model_title(&m)).unwrap_or_else(|| "Default".into());
         let thinking = s.effective_thinking().map(|l| format!(" · {l}")).unwrap_or_default();
         let total_cost =
             s.session_cost.as_ref().map(|c| c.total).filter(|c| *c > 0.0).or_else(|| s.active_tree().map(|tr| tr.active_cost_usd()).filter(|c| *c > 0.0));

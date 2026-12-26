@@ -22,6 +22,8 @@ mod coding;
 mod followup;
 mod outpost;
 mod pages;
+mod paste;
+mod providers;
 mod v2;
 
 const TOKEN: &str = "pim_good";
@@ -156,6 +158,8 @@ impl Harness {
         let mut pim = Pim::new(dir.path().to_path_buf(), store.clone());
         pim.handle = Some(handle);
         pim.transport = Some(fake.clone());
+        // Never the real clipboard: a test that wants a picture says so.
+        pim.clipboard_image = Arc::new(|| None);
         pim.phase = Phase::SignedOut;
         scene(&mut pim);
         if attach && pim.phase == Phase::Ready {

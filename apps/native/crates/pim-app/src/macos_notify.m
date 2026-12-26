@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +108,50 @@ void pim_macos_hide_app(void) {
     });
 }
 
+static NSData *pim_png_from_image(NSImage *image) {
+    NSData *tiff = [image TIFFRepresentation];
+    NSBitmapImageRep *rep = tiff ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
+    return rep ? [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] : nil;
+}
+
+// The picture a pasteboard holds, as PNG, or nil when pasting it should stay the text field's business.
+static NSData *pim_pasteboard_png(NSPasteboard *pb) {
+    // Files copied in Finder come first: beside their URLs the pasteboard carries each file's icon as TIFF, which is
+    // not the picture.
+    NSArray<NSURL *> *files = [pb readObjectsForClasses:@[ [NSURL class] ]
+                                                options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
+    if (files.count > 0) {
+        for (NSURL *url in files) {
+            UTType *type = nil;
+            [url getResourceValue:&type forKey:NSURLContentTypeKey error:nil];
+            if (![type conformsToType:UTTypeImage]) {
+                continue;
+            }
+            NSData *png = pim_png_from_image([[NSImage alloc] initWithContentsOfURL:url]);
+            if (png) {
+                return png;
+            }
+        }
+        return nil;
+    }
+    NSData *png = [pb dataForType:NSPasteboardTypePNG];
+    if (png) {
+        return png;
+    }
+    NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+    if (tiff) {
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+        if (rep) {
+            return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        }
+    }
+    // Any other picture format AppKit reads. Not when there is text too: rich text often travels with a PDF of itself.
+    if ([pb availableTypeFromArray:@[ NSPasteboardTypeString ]]) {
+        return nil;
+    }
+    return pim_png_from_image([[NSImage alloc] initWithPasteboard:pb]);
+}
+
 int pim_macos_clipboard_image_png(uint8_t **out_ptr, size_t *out_len) {
     if (!out_ptr || !out_len) {
         return 0;
@@ -114,17 +159,7 @@ int pim_macos_clipboard_image_png(uint8_t **out_ptr, size_t *out_len) {
     *out_ptr = NULL;
     *out_len = 0;
     @autoreleasepool {
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        NSData *png = [pb dataForType:NSPasteboardTypePNG];
-        if (!png) {
-            NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
-            if (tiff) {
-                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
-                if (rep) {
-                    png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-                }
-            }
-        }
+        NSData *png = pim_pasteboard_png([NSPasteboard generalPasteboard]);
         if (!png || png.length == 0) {
             return 0;
         }

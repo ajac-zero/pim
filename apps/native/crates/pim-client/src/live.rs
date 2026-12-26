@@ -340,6 +340,15 @@ impl LiveCore {
         self.flush()
     }
 
+    /// Connects now instead of waiting out the backoff, as when the person comes back to the app. Does nothing unless a
+    /// reconnect is being waited for; that wait's timer then finds nothing to do.
+    pub fn retry_now(&mut self) -> Vec<Output> {
+        if self.retry.is_some() {
+            self.connect();
+        }
+        self.flush()
+    }
+
     // ---- inside ----
 
     fn snapshot(&mut self, name: &str, reason: SnapshotReason) {

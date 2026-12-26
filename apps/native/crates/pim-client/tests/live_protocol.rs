@@ -336,3 +336,16 @@ fn say_needs_an_open_socket() {
     assert!(ok);
     assert_eq!(sent(&out), vec![json!({ "type": "say", "kind": "watch", "data": { "path": "/workspace/a" } })]);
 }
+
+#[test]
+fn retry_now_connects_without_waiting_and_only_while_a_reconnect_is_due() {
+    let mut core = core();
+    live_on_sidebar(&mut core, Some("s:1:5"));
+    assert!(core.retry_now().is_empty(), "nothing to do on an open socket");
+
+    let out = core.socket_closed(1006);
+    let id = out.iter().find_map(|o| if let Output::ScheduleReconnect { id, .. } = o { Some(*id) } else { None }).unwrap();
+    assert!(core.retry_now().contains(&Output::OpenSocket));
+    assert!(core.retry_now().is_empty(), "one attempt at a time");
+    assert!(core.reconnect_due(id).is_empty(), "the timer it cut short does nothing");
+}

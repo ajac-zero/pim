@@ -64,6 +64,7 @@ fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El
         .min_h(40.0)
         .max_h(150.0)
         .on_edit(|s: &mut Pim| &mut s.new_tab.input)
+        .on_input_key(crate::view::composer::paste_image_key)
         .on_submit(|s: &mut Pim, tx| s.send_new_tab(tx));
 
     let attach = row()

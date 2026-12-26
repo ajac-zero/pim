@@ -43,7 +43,7 @@ fn agent_row(s: &Pim, agent: &Agent, t: &Tokens) -> El {
         .model
         .as_ref()
         .and_then(|m| s.models.iter().find(|c| c.provider == m.provider && c.id == m.id))
-        .map(|m| m.display_name().to_string())
+        .map(|m| s.model_title(m))
         .or_else(|| agent.model.as_ref().map(|m| m.id.clone()))
         .unwrap_or_else(|| "Default model".into());
     row_card(t)
@@ -83,7 +83,7 @@ fn agent_editor(s: &Pim, edit: &AgentEdit, t: &Tokens, k: &Kit, layer: &mut Vec<
         .return_inserts_newline(true)
         .on_edit(|s: &mut Pim| &mut s.agents_page.edit.as_mut().expect("an agent is being edited").instructions);
     let mut options = vec![SelectOption::new("default", "Default model")];
-    options.extend(s.models.iter().map(|m| SelectOption::new(format!("{}|{}", m.provider, m.id), m.display_name().to_string())));
+    options.extend(s.model_options());
     let current = edit.model.as_ref().map(|m| format!("{}|{}", m.provider, m.id)).unwrap_or_else(|| "default".into());
     let model = Select::options("agent-model", options)
         .current(Some(&current))

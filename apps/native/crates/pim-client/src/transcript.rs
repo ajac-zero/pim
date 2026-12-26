@@ -464,7 +464,14 @@ pub enum Item {
         timestamp: i64,
     },
     /// What Pim or another agent told the agent, shown as a muted line (or compaction boundary).
-    System { id: String, text: String, compaction: bool },
+    System {
+        id: String,
+        /// A notice's one-line title, or a compaction's summary.
+        text: String,
+        /// The whole notice, when it says more than the title does.
+        detail: Option<String>,
+        compaction: bool,
+    },
     /// The agent's work before a message: shown as "Worked for 42s" once done, a growing list while it works. Its id
     /// names the message it follows, so it stays the same from the first step to the answer.
     Activity { id: String, steps: Vec<Step>, running: bool, seconds: Option<i64> },
@@ -490,7 +497,7 @@ pub(crate) const FILE_CHANGES: &str = "[Files you changed since your last turn]"
 /// What a user-role message is: the person's own words, something Pim told the agent, or the harness's own prompt.
 enum UserText {
     Person(String),
-    Notice(String),
+    Notice { title: String, detail: Option<String> },
     Hidden,
 }
 
@@ -506,9 +513,8 @@ fn classify_user_text(text: &str) -> UserText {
             .iter()
             .any(|p| label.starts_with(p));
         if notice {
-            let body = rest[label.len()..].trim_start_matches(']').trim();
-            let first = body.lines().next().unwrap_or("");
-            return UserText::Notice(if first.is_empty() { label.to_string() } else { format!("{label}: {first}") });
+            let (title, detail) = notice_parts(text);
+            return UserText::Notice { title, detail };
         }
         // A computer app sent it in the person's name: its label is shown in its place, and the rest as the message.
         if let Some(app) = label.strip_prefix("Via app: ") {
@@ -517,6 +523,51 @@ fn classify_user_text(text: &str) -> UserText {
         }
     }
     UserText::Person(text.to_string())
+}
+
+/// The most characters a notice's title has, as in the web app.
+const NOTICE_TITLE: usize = 120;
+
+/// A notice's title, and its whole text when that says more than the title does.
+fn notice_parts(text: &str) -> (String, Option<String>) {
+    let text = text.trim();
+    let (title, whole) = match trigger_parts(text) {
+        // What the trigger was told to do is left for the detail.
+        Some((name, body)) => (format!("Trigger: {name}"), body.is_empty()),
+        None => match text.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+            Some((label, body)) => {
+                let body = body.trim();
+                let first = body.lines().next().unwrap_or("").trim();
+                match first.strip_prefix("It ").filter(|_| label.starts_with("Coding thread ")) {
+                    Some(outcome) => {
+                        let outcome = outcome.trim_end_matches('.');
+                        (format!("{label} {outcome}"), body.trim_end_matches('.').strip_prefix("It ") == Some(outcome))
+                    }
+                    None if first.is_empty() => (label.to_string(), true),
+                    None => (format!("{label}: {first}"), body == first),
+                }
+            }
+            None => {
+                let first = text.lines().next().unwrap_or("").trim();
+                (first.to_string(), text == first)
+            }
+        },
+    };
+    let capped = title.chars().count() > NOTICE_TITLE;
+    let title = if capped { truncate(&title, NOTICE_TITLE - 1) } else { title };
+    (title, (capped || !whole).then(|| text.to_string()))
+}
+
+/// The name and instruction of a `[Trigger "name" id] …` message. The name may itself hold brackets or quotes.
+fn trigger_parts(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("[Trigger \"")?;
+    let line = rest.lines().next()?;
+    line.match_indices("\" ").find_map(|(at, quote)| {
+        let id_at = at + quote.len();
+        let end = id_at + line[id_at..].find(']')?;
+        let id = &line[id_at..end];
+        (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| (&line[..at], rest[end + 1..].trim()))
+    })
 }
 
 /// A heading line of the agent's summarized reasoning (`**Comparing flight prices**`).
@@ -736,7 +787,7 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                 }
                 let item = match classify_user_text(&text) {
                     UserText::Person(text) => Item::User { id: message.id.clone(), text, images, sources, timestamp: message.timestamp },
-                    UserText::Notice(text) => Item::System { id: message.id.clone(), text, compaction: false },
+                    UserText::Notice { title, detail } => Item::System { id: message.id.clone(), text: title, detail, compaction: false },
                     UserText::Hidden => continue,
                 };
                 flush(&mut items, &mut steps, &mut first_at, last_at, false, after.as_deref());
@@ -745,16 +796,16 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
             }
             Role::Notice => {
                 let raw = message.text();
-                let text = if message.compaction {
+                let (text, detail) = if message.compaction {
                     let cleaned = extract_compaction_summary(&raw);
-                    if cleaned.is_empty() { "Earlier messages were summarized.".to_string() } else { cleaned }
+                    (if cleaned.is_empty() { "Earlier messages were summarized.".to_string() } else { cleaned }, None)
                 } else {
-                    raw
+                    notice_parts(&raw)
                 };
                 if !text.trim().is_empty() {
                     flush(&mut items, &mut steps, &mut first_at, last_at, false, after.as_deref());
                     after = Some(message.id.clone());
-                    items.push(Item::System { id: message.id.clone(), text, compaction: message.compaction });
+                    items.push(Item::System { id: message.id.clone(), text, detail, compaction: message.compaction });
                 }
             }
             Role::Tool => {
@@ -1037,6 +1088,42 @@ mod tests {
         assert!(matches!(&items[0], Item::System { text, .. } if text == "Approval a1: Approved: rename the agent"));
         assert!(matches!(&items[1], Item::User { text, .. } if text == "my own words"));
         assert!(matches!(&items[2], Item::User { text, .. } if text == "summarize this"));
+    }
+
+    fn notice(said: &str) -> (String, Option<String>) {
+        match build_transcript(&[msg("1", Role::User, vec![text(said)], 0)], None, &[], false).remove(0) {
+            Item::System { text, detail, .. } => (text, detail),
+            other => panic!("not a notice: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_trigger_notice_is_titled_by_its_name_and_keeps_its_instruction() {
+        let said = "[Trigger \"Verify Pim.app PR #260 install\" tg_01abc] Check that the app installs.\n\n(Due at 2026-12-26T10:00:00.000Z.)";
+        assert_eq!(notice(said), ("Trigger: Verify Pim.app PR #260 install".to_string(), Some(said.to_string())));
+        let odd = "[Trigger \"A [b] \"c\" d\" tg_2] go";
+        assert_eq!(notice(odd).0, "Trigger: A [b] \"c\" d");
+    }
+
+    #[test]
+    fn a_scheduled_task_or_approval_notice_has_detail_only_when_there_is_more_to_say() {
+        assert_eq!(notice("[Scheduled task] Check the mail"), ("Scheduled task: Check the mail".to_string(), None));
+        let said = "[Scheduled task daily] Check the mail\nand the calendar";
+        assert_eq!(notice(said), ("Scheduled task daily: Check the mail".to_string(), Some(said.to_string())));
+        assert_eq!(notice("[Approval a1] Approved: rename the agent"), ("Approval a1: Approved: rename the agent".to_string(), None));
+        let said = format!("[Approval a1] Approved: {}", "é".repeat(300));
+        let (title, detail) = notice(&said);
+        assert_eq!(title.chars().count(), 120);
+        assert!(title.ends_with('…'), "{title}");
+        assert_eq!(detail, Some(said));
+    }
+
+    #[test]
+    fn a_coding_thread_notice_says_how_the_turn_ended() {
+        let said = "[Coding thread abc123] It finished its turn.\nState: idle.\nIt last said:\nDone.";
+        assert_eq!(notice(said), ("Coding thread abc123 finished its turn".to_string(), Some(said.to_string())));
+        assert_eq!(notice("[Coding thread abc123] It failed."), ("Coding thread abc123 failed".to_string(), None));
+        assert_eq!(notice("[Coding thread abc123] Stalled: no progress."), ("Coding thread abc123: Stalled: no progress.".to_string(), None));
     }
 
     #[test]

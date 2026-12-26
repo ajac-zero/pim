@@ -21,6 +21,7 @@ mod attach;
 mod codemode;
 mod coding;
 mod followup;
+mod notice;
 mod outpost;
 mod pages;
 mod paste;
@@ -153,6 +154,10 @@ impl Harness {
     }
 
     fn boot_with(fake: Arc<Fake>, store: Arc<MemoryStore>, scene: fn(&mut Pim), attach: bool) -> Harness {
+        Self::boot_sized(fake, store, scene, attach, (1180.0, 1000.0))
+    }
+
+    fn boot_sized(fake: Arc<Fake>, store: Arc<MemoryStore>, scene: fn(&mut Pim), attach: bool, size: (f32, f32)) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let app = App::new(crate::app::spec());
         let handle = app.handle();
@@ -169,7 +174,7 @@ impl Harness {
             let client = pim.client_for(Credentials::new(ServerUrl::parse(SERVER).unwrap(), TOKEN));
             pim.attach(client);
         }
-        let mut rt = app.with_state(pim).headless_runtime((1180.0, 1000.0), Env::new(true, 1.0));
+        let mut rt = app.with_state(pim).headless_runtime(size, Env::new(true, 1.0));
         rt.frame(0.0);
         Harness { rt, fake, store, dir }
     }

@@ -334,7 +334,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit) -> El {
                     Item::Activity { id, steps, .. } => {
                         meta(&format!("Used {} step{}", steps.len(), if steps.len() == 1 { "" } else { "s" }), t.muted_foreground).key(format!("coding-{id}"))
                     }
-                    Item::System { id, text: line, .. } => meta(line, t.muted_foreground).wrap().key(format!("coding-system-{id}")),
+                    Item::System { id, text: line, .. } => meta(line, t.muted_foreground).w_full().wrap().wrap_anywhere().key(format!("coding-system-{id}")),
                     Item::Queued { .. } => continue,
                 });
             }

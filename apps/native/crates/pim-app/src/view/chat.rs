@@ -471,7 +471,7 @@ fn render_node_body(
             stack = stack.child(user_meta);
             row().w_full().justify_end().items_end().hover_group().child(stack)
         }
-        NodeKind::System { text: line } => row().key(format!("system-{}", node.id)).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
+        NodeKind::System { text: title, detail } => event_notice(s, &node.id, title, detail.as_deref(), t),
         NodeKind::Compaction { summary, .. } => {
             let _ = is_reply_target;
             let raw_summary = summary.trim();
@@ -583,6 +583,73 @@ fn render_node_body(
             content
         }
     }
+}
+
+/// Something Pim or another agent told the agent: a centered muted line, which, when there is more to read than its
+/// title, opens a card with the whole of it (the web app's `EventNotice`). Nothing in it can widen the column.
+fn event_notice(s: &Pim, id: &str, title: &str, detail: Option<&str>, t: &Tokens) -> El {
+    let icon = if title.starts_with("Trigger:") || title.starts_with("Scheduled task") {
+        LucideIcon::Clock
+    } else if title.starts_with("Coding thread ") {
+        LucideIcon::Code2
+    } else if title.starts_with("Approval ") {
+        LucideIcon::ShieldCheck
+    } else {
+        LucideIcon::Bell
+    };
+    let expand_key = format!("notice-{id}");
+    let open = detail.is_some() && s.expanded.contains(&expand_key);
+    let mut line = row().key(format!("notice-toggle-{id}")).min_w(0.0).shrink().px(10.0).py(4.0).gap(6.0).radius(8.0).center_y().child(icon_el(
+        icon,
+        13.0,
+        t.muted_foreground,
+    ));
+    let label = meta(title, t.muted_foreground).key(format!("notice-title-{id}"));
+    if detail.is_some() {
+        let toggle_key = expand_key.clone();
+        line = line
+            .role("button")
+            .label(title.to_string())
+            .help(if open { "Hide notice" } else { "Show notice" })
+            .expanded(open)
+            .focusable(true)
+            .hover_fill(t.muted)
+            .child(label.truncate())
+            .child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 12.0, t.muted_foreground))
+            .on_press(move |s: &mut Pim| {
+                if !s.expanded.remove(&toggle_key) {
+                    s.expanded.insert(toggle_key.clone());
+                }
+            });
+    } else {
+        line = line.child(label.min_w(0.0).shrink().wrap().wrap_anywhere());
+    }
+    let mut notice = col().key(format!("system-{id}")).w_full().min_w(0.0).gap(8.0).child(row().w_full().min_w(0.0).justify_center().child(line));
+    if let Some(whole) = detail.filter(|_| open) {
+        notice = notice.child(
+            col()
+                .key(format!("notice-card-{id}"))
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(12.0)
+                .radius(10.0)
+                .continuous_corners()
+                .fill(t.muted)
+                .border(1.0, t.border)
+                .child(
+                    text(whole.to_string())
+                        .key(format!("notice-detail-{id}"))
+                        .w_full()
+                        .font(font(META, 400.0).mono())
+                        .color(t.muted_foreground)
+                        .wrap()
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
+        );
+    }
+    notice
 }
 
 /// Subtle per-message action pill (`Reply`, `Retry`, `Compact`, `Copy`); highlights in Apple cobalt when active.

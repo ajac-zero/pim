@@ -38,7 +38,10 @@ pub enum NodeKind {
         server_synced: bool,
     },
     System {
+        /// The notice's one-line title.
         text: String,
+        /// The whole notice, when it says more than the title does.
+        detail: Option<String>,
     },
 }
 
@@ -153,10 +156,13 @@ impl ConversationTree {
                     self.replace_gone(parent.as_deref(), &id, &listed);
                     parent = Some(id);
                 }
-                Item::System { id, text, compaction } => {
+                Item::System { id, text, detail, compaction } => {
                     pending_activity = None;
-                    let kind =
-                        if compaction { NodeKind::Compaction { summary: text, compacted_turns: turn, server_synced: true } } else { NodeKind::System { text } };
+                    let kind = if compaction {
+                        NodeKind::Compaction { summary: text, compacted_turns: turn, server_synced: true }
+                    } else {
+                        NodeKind::System { text, detail }
+                    };
                     self.upsert_server_node(id.clone(), parent.clone(), kind, 0, turn);
                     self.replace_gone(parent.as_deref(), &id, &listed);
                     parent = Some(id);
@@ -424,7 +430,7 @@ impl ConversationTree {
                 let label = if s.is_empty() { format!("Compacted ({compacted_turns} turns)") } else { format!("Compacted · {}", truncate(s, 34)) };
                 (MinimapRole::Compaction, label)
             }
-            NodeKind::System { text } => (MinimapRole::System, truncate(first_line(text), 42)),
+            NodeKind::System { text, .. } => (MinimapRole::System, truncate(first_line(text), 42)),
         };
         out.push(MinimapRow {
             id: node.id.clone(),

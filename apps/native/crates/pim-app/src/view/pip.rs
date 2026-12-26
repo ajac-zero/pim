@@ -164,7 +164,7 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
                 }
                 NodeKind::Compaction { summary, .. } => {
                     shown += 1;
-                    messages = messages.child(meta(&format!("Compacted: {summary}"), t.muted_foreground));
+                    messages = messages.child(meta(&format!("Compacted: {summary}"), t.muted_foreground).w_full().truncate());
                 }
                 _ => {}
             }

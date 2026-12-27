@@ -727,6 +727,40 @@ real("the default agent host", () => {
 		expect((await results("coding_start")).at(-1)).toContain(selected[0].thread_id);
 		void forgeDb;
 	}, 120_000);
+	it("starts an Amp thread on an Amp project an all-repositories grant covers, and tells a bad address from a missing grant", async () => {
+		const project = "https://ampcode.com/@ajac-zero/baku-modeling";
+		const profile = { provider: "openai", model: "gpt-6.1-sol" };
+		const given = await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["coding:start"], repositories: ["*"] });
+		expect(given.status).toBe(201);
+		const start = async (repo: string, harness?: string) => {
+			await say("start on the Amp project", toolUse(fauxToolCall("coding_start", { task: "Fit the model", repo, profile, ...(harness ? { harness } : {}) })));
+			return (await results("coding_start")).at(-1)!;
+		};
+		const threads = async () => (await d.stack.admin.query("SELECT harness, repo FROM pim_forge.forge_threads WHERE owner_id = $1 AND task = 'Fit the model' ORDER BY created_at", [ownerId])).rows;
+		const first = await start(project, "amp");
+		expect(await threads(), first).toEqual([{ harness: "amp", repo: project }]);
+		// Only Amp can clone it, so it is what an unnamed harness means, even where a sandbox pool exists.
+		await d.stack.admin.query("UPDATE pim_forge.forge_pools SET enabled = true");
+		const second = await start(`${project}.git`);
+		expect(await threads(), second).toEqual([{ harness: "amp", repo: project }, { harness: "amp", repo: project }]);
+		expect(await start(project, "pi")).toMatch(/only the amp harness/);
+		await d.stack.admin.query("UPDATE pim_forge.forge_pools SET enabled = false");
+		const bad = await start("https://ampcode.com/threads/T-1", "amp");
+		expect(bad).toMatch(/Not a supported repository address/);
+		expect(bad).not.toMatch(/repository-not-granted/);
+		expect(await threads()).toHaveLength(2);
+		expect((await web.call("DELETE", `/api/admin/coding-grants/${ownerId}/${given.json.grantId}`)).status).toBe(200);
+
+		// A grant that names the project or its owner reaches Forge too, whichever way the admin spelled it, and covers nothing else.
+		for (const [granted, count] of [[project, 3], ["ampcode.com/@ajac-zero/*", 4]] as const) {
+			const narrow = await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["coding:start"], repositories: [granted] });
+			const answer = await start(project, "amp");
+			expect(await threads(), answer).toHaveLength(count);
+			expect(await start("https://ampcode.com/@someone/baku-modeling", "amp")).toMatch(/repository-not-granted/);
+			expect((await web.call("DELETE", `/api/admin/coding-grants/${ownerId}/${narrow.json.grantId}`)).status).toBe(200);
+			expect((await d.stack.admin.query("SELECT 1 FROM pim_forge.forge_grants WHERE subject_id = $1 AND revoked_at IS NULL AND source_grant_id = $2", [ownerId, narrow.json.grantId])).rowCount).toBe(0);
+		}
+	}, 120_000);
 	it("manages agents and triggers", async () => {
 		await say("set things up", toolUse(fauxToolCall("create_agent", { name: "Poet", description: "Writes verse", instructions: "Answer in verse." })));
 		const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Poet'")).rows[0].id as string;

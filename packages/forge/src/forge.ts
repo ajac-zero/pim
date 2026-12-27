@@ -7,6 +7,7 @@ import { pageTranscript, transcriptOutput } from "@pim/coding/transcript";
 import type { TranscriptMessage } from "@pim/shared/transcript";
 import { museModelProblem } from "@pim/shared/harnesses";
 import type { HarnessQuotaDelta, HarnessQuotaSnapshot } from "@pim/shared/quota";
+import { AMP_PROJECT_HARNESS, ampProjectUrl, isAmpProject, isRepository, UNSUPPORTED_REPOSITORY } from "@pim/contracts/authz";
 import { type Actor, Authz, assertCapability, assertPushBranch, repoName, type Permission } from "./authz";
 import { resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type QuiesceHandle } from "./compute";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
@@ -79,6 +80,8 @@ export type SteerResult = { queued: boolean; delivery: SteerDelivery; pendingBef
 export type ThreadView = Omit<ThreadRow, "gatewayNonce" | "leaseHolder"> & { capabilities: ReturnType<typeof capabilitiesOf>; waiting: ThreadWaiting; quota: HarnessQuotaSnapshot | null; lastQuotaDelta: HarnessQuotaDelta | null };
 
 export type StartRequest = { operationId: string; harness?: Harness; task: string; repo: string; ref?: string; chatId?: string; budgetUsd?: number | null; pool?: string; /** Pins to this sandbox provider's first usable pool instead of naming one. */ provider?: string; /** The model it runs on; required, as { providerId, model } (`provider` is accepted for `providerId`). */ profile?: object; /** A thread of the same person that this one continues from. */ parent?: string; /** Runs on this paired outpost of the actor's (by computer id): the destination is registered idempotently and the placement persisted, so the thread stays on that machine. Never falls back to a hosted pool. */ computerId?: string; /** The outpost connection incarnation captured when the caller scoped to the device; persisted with the placement for the record. Liveness is revalidated by the caller before execution. */ outpostIncarnation?: string };
+const AMP_PROJECT_UNREACHABLE = "Pim has no access to a repository Amp hosts, so it can't diff it, open a pull request or merge: do that in the Amp thread";
+
 export type ThreadDiff = { source: "workspace" | "orb"; diff: string; unpushedOrb: boolean; since: string | null; head: string | null; truncated: boolean; /** Set when the live checkout lacked the requested commit and a capped DB diff fallback was returned instead (partial forensic record, not full recovery). */ fallback?: "stored_diff" };
 export type Gated<T> = ({ status: "done" } & T) | { status: "approval_required"; approvalId: string };
 
@@ -257,7 +260,10 @@ export class Forge {
 		if (!(HARNESSES as readonly string[]).includes(harness)) throw new ForgeError("invalid", `Unknown harness ${harness}`);
 		if (typeof req.task !== "string" || !req.task.trim()) throw new ForgeError("invalid", "A coding thread needs a task");
 		if (typeof req.operationId !== "string" || !req.operationId || req.operationId.length > 200) throw new ForgeError("invalid", "A coding thread needs an operationId");
-		if (!repoName(req.repo)) throw new ForgeError("invalid", `Not a repository: ${req.repo}`);
+		if (!repoName(req.repo) || !isRepository(req.repo)) throw new ForgeError("invalid", UNSUPPORTED_REPOSITORY);
+		const ampProject = ampProjectUrl(req.repo);
+		if (isAmpProject(req.repo) && !ampProject) throw new ForgeError("invalid", UNSUPPORTED_REPOSITORY);
+		if (ampProject && harness !== "amp") throw new ForgeError("invalid", AMP_PROJECT_HARNESS);
 		if (harness === "amp" && ((req.pool && req.pool !== "orbs") || (req.provider && !["orbs", "amp-http"].includes(req.provider)))) throw new ForgeError("invalid", "Amp threads run in orbs, not in a pool");
 		// A scoped start on the person's own outpost: validated and registered here, never falling back to a hosted
 		// pool. Vendor-cloud harnesses (Amp Orbs) have no workspace of their own to run in, so they are refused with
@@ -287,7 +293,8 @@ export class Forge {
 		const parent = req.parent ? (await this.own(actor, req.parent)).threadId : null;
 		// A bare `owner/name` is stored in its canonical URL spelling (on the default git host),
 		// so every later reader, the broker's included, sees one form; a URL keeps its own host.
-		const storedRepo = req.repo.trim().includes("://") ? req.repo.trim() : `https://github.com/${repoName(req.repo)}`;
+		// An Amp project is stored in the one spelling Amp is asked about it by.
+		const storedRepo = ampProject ?? (req.repo.trim().includes("://") ? req.repo.trim() : `https://github.com/${repoName(req.repo)}`);
 		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: storedRepo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile, limits: parent ? { parent } : null });
 		if (created) {
 			await this.c.store.locked(thread.threadId, async (q) => {
@@ -694,6 +701,7 @@ export class Forge {
 	async diff(actor: Actor, ref: string, o: { since?: string; head?: string } = {}): Promise<ThreadDiff> {
 		let t = await this.own(actor, ref);
 		if (capabilitiesOf(t.harness).diff === "remote-git-host") {
+			if (isAmpProject(t.repo)) throw new ForgeError("unsupported", AMP_PROJECT_UNREACHABLE);
 			const branch = o.head ?? (t.orb?.branch as string | undefined);
 			const raw = branch ? await this.c.git.remoteDiff(t.repo, branch, o.since) : null;
 			// The orb's work is only visible once it's on the git host: say so instead of showing an empty diff.
@@ -895,6 +903,8 @@ export class Forge {
 	/** Permission, then (when the grant says so) a human's yes. A permission is not an approval: both are required where policy says. */
 	private async gate(actor: Actor, permission: Permission, action: string, t: ThreadRow): Promise<{ approvalId: string } | null> {
 		const d = await this.allow(actor, permission, t);
+		// Refused before anyone is asked to approve what Pim has no way to do.
+		if (isAmpProject(t.repo)) throw new ForgeError("unsupported", AMP_PROJECT_UNREACHABLE);
 		if (d.requiresApproval && !(await this.c.authz.approved(t.threadId, action))) return { approvalId: await this.c.authz.requestApproval(t.threadId, action) };
 		return null;
 	}

@@ -110,13 +110,29 @@ export type AuthzError = ForbiddenError | CapabilityUnavailableError | ApprovalR
 /** The host a repository with none named is on: where Forge reads a bare `owner/name`. */
 export const DEFAULT_GIT_HOST = "github.com";
 
+/** The host Amp serves the repositories it hosts on, as `https://ampcode.com/@owner/project`. Only there is an owner spelled with `@`. */
+const AMP_PROJECT_HOST = "ampcode.com";
+
+/** What a person is told when what they named is no repository at all, which no grant would change. */
+export const UNSUPPORTED_REPOSITORY = "Not a supported repository address. Use https://github.com/<owner>/<name>, the same on the deployment's Gitea, or an Amp project's https://ampcode.com/@<owner>/<project>.";
+
+/** What a person is told when they name another harness for a repository Amp hosts. */
+export const AMP_PROJECT_HARNESS = "An Amp project's repository is one only the amp harness can work on";
+
 type RepositoryRef = { readonly host: string | null; readonly owner: string; readonly name: string };
 
-/** `owner/name`, `owner/*`, `host/owner/name`, `host/owner/*` or a repository URL (`.git` and a trailing slash dropped), in lower case; null when it is none of them. `*` alone is `{ owner: "*", name: "*" }`. */
+/** `owner/name`, `owner/*`, `host/owner/name`, `host/owner/*` or a repository URL (`.git` and a trailing slash dropped), in lower case; null when it is none of them. `*` alone is `{ owner: "*", name: "*" }`. On Amp's host it is `ampcode.com/@owner/project` or `ampcode.com/@owner/*` and nothing else. */
 function parseRepository(text: string): RepositoryRef | null {
+	// Every name is ASCII; lower-casing a look-alike such as U+212A (the Kelvin sign) would turn it into one.
+	if (!/^[\x20-\x7e]*$/.test(text.trim())) return null;
 	const trimmed = text.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "");
 	if (trimmed === "*") return { host: null, owner: "*", name: "*" };
 	const parts = trimmed.split("/");
+	if (parts[0] === AMP_PROJECT_HOST) {
+		const [host, owner = "", name = ""] = parts;
+		const project = name === "*" || (/^[a-z0-9_.-]+$/.test(name) && !/^\.{1,2}$|\.git$/.test(name));
+		return parts.length === 3 && !/[?#]/.test(text) && /^@[a-z0-9][a-z0-9_.-]*$/.test(owner) && project ? { host, owner, name } : null;
+	}
 	if (parts.length < 2 || parts.length > 3 || !parts.every((part) => /^[a-z0-9_.:-]+$/.test(part) || part === "*")) return null;
 	const [name, owner, host] = [parts.at(-1)!, parts.at(-2)!, parts.length === 3 ? parts[0]! : null];
 	return owner === "*" || host === "*" ? null : { host, owner, name };
@@ -126,6 +142,23 @@ function parseRepository(text: string): RepositoryRef | null {
 export function normalizeRepository(text: string): string | null {
 	const ref = parseRepository(text);
 	return ref ? (ref.owner === "*" ? "*" : `${ref.host ? `${ref.host}/` : ""}${ref.owner}/${ref.name}`) : null;
+}
+
+/** Whether `text` names one repository, rather than a pattern or nothing at all. */
+export function isRepository(text: string): boolean {
+	const ref = parseRepository(text);
+	return ref !== null && ref.owner !== "*" && ref.name !== "*";
+}
+
+/** Whether `text` names a repository Amp hosts, which only Amp can reach. */
+export function isAmpProject(text: string): boolean {
+	return isRepository(text) && parseRepository(text)!.host === AMP_PROJECT_HOST;
+}
+
+/** The one spelling Amp is asked about a project by, `https://ampcode.com/@owner/project`, from a URL of it with or without `.git` and a trailing slash; null when `text` is anything else. */
+export function ampProjectUrl(text: string): string | null {
+	const url = /^https:\/\/ampcode\.com\/(@[^/?#]+\/[^/?#]+?)(?:\.git)?\/*$/i.exec(text.trim());
+	return url && isRepository(text) ? `https://${AMP_PROJECT_HOST}/${url[1]}` : null;
 }
 
 /**

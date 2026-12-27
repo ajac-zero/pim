@@ -1,4 +1,4 @@
-import { type AuthzDecision, type AuthzRequest, type Authorizer as AuthorizerContract, ApprovalRequiredError, CapabilityUnavailableError, CODING_PERMISSIONS, type CodingGrant, type CodingPermission, ForbiddenError, normalizeRepository, type ResourceQuota, repositoryAllowed, type StandingApproval, standingApprovalCovers } from "@pim/contracts/authz";
+import { AMP_PROJECT_HARNESS, type AuthzDecision, type AuthzRequest, type Authorizer as AuthorizerContract, ApprovalRequiredError, CapabilityUnavailableError, CODING_PERMISSIONS, type CodingGrant, type CodingPermission, ForbiddenError, isAmpProject, isRepository, normalizeRepository, type ResourceQuota, repositoryAllowed, type StandingApproval, standingApprovalCovers, UNSUPPORTED_REPOSITORY } from "@pim/contracts/authz";
 import { type AccountRole, type AccountStatus, effectivePrincipal, OwnerId, type Principal } from "@pim/contracts/identity";
 import type { Db, Tx } from "./db.ts";
 import { BadRequestError, GoneError, NotFoundError, RefusedError, UnauthorizedError } from "./errors.ts";
@@ -115,8 +115,11 @@ export class Authorizer implements AuthorizerContract {
 		const grants = await this.codingGrants(request.ownerId);
 		const covering = grants.filter((g) => g.permissions.includes(action));
 		if (!covering.length) throw new ForbiddenError(action, "no-coding-grant");
+		// An address that names no repository is a mistake in the request, not a missing grant: wider access wouldn't fix it.
+		if (resource.repository && !isRepository(resource.repository)) throw new BadRequestError(UNSUPPORTED_REPOSITORY);
 		// A thread that runs in an Amp orb takes no compute pool, so the grant needs none for it; every other harness runs in a pool.
 		const amp = resource.harness === "amp";
+		if (resource.repository && resource.harness && !amp && isAmpProject(resource.repository)) throw new BadRequestError(AMP_PROJECT_HARNESS);
 		if (action === "coding:start" && !amp && !covering.some((g) => g.pools.length)) throw new CapabilityUnavailableError("coding", "no compute pool is granted or configured for this owner");
 		if (resource.repository && !covering.some((g) => repositoryAllowed(g.repositories, resource.repository!))) throw new ForbiddenError(action, "repository-not-granted");
 		if (resource.pool && !amp && !covering.some((g) => g.pools.includes(resource.pool!))) throw new ForbiddenError(action, "pool-not-granted");
@@ -155,7 +158,7 @@ export class Authorizer implements AuthorizerContract {
 	async grantCoding(admin: Principal, input: { ownerId: string; permissions: CodingPermission[]; pools?: string[]; repositories?: string[]; quota?: ResourceQuota }): Promise<string> {
 		await this.enforce(admin, "admin:grants");
 		if (!input.permissions.length || !input.permissions.every((p) => CODING_ACTIONS.has(p))) throw new BadRequestError(`Permissions are some of ${CODING_PERMISSIONS.join(", ")}`);
-		const repositories = (input.repositories ?? []).map((r) => normalizeRepository(r) ?? (() => { throw new BadRequestError(`Not a repository or pattern: ${r}`); })());
+		const repositories = (input.repositories ?? []).map((r) => normalizeRepository(r) ?? (() => { throw new BadRequestError(`Not a repository or pattern: ${r}${r.includes("@") ? " (an Amp project is ampcode.com/@<owner>/<project>, or ampcode.com/@<owner>/*)" : ""}`); })());
 		const account = await this.account(input.ownerId);
 		if (!account || account.status === "deleting" || account.status === "deleted") throw new NotFoundError("No such account");
 		if (account.role === "guest") throw new RefusedError("A guest is never given coding access.", "guest");

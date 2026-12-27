@@ -331,6 +331,7 @@ it("zooms the code editor from the header, remembers it, and shows the controls 
     setItem: (key: string, value: string) => items.set(key, value),
     removeItem: (key: string) => items.delete(key),
   });
+  vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
   read.mockResolvedValue({ bytes: new TextEncoder().encode("x"), sha256: "h" });
   const client = new QueryClient({
     defaultOptions: { queries: { staleTime: Infinity } },

@@ -27,3 +27,5 @@ pnpm --filter pim-web test       # reducer tests
 pnpm --filter pim-web typecheck
 pnpm --filter pim-web lint
 ```
+
+Tests run with no server: stub what a test fetches, or its file fails (`src/test/setup.ts`).

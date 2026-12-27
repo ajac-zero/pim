@@ -15,6 +15,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+/**
+ * The frame shows as soon as React draws it, a moment before the effect that
+ * listens for its messages; one sent in between is dropped, not queued.
+ */
+const listening = () =>
+  act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+
 it("isolates the frame and admits file calls only from that frame's opaque origin", async () => {
   const calls = vi.fn().mockImplementation(
     async () =>
@@ -38,6 +45,7 @@ it("isolates the frame and admits file calls only from that frame's opaque origi
   const frame = (await screen.findByTitle(
     "Static editor",
   )) as HTMLIFrameElement;
+  await listening();
   expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
   expect(frame.src).toContain("path=%2Fworkspace%2Fdocs%2Ftest.md");
   expect(frame.src).toContain("root=%2Fworkspace%2Fdocs");
@@ -82,10 +90,7 @@ it("isolates the frame and admits file calls only from that frame's opaque origi
       }),
     );
   });
-  // The default 1s waitFor budget is too tight for the loaded CI runners this runs on; the assertion is unchanged.
-  await waitFor(() => expect(calls).toHaveBeenCalledTimes(2), {
-    timeout: 10_000,
-  });
+  expect(calls).toHaveBeenCalledTimes(2);
   expect(calls.mock.calls[1]?.[0]).toBe("/api/computer-apps/id/files/read");
   expect(JSON.parse(calls.mock.calls[1]?.[1].body)).toEqual({
     args: data.args,
@@ -153,6 +158,7 @@ const mountChatApp = async (
   );
   render(<ComputerAppView appId="id" chat={props.chat} />);
   const frame = (await screen.findByTitle("Sketchpad")) as HTMLIFrameElement;
+  await listening();
   let id = 0;
   const call = (
     op: "compose" | "send",

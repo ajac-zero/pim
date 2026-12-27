@@ -53,6 +53,8 @@ const button = () => screen.getByRole("button");
 
 beforeEach(() => {
   lastCallMinutesAgo = null;
+  // No server here: what the test doesn't give the query client isn't found.
+  vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
   vi.stubGlobal("localStorage", { getItem: () => "en", setItem: () => {} });
   client = new QueryClient({
     defaultOptions: {

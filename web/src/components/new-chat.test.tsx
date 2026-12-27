@@ -110,6 +110,17 @@ it("falls back to your default agent when the open chat is a temporary agent's, 
 });
 
 it("clears the saved draft when a message is submitted", async () => {
+  // The new chat is followed over a socket, which no server answers here.
+  vi.stubGlobal(
+    "WebSocket",
+    class extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      readyState = 0;
+      send() {}
+      close() {}
+    },
+  );
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

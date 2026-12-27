@@ -29,6 +29,8 @@ import {
 } from "~/lib/queries";
 
 beforeEach(() => {
+  // No server here: what the test doesn't give the query client isn't found.
+  vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
   const stored = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => stored.get(key) ?? null,

@@ -13,6 +13,7 @@ import { normalizeImagePart, sniffImage } from "../src/image";
 import { maskCode } from "../src/markdown-code";
 import { quotaDelta, type HarnessQuotaSnapshot } from "../src/quota";
 import { redact, redactSecrets } from "../src/redact";
+import { ampProjectUrl, isRepository, normalizeRepository, repositoryAllowed } from "../src/repository";
 import { thinkingLevelFor } from "../src/thinking";
 import { pimThemes } from "../src/theme-data/index";
 import { PimThemes } from "../src/themes";
@@ -465,6 +466,53 @@ describe("Pim's own themes", () => {
 				expect(theme[mode].foreground, `${theme.id} ${mode}`).toMatch(/^(#|oklch)/);
 			}
 		}
+	});
+});
+
+describe("naming repositories", () => {
+	it("matches repositories by exact name or owner wildcard only", () => {
+		expect(repositoryAllowed(["github.com/org/*"], "github.com/org/repo")).toBe(true);
+		expect(repositoryAllowed(["github.com/org/*"], "github.com/organ/repo")).toBe(false);
+		expect(repositoryAllowed(["github.com/org/repo"], "github.com/org/repo2")).toBe(false);
+		expect(repositoryAllowed([], "github.com/org/repo")).toBe(false);
+	});
+	it("matches the same repository however it is spelled, on either side", () => {
+		for (const entry of ["ajac-zero/*", "github.com/ajac-zero/*", "AJAC-zero/pim", "*"]) {
+			for (const repo of ["ajac-zero/pim", "github.com/ajac-zero/pim", "https://github.com/ajac-zero/pim.git", "https://github.com/ajac-zero/pim/"]) expect(repositoryAllowed([entry], repo), `${entry} ~ ${repo}`).toBe(true);
+		}
+		// A host in the entry pins the host; a repository with no host is on GitHub; an entry with no host covers any.
+		expect(repositoryAllowed(["github.com/ajac-zero/*"], "git.example.com/ajac-zero/pim")).toBe(false);
+		expect(repositoryAllowed(["git.example.com/ajac-zero/*"], "ajac-zero/pim")).toBe(false);
+		expect(repositoryAllowed(["ajac-zero/*"], "https://git.example.com/ajac-zero/pim")).toBe(true);
+		expect(repositoryAllowed(["ajac-zero/*"], "ajac-zero-evil/pim")).toBe(false);
+		expect(repositoryAllowed(["*"], "not a repo")).toBe(false);
+		expect(normalizeRepository("https://GitHub.com/Ajac-Zero/Pim.git")).toBe("github.com/ajac-zero/pim");
+		expect(normalizeRepository("ajac-zero/*")).toBe("ajac-zero/*");
+		expect(normalizeRepository("nonsense")).toBeNull();
+	});
+
+	it("matches an Amp project by its owner and name, and nothing that only looks like one", () => {
+		const project = "https://ampcode.com/@ajac-zero/baku-modeling";
+		for (const spelled of [project, `${project}.git`, `${project}/`, "ampcode.com/@ajac-zero/baku-modeling", "https://AmpCode.com/@Ajac-Zero/Baku-Modeling"]) expect(normalizeRepository(spelled), spelled).toBe("ampcode.com/@ajac-zero/baku-modeling");
+		for (const entry of ["*", "ampcode.com/@ajac-zero/baku-modeling", project, "ampcode.com/@ajac-zero/*"]) expect(repositoryAllowed([entry], project), entry).toBe(true);
+		// Grants for other projects and owners, and for the same names on a git host, leave it refused.
+		for (const entry of ["ampcode.com/@ajac-zero/other", "ampcode.com/@ajac/*", "github.com/ajac-zero/*", "ajac-zero/*", "ajac-zero/baku-modeling"]) expect(repositoryAllowed([entry], project), entry).toBe(false);
+		expect(repositoryAllowed(["ampcode.com/@ajac-zero/*"], "github.com/ajac-zero/baku-modeling")).toBe(false);
+		expect(ampProjectUrl(`${project}.git/`)).toBe(project);
+		for (const bad of [
+			"https://ampcode.com/threads/T-1", "https://ampcode.com/ajac-zero/baku-modeling", "https://ampcode.com/@ajac-zero", "https://ampcode.com/@/baku", "https://ampcode.com/@@ajac-zero/baku",
+			`${project}/extra`, "https://ampcode.com/@ajac-zero//baku-modeling", "https://ampcode.com/@ajac-zero/..", "https://ampcode.com/@ajac-zero/.git", `${project}.git.git`, "https://ampcode.com/x/../@ajac-zero/baku",
+			"https://ampcode.com/%40ajac-zero/baku-modeling", "https://ampcode.com/@ajac-zero%2Fbaku-modeling", "https://ampcode.com/@ajac-zero/baku%2e%2e", "https://ampcode.com\\@ajac-zero\\baku-modeling", "https://ampcode.com/@aja\u212a/baku", `${project}?ref=x`, `${project}#x`,
+			"https://ampcode.com.evil.example/@ajac-zero/baku-modeling", "https://evil-ampcode.com/@ajac-zero/baku-modeling", "https://www.ampcode.com/@ajac-zero/baku-modeling", "https://evil.example/ampcode.com/@ajac-zero/baku-modeling",
+			"https://ampcode.com@evil.example/@ajac-zero/baku-modeling", "https://user@ampcode.com/@ajac-zero/baku-modeling", "https://amp:secret@ampcode.com/@ajac-zero/baku-modeling", "https://evil.example#@ampcode.com/@ajac-zero/baku", "https://ampcode.com:8443/@ajac-zero/baku-modeling",
+			"https://github.com/@ajac-zero/baku-modeling", "@ajac-zero/baku-modeling", "@ajac-zero/*", "ssh://ampcode.com/@ajac-zero/baku-modeling",
+		]) {
+			expect(isRepository(bad), bad).toBe(false);
+			expect(ampProjectUrl(bad), bad).toBeNull();
+			expect(repositoryAllowed(["*"], bad), bad).toBe(false);
+		}
+		for (const pattern of ["ampcode.com/@ajac-zero/*", "acme/*", "*"]) expect(isRepository(pattern), pattern).toBe(false);
+		expect(ampProjectUrl("http://ampcode.com/@ajac-zero/baku-modeling")).toBeNull();
 	});
 });
 

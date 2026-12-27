@@ -9,7 +9,7 @@ import { defineExtension, defineTool, type PromptSection, type ToolRegistration 
 import { QUOTA_MESSAGE } from "@pim/app/quota";
 import type { App } from "@pim/app/app";
 import { OwnerId, PartitionId, type Principal } from "@pim/contracts/identity";
-import { isAmpProject } from "@pim/contracts/authz";
+import { isAmpProject } from "@pim/shared/repository";
 import { ExternalOperations } from "@pim/runtime/external";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { Actor } from "@pim/forge/authz";

@@ -757,9 +757,17 @@ real("the default agent host", () => {
 			const answer = await start(project, "amp");
 			expect(await threads(), answer).toHaveLength(count);
 			expect(await start("https://ampcode.com/@someone/baku-modeling", "amp")).toMatch(/repository-not-granted/);
+			// The coding page's own route is Forge's check of that copy alone.
+			const page = (repo: string) => web.call("POST", "/api/coding/threads", { repo, task: "From the coding page", harness: "amp", provider: "orbs", profile: { providerId: "openai", model: "gpt-6.1-sol" }, operationId: `page:${granted}:${repo}` });
+			expect((await page(project)).json.repo).toMatchObject({ url: project });
+			expect((await page("https://ampcode.com/@someone/baku-modeling")).status).toBe(403);
 			expect((await web.call("DELETE", `/api/admin/coding-grants/${ownerId}/${narrow.json.grantId}`)).status).toBe(200);
 			expect((await d.stack.admin.query("SELECT 1 FROM pim_forge.forge_grants WHERE subject_id = $1 AND revoked_at IS NULL AND source_grant_id = $2", [ownerId, narrow.json.grantId])).rowCount).toBe(0);
 		}
+		// Keeping Amp's host in the copy widens no other grant: one URL for a GitHub repository opens no namesake on another host.
+		const url = await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["coding:start"], repositories: ["https://github.com/solo/app"] });
+		expect((await web.call("POST", "/api/coding/threads", { repo: "https://gitea.example.test/solo/app", task: "From the coding page", harness: "amp", provider: "orbs", profile, operationId: "page:solo" })).status).toBe(403);
+		expect((await web.call("DELETE", `/api/admin/coding-grants/${ownerId}/${url.json.grantId}`)).status).toBe(200);
 	}, 120_000);
 	it("manages agents and triggers", async () => {
 		await say("set things up", toolUse(fauxToolCall("create_agent", { name: "Poet", description: "Writes verse", instructions: "Answer in verse." })));

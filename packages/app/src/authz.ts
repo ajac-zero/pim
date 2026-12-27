@@ -1,5 +1,6 @@
-import { AMP_PROJECT_HARNESS, type AuthzDecision, type AuthzRequest, type Authorizer as AuthorizerContract, ApprovalRequiredError, CapabilityUnavailableError, CODING_PERMISSIONS, type CodingGrant, type CodingPermission, ForbiddenError, isAmpProject, isRepository, normalizeRepository, type ResourceQuota, repositoryAllowed, type StandingApproval, standingApprovalCovers, UNSUPPORTED_REPOSITORY } from "@pim/contracts/authz";
+import { type AuthzDecision, type AuthzRequest, type Authorizer as AuthorizerContract, ApprovalRequiredError, CapabilityUnavailableError, CODING_PERMISSIONS, type CodingGrant, type CodingPermission, ForbiddenError, type ResourceQuota, type StandingApproval, standingApprovalCovers } from "@pim/contracts/authz";
 import { type AccountRole, type AccountStatus, effectivePrincipal, OwnerId, type Principal } from "@pim/contracts/identity";
+import { AMP_PROJECT_HARNESS, isAmpProject, isRepository, normalizeRepository, repositoryAllowed, UNSUPPORTED_REPOSITORY } from "@pim/shared/repository";
 import type { Db, Tx } from "./db.ts";
 import { BadRequestError, GoneError, NotFoundError, RefusedError, UnauthorizedError } from "./errors.ts";
 import { newId } from "./ids.ts";

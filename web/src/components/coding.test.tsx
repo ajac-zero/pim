@@ -1663,6 +1663,73 @@ describe("the repository address", () => {
     expect(bad("http://gitea.example.test/a/b")).toBe("codingRepoInvalid");
     expect(bad("https://gitea.example.test/a")).toBe("codingRepoInvalid");
   });
+
+  const project = "https://ampcode.com/@ajac-zero/baku-modeling";
+
+  it("takes an Amp project only by its own address, and only for Amp", () => {
+    const amp = (repo: string) =>
+      startProblems({ ...form, harness: "amp", repo }).repo;
+    expect(amp(project)).toBeUndefined();
+    expect(amp(`${project}.git/`)).toBeUndefined();
+    expect(startProblems({ ...form, repo: project }).repo).toBe(
+      "codingRepoAmpOnly",
+    );
+    for (const bad of [
+      "https://ampcode.com/threads/T-1",
+      "https://ampcode.com/ajac-zero/baku-modeling",
+      "http://ampcode.com/@ajac-zero/baku-modeling",
+      `${project}?ref=main`,
+      "https://ampcode.com.evil.example/@ajac-zero/baku-modeling",
+      "https://user@ampcode.com/@ajac-zero/baku-modeling",
+      "https://github.com/@ajac-zero/baku-modeling",
+    ]) {
+      expect(amp(bad), bad).toBe("codingRepoInvalid");
+    }
+  });
+
+  it("starts an Amp project with Amp alone, saying what Pim can't do with it", async () => {
+    const { api } = fakeApi();
+    renderWith(api, CodingPage, "/coding");
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: /Repository/ }),
+      { target: { value: project } },
+    );
+    expect(screen.getByText(/Pim can't diff it/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: /Task/ }), {
+      target: { value: "Fit the model" },
+    });
+    await chooseModel();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(screen.getByText(/Only Amp can work on/)).toBeTruthy();
+    expect(api.start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("radio", { name: "Amp" }));
+    expect(screen.queryByText(/Only Amp can work on/)).toBeNull();
+    typeModel("openai/gpt-6.1-sol");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+    expect(api.start.mock.calls[0]?.[0]).toMatchObject({
+      repo: project,
+      harness: "amp",
+    });
+  });
+
+  it.each([
+    ["https://gitea.example.test/acme/widgets", "acme/widgets", true],
+    ["https://github.com/acme/widgets", "acme/widgets", false],
+    [project, "@ajac-zero/baku-modeling", false],
+  ])(
+    "marks a thread on %s as Gitea's only when it is",
+    async (url, name, gitea) => {
+      const { api } = fakeApi(view({ repo: { ...view().repo, url } }));
+      threadPage(api);
+      expect(await screen.findByRole("link", { name })).toBeTruthy();
+      expect(screen.queryByText("Gitea") !== null).toBe(gitea);
+      // An Amp project's orb is prepared by Amp: Pim has no setup script for it.
+      expect(
+        screen.queryByRole("button", { name: /^Environment:/ }) !== null,
+      ).toBe(url !== project);
+    },
+  );
 });
 
 describe("the harness", () => {

@@ -3,7 +3,8 @@
 import { checkBranch } from "@pim/coding/git-broker/broker";
 import { type Db, type Row, tx } from "./db";
 import { effectivePrincipal, type Principal } from "@pim/contracts/identity";
-import { type Authorizer, type AuthzDecision, type AuthzRequest, standingApprovalCovers, repositoryAllowed } from "@pim/contracts/authz";
+import { type Authorizer, type AuthzDecision, type AuthzRequest, standingApprovalCovers } from "@pim/contracts/authz";
+import { repositoryAllowed } from "@pim/shared/repository";
 import { CapabilityUnavailableError, ForbiddenError, ForgeError } from "./errors";
 import { HARNESSES } from "./harnesses";
 

@@ -7,7 +7,7 @@ import { pageTranscript, transcriptOutput } from "@pim/coding/transcript";
 import type { TranscriptMessage } from "@pim/shared/transcript";
 import { museModelProblem } from "@pim/shared/harnesses";
 import type { HarnessQuotaDelta, HarnessQuotaSnapshot } from "@pim/shared/quota";
-import { AMP_PROJECT_HARNESS, ampProjectUrl, isAmpProject, isRepository, UNSUPPORTED_REPOSITORY } from "@pim/contracts/authz";
+import { AMP_PROJECT_HARNESS, ampProjectUrl, isAmpProject, isRepository, UNSUPPORTED_REPOSITORY } from "@pim/shared/repository";
 import { type Actor, Authz, assertCapability, assertPushBranch, repoName, type Permission } from "./authz";
 import { resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type QuiesceHandle } from "./compute";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";

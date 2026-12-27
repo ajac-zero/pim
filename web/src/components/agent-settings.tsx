@@ -103,7 +103,8 @@ export function AgentSettings({
   const { data: agents } = useQuery(agentsQuery());
   // Every agent can be deleted but the last one, which the server keeps.
   const lastOne = !!agents && agents.length <= 1;
-  const [confirming, setConfirming] = useState(false);
+  // Undefined until Delete is asked about, so Cancel gives its button the focus back.
+  const [confirming, setConfirming] = useState<boolean>();
   const isAdmin = account?.role === "admin";
   const { data: everyones } = useQuery({
     ...defaultAgentQuery(),
@@ -271,6 +272,7 @@ export function AgentSettings({
               <Button
                 size="sm"
                 variant="ghost"
+                autoFocus
                 onClick={() => setConfirming(false)}
               >
                 {t("cancel")}
@@ -288,6 +290,7 @@ export function AgentSettings({
                   : t("deleteAgentNamed", { name: agent.name })
               }
               disabled={lastOne}
+              autoFocus={confirming === false}
               onClick={() => setConfirming(true)}
             >
               <Trash2 />

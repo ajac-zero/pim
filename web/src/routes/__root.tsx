@@ -75,6 +75,7 @@ const DIALOGS = [
   "sharing",
   "discover",
   "apps",
+  "mcp",
   "new-chat",
   "computer",
   "terminal",
@@ -124,6 +125,11 @@ const DiscoverDialog = lazy(() =>
 const AppsDialog = lazy(() =>
   import("~/components/apps-dialog").then((module) => ({
     default: module.AppsDialog,
+  })),
+);
+const McpDialog = lazy(() =>
+  import("~/components/mcp-dialog").then((module) => ({
+    default: module.McpDialog,
   })),
 );
 const ComputerDialog = lazy(() =>
@@ -683,6 +689,7 @@ function AppDialogs() {
         <SharingDialog open={dialog === "sharing"} onOpenChange={close} />
         <DiscoverDialog open={dialog === "discover"} onOpenChange={close} />
         <AppsDialog open={dialog === "apps"} onOpenChange={close} />
+        <McpDialog open={dialog === "mcp"} onOpenChange={close} />
         <NewChatDialog
           open={dialog === "new-chat"}
           agent={agent}

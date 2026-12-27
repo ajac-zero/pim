@@ -67,4 +67,7 @@ it("keeps Agents and Settings in the More sheet, now that the profile menu no lo
   expect(
     screen.getByRole("link", { name: "Settings" }).getAttribute("href"),
   ).toContain("dialog=settings");
+  expect(
+    screen.getByRole("link", { name: "MCP servers" }).getAttribute("href"),
+  ).toContain("dialog=mcp");
 });

@@ -23,6 +23,7 @@ import {
   Moon,
   Palette,
   PanelLeft,
+  Plug,
   Plus,
   Search,
   Settings,
@@ -141,6 +142,7 @@ export function CommandPalette({
       | "sharing"
       | "discover"
       | "apps"
+      | "mcp"
       | "computer"
       | "terminal"
       | "agents",
@@ -234,6 +236,9 @@ export function CommandPalette({
                 )}
                 <Command.Item className={ITEM} onSelect={openDialog("apps")}>
                   <Blocks /> {t("connectedApps")}
+                </Command.Item>
+                <Command.Item className={ITEM} onSelect={openDialog("mcp")}>
+                  <Plug /> {t("mcpServers")}
                 </Command.Item>
                 {account && !account.alone && (
                   <Command.Item

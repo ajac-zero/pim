@@ -2290,10 +2290,13 @@ export const pim = {
   appDirectory: () =>
     call<{ apps: DirectoryApp[] }>("/app-directory").then((body) => body.apps),
   connectApp: (ref: string) =>
-    call<{ id: string; state: string; authUrl?: string }>("/mcp", {
-      method: "POST",
-      body: JSON.stringify({ app: ref }),
-    }),
+    call<{ id: string; state: string; authUrl?: string; error?: string }>(
+      "/mcp",
+      {
+        method: "POST",
+        body: JSON.stringify({ app: ref }),
+      },
+    ),
   removeApp: (id: string) =>
     call<{ deleted: boolean }>(`/mcp/${encodeURIComponent(id)}`, {
       method: "DELETE",

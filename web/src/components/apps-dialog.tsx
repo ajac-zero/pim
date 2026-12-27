@@ -639,8 +639,17 @@ function AppIconForm({
   );
 }
 
+function hasCredentials(url: string) {
+  try {
+    const { username, password } = new URL(url);
+    return username !== "" || password !== "";
+  } catch {
+    return false;
+  }
+}
+
 /** The admin adds a connector everyone on this Pim can connect: a remote MCP server. */
-function CreateAppForm({ onDone }: { onDone: () => void }) {
+export function CreateAppForm({ onDone }: { onDone: () => void }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const hint = useId();
@@ -662,7 +671,9 @@ function CreateAppForm({ onDone }: { onDone: () => void }) {
   });
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    create.mutate();
+    // Everyone on this Pim is shown a listed connector's address.
+    if (hasCredentials(app.url)) toast.error(t("appUrlCredentials"));
+    else create.mutate();
   };
   return (
     <form onSubmit={submit} className="space-y-3">

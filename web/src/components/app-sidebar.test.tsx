@@ -136,6 +136,7 @@ it("has Connectors and Settings in the footer's icons, which open their dialogs 
   const links = within(footer).getAllByRole("link");
   expect(links.map((link) => link.getAttribute("aria-label"))).toEqual([
     "Connectors",
+    "MCP servers",
     "Terminal",
     "Computer",
     "Settings",
@@ -517,6 +518,10 @@ it("lists Connectors always, and the Shell and Computer only where the computer 
         .getByRole("link", { name: "Connectors" })
         .getAttribute("aria-current"),
     ).toBe("page"),
+  );
+  fireEvent.click(screen.getByRole("link", { name: "MCP servers" }));
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({ dialog: "mcp" }),
   );
 });
 

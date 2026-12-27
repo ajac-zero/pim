@@ -36,6 +36,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plug,
   RotateCcw,
   Search,
   Settings,
@@ -263,8 +264,8 @@ function ManagementNav() {
 
 /**
  * The sidebar's bottom: your profile menu, then an icon for each of
- * Connectors, the Terminal, the Computer and Settings, which open as dialogs
- * over the page.
+ * Connectors, MCP servers, the Terminal, the Computer and Settings, which open
+ * as dialogs over the page.
  */
 function SidebarFooter() {
   const { t } = useI18n();
@@ -277,7 +278,7 @@ function SidebarFooter() {
     guestRequests,
   } = useNavigationState();
   const link = (
-    target: "apps" | "terminal" | "computer" | "settings",
+    target: "apps" | "mcp" | "terminal" | "computer" | "settings",
     icon: ReactNode,
     label: string,
   ) => (
@@ -311,6 +312,7 @@ function SidebarFooter() {
         />
       )}
       {link("apps", <Blocks className="size-4.5" />, t("connectedApps"))}
+      {link("mcp", <Plug className="size-4.5" />, t("mcpServers"))}
       {hasTerminal &&
         link("terminal", <Terminal className="size-4.5" />, t("terminal"))}
       {hasDesktop &&

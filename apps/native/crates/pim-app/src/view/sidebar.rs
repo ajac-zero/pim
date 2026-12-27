@@ -14,18 +14,25 @@ use crate::widgets::*;
 pub const SIDEBAR_WIDTH: f32 = 248.0;
 pub const TOP_BAR_HEIGHT: f32 = 44.0;
 
-pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
-    let top = top_bar(s, t, leading_inset);
-    let search = search_pill(s, t);
-    let favs = favorites_row(s, t);
-    let pinned = pinned_chats_section(s, t);
-    let new_chat = new_chat_row(t);
-    let chats = chat_list(s, t);
-    let footer = sidebar_footer(s, t);
+/// A row's height: the desktop's, or a finger's when the sidebar is the compact layout's drawer.
+fn tall(touch: bool, desktop: f32) -> f32 {
+    if touch { 44.0 } else { desktop }
+}
+
+/// The sidebar. With `drawer` it is that wide and drawn for a finger, as the compact layout slides it over the screen.
+pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32, drawer: Option<f32>) -> El {
+    let touch = drawer.is_some();
+    let top = top_bar(s, t, leading_inset, touch);
+    let search = search_pill(s, t, touch);
+    let favs = favorites_row(s, t, touch);
+    let pinned = pinned_chats_section(s, t, touch);
+    let new_chat = new_chat_row(t, touch);
+    let chats = chat_list(s, t, touch);
+    let footer = sidebar_footer(s, t, touch);
 
     let mut sb = col()
         .key("sidebar")
-        .w(SIDEBAR_WIDTH)
+        .w(drawer.unwrap_or(SIDEBAR_WIDTH))
         .h_full()
         .min_h(0.0)
         .fill(t.frame)
@@ -160,27 +167,29 @@ fn unread_bell(s: &Pim, t: &Tokens) -> El {
     bell
 }
 
-fn top_bar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
+fn top_bar(s: &Pim, t: &Tokens, leading_inset: f32, touch: bool) -> El {
+    let side = if touch { 40.0 } else { 28.0 };
+    let label = if touch { "Close menu" } else { "Hide sidebar" };
     let collapse = row()
         .key("sidebar-toggle")
-        .size(28.0, 28.0)
+        .size(side, side)
         .radius(8.0)
         .continuous_corners()
         .center()
         .role("button")
-        .label("Hide sidebar")
-        .help(format!("Hide sidebar ({})", shortcut("\\")))
+        .label(label)
+        .help(if touch { label.to_string() } else { format!("{label} ({})", shortcut("\\")) })
         .focusable(true)
         .hover_fill(t.frame_tile_hover)
         .child(icon_el(LucideIcon::PanelLeft, 15.5, t.muted_foreground))
-        .on_press(|s: &mut Pim| s.toggle_sidebar());
+        .on_press(move |s: &mut Pim| if touch { s.drawer_open = false } else { s.toggle_sidebar() });
 
-    let bell = unread_bell(s, t);
+    let bell = unread_bell(s, t).size(side, side);
 
     row()
         .key("sidebar-top")
         .w_full()
-        .h(TOP_BAR_HEIGHT)
+        .h(if touch { 52.0 } else { TOP_BAR_HEIGHT })
         .pr(10.0)
         .center_y()
         .window_drag()
@@ -190,12 +199,12 @@ fn top_bar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
         .child(row().gap(4.0).center_y().child(collapse).child(bell))
 }
 
-fn search_pill(s: &Pim, t: &Tokens) -> El {
+fn search_pill(s: &Pim, t: &Tokens, touch: bool) -> El {
     let open = s.palette.is_some();
     row()
         .key("hd-search")
         .w_full()
-        .h(34.0)
+        .h(tall(touch, 34.0))
         .px(10.0)
         .gap(8.0)
         .radius(10.0)
@@ -210,14 +219,14 @@ fn search_pill(s: &Pim, t: &Tokens) -> El {
         .hover_fill(t.frame_tile_hover)
         .child(icon_el(LucideIcon::Search, 14.0, t.muted_foreground))
         .child(text("Search or jump…".to_string()).font(font(12.5, 400.0)).color(t.muted_foreground).truncate().grow(1.0))
-        .child(text(shortcut("K")).font(font(11.0, 500.0)).color(t.muted_foreground.alpha(0.8)))
+        .children((!s.mobile).then(|| text(shortcut("K")).font(font(11.0, 500.0)).color(t.muted_foreground.alpha(0.8))))
         .on_press(|s: &mut Pim| {
             s.close_popover();
             s.open_palette();
         })
 }
 
-fn favorites_row(s: &Pim, t: &Tokens) -> El {
+fn favorites_row(s: &Pim, t: &Tokens, touch: bool) -> El {
     let page = s.active_page();
     let (_, tone) = s.outpost.badge();
     let outpost_dot = match tone {
@@ -227,16 +236,17 @@ fn favorites_row(s: &Pim, t: &Tokens) -> El {
         crate::outpost::Tone::Quiet => None,
     };
 
+    let tile_h = tall(touch, 34.0);
     row()
         .key("sidebar-favorites")
         .w_full()
         .gap(6.0)
-        .child(fav_tile("hd-files", LucideIcon::Folder, "Files", page == Some(PageKind::Files), None, t, |s| s.open_page(PageKind::Files)))
+        .child(fav_tile("hd-files", LucideIcon::Folder, "Files", page == Some(PageKind::Files), None, t, |s| s.open_page(PageKind::Files)).h(tile_h))
         .child(fav_tile("hd-coding", LucideIcon::Code2, "Coding", page == Some(PageKind::Coding), coding_dot(s, t), t, |s| {
             s.open_page(PageKind::Coding)
-        }))
-        .child(fav_tile("hd-apps", LucideIcon::LayoutGrid, "Apps", page == Some(PageKind::Apps), None, t, |s| s.open_page(PageKind::Apps)))
-        .child(fav_tile("hd-schedule", LucideIcon::Clock, "Schedule", page == Some(PageKind::Triggers), None, t, |s| s.open_page(PageKind::Triggers)))
+        }).h(tile_h))
+        .child(fav_tile("hd-apps", LucideIcon::LayoutGrid, "Apps", page == Some(PageKind::Apps), None, t, |s| s.open_page(PageKind::Apps)).h(tile_h))
+        .child(fav_tile("hd-schedule", LucideIcon::Clock, "Schedule", page == Some(PageKind::Triggers), None, t, |s| s.open_page(PageKind::Triggers)).h(tile_h))
         .child(fav_tile(
             "hd-computers",
             LucideIcon::Monitor,
@@ -245,7 +255,7 @@ fn favorites_row(s: &Pim, t: &Tokens) -> El {
             outpost_dot,
             t,
             |s| s.toggle_popover(Popover::Outposts),
-        ))
+        ).h(tile_h))
 }
 
 /// Lit while a coding thread works, or has output nobody has seen.
@@ -267,7 +277,7 @@ fn subthreads<'a>(s: &'a Pim, chat: &str) -> Vec<&'a CodingThread> {
 }
 
 /// A coding thread under the chat it was started from: a corner mark, its status, its task and its harness.
-fn subthread_row(s: &Pim, c: &CodingThread, t: &Tokens) -> El {
+fn subthread_row(s: &Pim, c: &CodingThread, touch: bool, t: &Tokens) -> El {
     let id = c.id.clone();
     let title = c.title();
     let active = s.active_page() == Some(PageKind::Coding) && s.coding_ui.selected.as_deref() == Some(c.id.as_str());
@@ -281,7 +291,7 @@ fn subthread_row(s: &Pim, c: &CodingThread, t: &Tokens) -> El {
     let mut r = row()
         .key(format!("sb-coding-{}", c.id))
         .w_full()
-        .h(28.0)
+        .h(tall(touch, 28.0))
         .pl(18.0)
         .pr(8.0)
         .gap(6.0)
@@ -338,7 +348,7 @@ fn fav_tile(
     tile.on_press(on_press)
 }
 
-fn pinned_chats_section(s: &Pim, t: &Tokens) -> Option<El> {
+fn pinned_chats_section(s: &Pim, t: &Tokens, touch: bool) -> Option<El> {
     if s.prefs.pinned_chats.is_empty() {
         return None;
     }
@@ -366,19 +376,19 @@ fn pinned_chats_section(s: &Pim, t: &Tokens) -> Option<El> {
 
     for sess in pinned {
         let is_active = active_chat == Some(sess.id.as_str());
-        section = section.child(chat_row(s, sess, is_active, true, t));
+        section = section.child(chat_row(s, sess, is_active, true, touch, t));
         for thread in subthreads(s, &sess.id) {
-            section = section.child(subthread_row(s, thread, t));
+            section = section.child(subthread_row(s, thread, touch, t));
         }
     }
     Some(section)
 }
 
-fn new_chat_row(t: &Tokens) -> El {
+fn new_chat_row(t: &Tokens, touch: bool) -> El {
     row()
         .key("new-chat")
         .w_full()
-        .h(32.0)
+        .h(tall(touch, 32.0))
         .px(8.0)
         .gap(8.0)
         .radius(8.0)
@@ -386,7 +396,7 @@ fn new_chat_row(t: &Tokens) -> El {
         .center_y()
         .role("button")
         .label("New Chat")
-        .help(format!("New Chat ({})", shortcut("N")))
+        .help(if touch { "New Chat".to_string() } else { format!("New Chat ({})", shortcut("N")) })
         .focusable(true)
         .hover_fill(t.frame_tile_hover)
         .child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground))
@@ -394,7 +404,7 @@ fn new_chat_row(t: &Tokens) -> El {
         .on_press(|s: &mut Pim| s.new_chat(None))
 }
 
-fn chat_list(s: &Pim, t: &Tokens) -> El {
+fn chat_list(s: &Pim, t: &Tokens, touch: bool) -> El {
     let active_chat = s.active_chat_id().map(str::to_string);
     let mut sessions: Vec<&Session> = s
         .sidebar
@@ -440,9 +450,9 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
             .child(row().px(8.0).pb(2.0).child(text(label.to_string()).font(font(10.5, 600.0)).color(t.muted_foreground)));
         for sess in group {
             let is_active = active_chat.as_deref() == Some(sess.id.as_str());
-            sec = sec.child(chat_row(s, sess, is_active, false, t));
+            sec = sec.child(chat_row(s, sess, is_active, false, touch, t));
             for thread in subthreads(s, &sess.id) {
-                sec = sec.child(subthread_row(s, thread, t));
+                sec = sec.child(subthread_row(s, thread, touch, t));
             }
         }
         list = list.child(sec);
@@ -452,7 +462,7 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
             row()
                 .key("sidebar-show-more")
                 .w_full()
-                .h(30.0)
+                .h(tall(touch, 30.0))
                 .px(8.0)
                 .radius(8.0)
                 .center()
@@ -474,7 +484,7 @@ fn chat_list(s: &Pim, t: &Tokens) -> El {
         .child(list)
 }
 
-fn chat_row(s: &Pim, sess: &Session, active: bool, _pinned: bool, t: &Tokens) -> El {
+fn chat_row(s: &Pim, sess: &Session, active: bool, _pinned: bool, touch: bool, t: &Tokens) -> El {
     let id = sess.id.clone();
     let title = sess.display_title().to_string();
     let waiting = s.approvals_for(&sess.id).count() > 0;
@@ -499,7 +509,7 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, _pinned: bool, t: &Tokens) ->
     let mut r = row()
         .key(format!("sb-chat-{}", sess.id))
         .w_full()
-        .h(32.0)
+        .h(tall(touch, 32.0))
         .pl(8.0)
         .pr(8.0)
         .gap(8.0)
@@ -530,7 +540,7 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, _pinned: bool, t: &Tokens) ->
     r.on_press(move |s: &mut Pim| s.open_chat(&id))
 }
 
-fn sidebar_footer(s: &Pim, t: &Tokens) -> El {
+fn sidebar_footer(s: &Pim, t: &Tokens, touch: bool) -> El {
     let pending = s.pending_approvals().count() + s.unread_notifications();
     let menu_active = s.popover == Some(Popover::UserMenu);
     let page = s.active_page();
@@ -547,7 +557,7 @@ fn sidebar_footer(s: &Pim, t: &Tokens) -> El {
         .key("hd-menu")
         .grow(1.0)
         .min_w(0.0)
-        .h(36.0)
+        .h(tall(touch, 36.0))
         .px(8.0)
         .gap(9.0)
         .radius(8.0)
@@ -570,9 +580,10 @@ fn sidebar_footer(s: &Pim, t: &Tokens) -> El {
         .on_press(|s: &mut Pim| s.toggle_popover(Popover::UserMenu));
 
     let settings_active = page == Some(PageKind::Settings);
+    let settings_side = tall(touch, 28.0);
     let settings_btn = row()
         .key("hd-settings")
-        .size(28.0, 28.0)
+        .size(settings_side, settings_side)
         .radius(8.0)
         .continuous_corners()
         .center()

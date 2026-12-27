@@ -7,6 +7,7 @@ use rune::{Color, El, ScrollSpec, col, el, row, spacer, text, text_input};
 use crate::hub::Creating;
 use crate::state::{Loadable, Pim};
 use crate::theme::{Appearance, Tokens};
+#[cfg(not(mobile))]
 use crate::view::outpost;
 use crate::widgets::*;
 
@@ -38,20 +39,22 @@ pub(super) fn note(loadable_error: &Option<String>, t: &Tokens) -> El {
 
 pub fn outposts(s: &Pim, t: &Tokens) -> El {
     let refresh = ghost("outposts-refresh", "Refresh", t, |s| s.load_outposts());
-    let mine = s.outpost.snap.as_ref().and_then(|snap| snap.paired.as_ref()).map(|p| p.outpost_id.clone());
-    let mut body = col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            meta(
-                "A computer you enable here can be used by your agents to run commands, work with files and browse. Nothing runs unless it is on.",
-                t.muted_foreground,
+    let mine = s.this_outpost_id().map(str::to_string);
+    let mut body = col().w_full().gap(12.0);
+    #[cfg(not(mobile))]
+    if !s.mobile {
+        body = body
+            .child(
+                meta(
+                    "A computer you enable here can be used by your agents to run commands, work with files and browse. Nothing runs unless it is on.",
+                    t.muted_foreground,
+                )
+                .wrap(),
             )
-            .wrap(),
-        )
-        .child(outpost::this_computer(s, t))
-        .child(el().h(4.0))
-        .child(meta("Your other computers", t.muted_foreground));
+            .child(outpost::this_computer(s, t))
+            .child(el().h(4.0));
+    }
+    body = body.child(meta(if s.mobile { "Your computers" } else { "Your other computers" }, t.muted_foreground));
     body = body.child(note(&s.outposts.error, t));
     let others: Vec<&Outpost> = s.outposts.data.iter().flatten().filter(|o| Some(&o.id) != mine.as_ref()).collect();
     match &s.outposts {
@@ -266,8 +269,10 @@ fn card(title: &str, t: &Tokens, rows: Vec<El>) -> El {
 }
 
 fn setting_row(label: &str, value: El, t: &Tokens) -> El {
+    // A value too wide for a phone goes under its label.
     row()
         .w_full()
+        .flex_wrap()
         .min_h(48.0)
         .px(16.0)
         .py(8.0)
@@ -302,7 +307,7 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
         t,
         vec![setting_row(
             "Theme",
-            row().gap(8.0).child(choice("theme-light", Appearance::Light.label(), Appearance::Light)).child(choice(
+            row().flex_wrap().gap(8.0).child(choice("theme-light", Appearance::Light.label(), Appearance::Light)).child(choice(
                 "theme-dark",
                 Appearance::Dark.label(),
                 Appearance::Dark,
@@ -330,7 +335,7 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
             setting_row("Signed in as", meta(&s.account.as_ref().map(|a| a.display_name()).unwrap_or_else(|| "…".into()), t.muted_foreground), t),
             setting_row("Server", meta(s.prefs.server.as_deref().unwrap_or(""), t.muted_foreground), t),
             setting_row("Connection", meta(status, t.muted_foreground), t),
-            setting_row("Disconnect this computer", signout, t),
+            setting_row(if s.mobile { "Disconnect this phone" } else { "Disconnect this computer" }, signout, t),
         ],
     );
     let toggle = |key: &str, label: &str, on: bool, f: fn(&mut Pim)| {
@@ -383,5 +388,14 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
             .map(|(what, key)| setting_row(what, meta(key, t.muted_foreground), t))
             .collect(),
     );
-    page(s, t, "Settings", None, col().w_full().gap(16.0).child(appearance).child(desktop).child(account).child(keys))
+    // A phone keeps nothing running in the background, posts no notifications yet and has no shortcuts.
+    let mut cards = col().w_full().gap(16.0).child(appearance);
+    if !s.mobile {
+        cards = cards.child(desktop);
+    }
+    cards = cards.child(account);
+    if !s.mobile {
+        cards = cards.child(keys);
+    }
+    page(s, t, "Settings", None, cards)
 }

@@ -7,10 +7,10 @@ use crate::attach::AttachTarget;
 use crate::images::{Slot, wallpaper_key};
 use crate::state::{Pim, Popover};
 use crate::theme::{Tokens, Wallpaper};
-use crate::view::composer::PILL_MAX_WIDTH;
+use crate::view::composer::{PILL_MAX_WIDTH, TOUCH, attach_buttons, attachment_chips, right_icon_pickers};
 use crate::widgets::*;
 
-pub fn new_tab(s: &Pim, t: &Tokens, k: &rune_kit::Kit, _viewport: (f32, f32), layer: &mut Vec<El>) -> El {
+pub fn new_tab(s: &Pim, t: &Tokens, k: &rune_kit::Kit, _viewport: (f32, f32), compact: bool, layer: &mut Vec<El>) -> El {
     let wp = &s.prefs.wallpaper;
     let (top_c, mid_c, bot_c) = wp.gradient_stops(t.dark);
     let dark_backdrop = wp.is_dark_backdrop(t.dark);
@@ -43,15 +43,15 @@ pub fn new_tab(s: &Pim, t: &Tokens, k: &rune_kit::Kit, _viewport: (f32, f32), la
         .key("new-tab-bottom")
         .w_full()
         .items_center()
-        .px(20.0)
-        .pb(16.0)
-        .child(prompt_bar(s, t, k, layer));
+        .px(if compact { 8.0 } else { 20.0 })
+        .pb(if compact { 8.0 } else { 16.0 })
+        .child(prompt_bar(s, t, k, compact, layer));
 
     root.child(hero).child(bottom)
 }
 
 /// The floating bottom prompt card, sized and padded to match the normal chat composer.
-fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
+fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, compact: bool, layer: &mut Vec<El>) -> El {
     let agent = s.new_tab_agent();
     let agent_name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
     let has_content = !s.new_tab.input.text.trim().is_empty() || !s.new_tab.files.is_empty() || !s.new_tab.pasted_images.is_empty();
@@ -69,29 +69,14 @@ fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El
         .on_input_key(crate::view::composer::paste_image_key)
         .on_submit(|s: &mut Pim, tx| s.send_new_tab(tx));
 
-    let attach = row()
-        .key("new-tab-attach")
-        .size(28.0, 28.0)
-        .radius(14.0)
-        .center()
-        .role("button")
-        .label("Attach files")
-        .help("Attach files")
-        .focusable(true)
-        .fill(t.frame_tile)
-        .border(1.0, t.border)
-        .hover_fill(t.frame_tile_hover)
-        .child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground))
-        .on_press(|s: &mut Pim| s.pick_attachments(AttachTarget::NewTab));
-
     let picker_open = s.popover == Some(Popover::NewTabAgent);
     let picker = row()
         .key("nt-agent-pill")
-        .h(28.0)
-        .pl(4.0)
+        .h(if compact { TOUCH } else { 28.0 })
+        .pl(if compact { 10.0 } else { 4.0 })
         .pr(9.0)
         .gap(6.0)
-        .radius(14.0)
+        .radius(if compact { TOUCH / 2.0 } else { 14.0 })
         .continuous_corners()
         .center_y()
         .fill(if picker_open { t.frame_active } else { t.frame_tile })
@@ -103,14 +88,15 @@ fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El
         .checked(picker_open)
         .focusable(true)
         .child(agent_avatar(s, agent, &agent_name, 20.0, t))
-        .child(text(agent_name).font(font(12.0, 600.0)).color(t.foreground))
+        // A phone's row has no room for the name: the avatar and the placeholder say who it is.
+        .children((!compact).then(|| text(agent_name.clone()).font(font(12.0, 600.0)).color(t.foreground)))
         .child(icon_el(LucideIcon::ChevronDown, 12.5, t.muted_foreground))
         .on_press(|s: &mut Pim| s.toggle_popover(Popover::NewTabAgent));
 
     let mut send = row()
         .key("new-tab-send")
-        .size(30.0, 30.0)
-        .radius(15.0)
+        .size(if compact { TOUCH } else { 30.0 }, if compact { TOUCH } else { 30.0 })
+        .radius(if compact { TOUCH / 2.0 } else { 15.0 })
         .center()
         .role("button")
         .label("Start chat")
@@ -121,22 +107,23 @@ fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El
         send = send.focusable(true).hover_brightness(1.08).on_press(|s: &mut Pim, tx: &mut rune::Tx| s.send_new_tab(tx));
     }
 
+    let (pickers, open_picker) = right_icon_pickers(s, t, k, compact, layer);
     let controls = row()
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(attach)
+        .children(attach_buttons(s, t, AttachTarget::NewTab, "new-tab", compact))
         .child(picker)
         .child(spacer())
-        .child(crate::view::composer::right_icon_pickers(s, t, k, layer))
+        .child(pickers)
         .child(send);
 
     let mut bar = col()
         .key("new-tab-prompt")
         .w_full()
         .max_w(PILL_MAX_WIDTH)
-        .px(16.0)
-        .py(13.0)
+        .px(if compact { 10.0 } else { 16.0 })
+        .py(if compact { 10.0 } else { 13.0 })
         .gap(9.0)
         .radius(18.0)
         .continuous_corners()
@@ -145,7 +132,7 @@ fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El
         .shadow(4.0, 20.0, t.shadow_color);
 
     if !s.new_tab.files.is_empty() {
-        bar = bar.child(crate::view::composer::attachment_chips(s, AttachTarget::NewTab, "new-tab-attachment", t));
+        bar = bar.child(attachment_chips(s, AttachTarget::NewTab, "new-tab-attachment", compact, t));
     }
     if !s.new_tab.pasted_images.is_empty() {
         let mut previews = row().w_full().gap(8.0).center_y();
@@ -157,5 +144,8 @@ fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El
         bar = bar.child(previews);
     }
     bar = bar.child(input);
+    if let Some(open) = open_picker {
+        bar = bar.child(row().w_full().justify_end().child(open));
+    }
     bar.child(controls)
 }

@@ -2,7 +2,7 @@
 //! On macOS, uses UNUserNotificationCenter natively so banners show Pim app icon and clicking one
 //! activates Pim and opens the exact chat. On Linux, falls back to notify-send.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", mobile)))]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -102,7 +102,7 @@ pub fn hide_app() {
 }
 
 /// The notifier the app uses: native UNUserNotificationCenter on macOS (with click-to-open-chat),
-/// notify-send elsewhere.
+/// notify-send on other desktops, and nothing yet on a phone.
 pub fn system_notifier(on_open_chat: Arc<dyn Fn(String) + Send + Sync>) -> Notifier {
     #[cfg(target_os = "macos")]
     {
@@ -112,7 +112,12 @@ pub fn system_notifier(on_open_chat: Arc<dyn Fn(String) + Send + Sync>) -> Notif
             macos::send(&title, &body, chat_id);
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(mobile)]
+    {
+        let _ = on_open_chat;
+        Arc::new(|_, _, _| {})
+    }
+    #[cfg(not(any(target_os = "macos", mobile)))]
     {
         let _ = on_open_chat;
         Arc::new(|title, body, _chat_id| {

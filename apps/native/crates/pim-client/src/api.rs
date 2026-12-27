@@ -518,7 +518,7 @@ impl Client {
         if !role.trim().is_empty() {
             body["role"] = json!(role);
         }
-        self.call(Method::Post, "/api/agents", Some(&body))
+        self.call(Method::Post, "/api/agents", Some(&body)).map_err(not_allowed)
     }
 
     /// Changes an agent's name, role and instructions; what is not named stays as it is.
@@ -527,7 +527,7 @@ impl Client {
         if !role.trim().is_empty() {
             body["role"] = json!(role);
         }
-        self.call(Method::Put, &format!("/api/agents/{}", encode(id)), Some(&body))
+        self.call(Method::Put, &format!("/api/agents/{}", encode(id)), Some(&body)).map_err(not_allowed)
     }
 
     /// Chooses the model an agent runs on; `None` follows the default model again.
@@ -536,7 +536,12 @@ impl Client {
             Some(m) => json!({ "provider": m.provider, "id": m.id }),
             None => json!({ "provider": null, "id": null }),
         };
-        self.call_unit(Method::Put, &format!("/api/agents/{}/model", encode(id)), Some(&body))
+        self.call_unit(Method::Put, &format!("/api/agents/{}/model", encode(id)), Some(&body)).map_err(not_allowed)
+    }
+
+    /// Deletes an agent. Pim refuses to delete the person's last one.
+    pub fn delete_agent(&self, id: &str) -> Result<()> {
+        self.call_unit(Method::Delete, &format!("/api/agents/{}", encode(id)), None).map_err(not_allowed)
     }
 
     // ---- triggers ----

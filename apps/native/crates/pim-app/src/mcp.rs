@@ -188,6 +188,7 @@ impl Pim {
         self.mcp_page.confirm = None;
         let from = self.mcp_page.view.clone();
         let name = self.mcp_page.directory.data.iter().flatten().find(|d| d.app_ref == app_ref).map_or_else(|| app_ref.to_string(), |d| d.name.clone());
+        let answered = name.clone();
         let (asked, done, failed) = (app_ref.to_string(), app_ref.to_string(), app_ref.to_string());
         self.run_with(
             move |c| c.connect_mcp(&asked),
@@ -205,7 +206,11 @@ impl Pim {
                 } else if let Some(url) = result.auth_url {
                     s.open_mcp_sign_in(&url);
                 } else {
-                    s.say("Connected");
+                    s.say(match result.state.as_str() {
+                        "ready" => "Connected".to_string(),
+                        "authenticating" => format!("{answered} is waiting for a sign-in, but Pim sent no link"),
+                        _ => format!("{answered} is still connecting"),
+                    });
                 }
                 s.load_mcp_servers();
             },

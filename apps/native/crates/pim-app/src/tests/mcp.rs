@@ -206,6 +206,65 @@ fn reconnect_and_disconnect_say_what_is_lost_and_wait_to_be_confirmed() {
 }
 
 #[test]
+fn a_connect_that_is_not_ready_is_not_reported_as_connected() {
+    let mut h = boot(json!([]));
+    for (state, notice) in
+        [("authenticating", "Neon is waiting for a sign-in, but Pim sent no link"), ("connecting", "Neon is still connecting"), ("ready", "Connected")]
+    {
+        h.fake.answer("POST", "/api/mcp", 201, json!({ "id": "n", "state": state }));
+        h.rt.update(|s, _| {
+            s.notice = None;
+            s.connect_mcp("pim.apps/neon");
+        });
+        h.until("the answer", |s| s.mcp_page.busy.is_none() && s.notice.is_some());
+        assert_eq!(h.rt.state.notice.as_deref(), Some(notice), "{state}");
+    }
+    assert!(opened(&mut h).is_empty());
+}
+
+#[test]
+fn a_change_that_is_not_allowed_says_so_and_only_a_refused_token_signs_out() {
+    for disconnect in [false, true] {
+        let mut h = boot(json!([server("linear", "Linear", "ready")]));
+        let (method, path, what) = if disconnect { ("DELETE", "/api/mcp/linear", "disconnect Linear") } else { ("POST", "/api/mcp", "connect Neon") };
+        let change = move |s: &mut Pim| if disconnect { s.disconnect_mcp("linear") } else { s.connect_mcp("pim.apps/neon") };
+
+        h.fake.answer(method, path, 403, json!({ "error": "scope" }));
+        h.rt.update(|s, _| change(s));
+        h.until("the refusal", |s| s.mcp_page.error.is_some() && !s.mcp_servers.loading);
+        assert_eq!(h.rt.state.phase, Phase::Ready, "not being allowed is not a bad token");
+        assert_eq!(h.rt.state.mcp_page.error, Some(format!("Couldn't {what}: Pim says you are not allowed to do that here.")));
+        assert_eq!(h.rt.state.remote_mcp_servers().count(), 1);
+
+        h.fake.answer(method, path, 401, json!({ "error": "unauthorized" }));
+        h.rt.update(|s, _| change(s));
+        h.until("the sign-out", |s| s.phase == Phase::SignedOut);
+    }
+}
+
+#[test]
+fn back_closes_what_the_page_in_front_has_open_and_leaves_the_other_pages_alone() {
+    let mut h = boot_sized(json!([server("linear", "Linear", "ready")]), (390.0, 844.0), true);
+    h.rt.update(|s, _| {
+        s.open_page(PageKind::Agents);
+        s.edit_agent(Some("ag1"));
+    });
+    h.rt.update(|s, _| s.open_page(PageKind::Mcp));
+    h.frames(2);
+    h.click("mcp-server-linear");
+    h.press(Key::Escape);
+    assert_eq!(h.rt.state.mcp_page.view, McpView::List);
+    assert!(h.rt.state.agents_page.edit.is_some(), "the agent form behind is kept");
+
+    h.rt.update(|s, _| s.show_mcp(McpView::Add));
+    h.rt.update(|s, _| s.open_page(PageKind::Agents));
+    h.frames(2);
+    h.press(Key::Escape);
+    assert!(h.rt.state.agents_page.edit.is_none());
+    assert_eq!(h.rt.state.mcp_page.view, McpView::Add, "the MCP page behind is kept");
+}
+
+#[test]
 fn only_one_change_is_sent_at_a_time() {
     let mut h = boot(json!([server("linear", "Linear", "ready")]));
     h.fake.answer("POST", "/api/mcp", 201, json!({ "id": "x", "state": "ready" }));

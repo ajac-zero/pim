@@ -1,3 +1,4 @@
+mod agents;
 mod apps;
 mod auth;
 mod canvas;
@@ -197,7 +198,7 @@ fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), compa
         TabKind::NewTab | TabKind::NewChat { .. } => new_tab::new_tab(s, t, k, viewport, compact, layer),
         TabKind::Chat { .. } => chat::chat_pane(s, t, k, viewport.0, compact, layer),
         TabKind::Page(page) => match page {
-            PageKind::Agents => lists::agents(s, t, k, layer),
+            PageKind::Agents => agents::agents(s, t, k, viewport.0, layer),
             PageKind::Mcp => mcp::mcp(s, t, viewport.0, compact),
             PageKind::Files => pages::files(s, t),
             PageKind::Apps => apps::apps(s, t),

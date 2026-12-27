@@ -6,7 +6,7 @@
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::api::{Client, Method, encode};
+use crate::api::{Client, Method, encode, not_allowed};
 use crate::error::Result;
 
 /// One of the person's connections (`GET /api/mcp`).
@@ -197,11 +197,11 @@ impl Client {
     /// Connects a directory entry. A failed or unfinished connection to it is replaced by a new one, so nothing set on
     /// the old one carries over.
     pub fn connect_mcp(&self, app_ref: &str) -> Result<McpConnect> {
-        self.call(Method::Post, "/api/mcp", Some(&json!({ "app": app_ref })))
+        self.call(Method::Post, "/api/mcp", Some(&json!({ "app": app_ref }))).map_err(not_allowed)
     }
 
     pub fn disconnect_mcp(&self, id: &str) -> Result<()> {
-        self.call::<serde_json::Value>(Method::Delete, &format!("/api/mcp/{}", encode(id)), None).map(|_| ())
+        self.call::<serde_json::Value>(Method::Delete, &format!("/api/mcp/{}", encode(id)), None).map(|_| ()).map_err(not_allowed)
     }
 
     /// Every connection's tools, described as `agent` has them.

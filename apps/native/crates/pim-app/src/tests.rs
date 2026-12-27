@@ -17,6 +17,7 @@ use crate::tabs::{PageKind, TabKind};
 use crate::theme::Appearance;
 
 mod activity;
+mod agents;
 mod attach;
 mod codemode;
 mod coding;

@@ -79,6 +79,9 @@ pub enum LucideIcon {
     Trash2,
     CornerDownRight,
     MoreHorizontal,
+    MoreVertical,
+    Menu,
+    SquarePen,
     Loader2,
     Check,
     Contact,
@@ -135,6 +138,9 @@ impl LucideIcon {
         LucideIcon::Trash2,
         LucideIcon::CornerDownRight,
         LucideIcon::MoreHorizontal,
+        LucideIcon::MoreVertical,
+        LucideIcon::Menu,
+        LucideIcon::SquarePen,
         LucideIcon::Loader2,
         LucideIcon::Check,
         LucideIcon::Contact,
@@ -230,6 +236,11 @@ impl LucideIcon {
             }
             LucideIcon::CornerDownRight => r#"<polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>"#,
             LucideIcon::MoreHorizontal => r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#,
+            LucideIcon::MoreVertical => r#"<circle cx="12" cy="12" r="1"/><circle cx="12" cy="5" r="1"/><circle cx="12" cy="19" r="1"/>"#,
+            LucideIcon::Menu => r#"<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/>"#,
+            LucideIcon::SquarePen => {
+                r#"<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/>"#
+            }
             LucideIcon::Loader2 => r#"<path d="M21 12a9 9 0 1 1-6.219-8.56"/>"#,
             LucideIcon::Check => r#"<path d="M20 6 9 17l-5-5"/>"#,
             LucideIcon::Contact => {
@@ -253,7 +264,28 @@ impl LucideIcon {
     }
 }
 
+thread_local! {
+    /// Whether the view being built on this thread tints icons as sRGB; see [`tint_in_srgb`].
+    static SRGB_TINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A [`Color`] is linear, and an icon's pixels are sRGB. The compact layout encodes one into the other, so that its
+/// icons are exactly their token's color and stay visible on dark surfaces. The desktop keeps the deeper tint its
+/// icons have always had.
+pub fn tint_in_srgb(on: bool) {
+    SRGB_TINT.set(on);
+}
+
+fn tinted(c: Color) -> Color {
+    if !SRGB_TINT.get() {
+        return c;
+    }
+    let encode = |v: f32| if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    Color { r: encode(c.r), g: encode(c.g), b: encode(c.b), a: c.a }
+}
+
 fn color_to_rgba8(c: Color) -> [u8; 4] {
+    let c = tinted(c);
     [
         (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
         (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -430,6 +462,7 @@ fn rasterize_svg_cached(cache_key: String, svg: &str, size_pt: f32) -> Option<Pi
 }
 
 fn color_hex(c: Color) -> String {
+    let c = tinted(c);
     format!("#{:02x}{:02x}{:02x}", (c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8)
 }
 

@@ -7,13 +7,18 @@ use rune::{Color, El, ScrollSpec, col, el, row, spacer, text, text_input};
 use crate::hub::Creating;
 use crate::state::{Loadable, Pim};
 use crate::theme::{Appearance, Tokens};
+#[cfg(not(mobile))]
 use crate::view::outpost;
 use crate::widgets::*;
 
 /// A page's calm Apple frame below the unified icon-only toolbar.
 pub(super) fn page(_s: &Pim, t: &Tokens, title: &str, trailing: Option<El>, body: El) -> El {
-    let mut head =
-        row().w_full().h(48.0).px(24.0).gap(10.0).center_y().child(text(title.to_string()).font(t.title_font(600.0)).color(t.foreground)).child(spacer());
+    // The compact app bar carries no title, so a phone's page heads itself large.
+    let pad = if t.phone { 16.0 } else { 24.0 };
+    let heading = text(title.to_string()).font(t.title_font(if t.phone { 700.0 } else { 600.0 })).color(t.foreground);
+    // A long title, such as a coding thread's task, is cut to the phone's width.
+    let heading = if t.phone { heading.truncate().shrink() } else { heading };
+    let mut head = row().w_full().h(if t.phone { 60.0 } else { 48.0 }).px(pad).gap(10.0).center_y().child(heading).child(spacer());
     if let Some(trailing) = trailing {
         head = head.child(trailing);
     }
@@ -22,7 +27,7 @@ pub(super) fn page(_s: &Pim, t: &Tokens, title: &str, trailing: Option<El>, body
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(row().w_full().justify_center().child(col().w_full().max_w(720.0).pb(32.0).child(head).child(col().w_full().px(24.0).gap(12.0).child(body))))
+        .child(row().w_full().justify_center().child(col().w_full().max_w(720.0).pb(32.0).child(head).child(col().w_full().px(pad).gap(12.0).child(body))))
 }
 
 pub(super) fn row_card(t: &Tokens) -> El {
@@ -38,20 +43,22 @@ pub(super) fn note(loadable_error: &Option<String>, t: &Tokens) -> El {
 
 pub fn outposts(s: &Pim, t: &Tokens) -> El {
     let refresh = ghost("outposts-refresh", "Refresh", t, |s| s.load_outposts());
-    let mine = s.outpost.snap.as_ref().and_then(|snap| snap.paired.as_ref()).map(|p| p.outpost_id.clone());
-    let mut body = col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            meta(
-                "A computer you enable here can be used by your agents to run commands, work with files and browse. Nothing runs unless it is on.",
-                t.muted_foreground,
+    let mine = s.this_outpost_id().map(str::to_string);
+    let mut body = col().w_full().gap(12.0);
+    #[cfg(not(mobile))]
+    if !s.mobile {
+        body = body
+            .child(
+                meta(
+                    "A computer you enable here can be used by your agents to run commands, work with files and browse. Nothing runs unless it is on.",
+                    t.muted_foreground,
+                )
+                .wrap(),
             )
-            .wrap(),
-        )
-        .child(outpost::this_computer(s, t))
-        .child(el().h(4.0))
-        .child(meta("Your other computers", t.muted_foreground));
+            .child(outpost::this_computer(s, t))
+            .child(el().h(4.0));
+    }
+    body = body.child(meta(if s.mobile { "Your computers" } else { "Your other computers" }, t.muted_foreground));
     body = body.child(note(&s.outposts.error, t));
     let others: Vec<&Outpost> = s.outposts.data.iter().flatten().filter(|o| Some(&o.id) != mine.as_ref()).collect();
     match &s.outposts {
@@ -139,9 +146,9 @@ fn file_tools(s: &Pim, t: &Tokens) -> El {
     let mut tools = col().w_full().gap(8.0).pb(4.0).child(
         row()
             .w_full()
-            .h(36.0)
-            .px(12.0)
-            .radius(10.0)
+            .h(if t.phone { 46.0 } else { 36.0 })
+            .px(if t.phone { 16.0 } else { 12.0 })
+            .radius(if t.phone { 23.0 } else { 10.0 })
             .continuous_corners()
             .gap(8.0)
             .center_y()
@@ -173,7 +180,7 @@ fn file_tools(s: &Pim, t: &Tokens) -> El {
                     .w_full()
                     .gap(6.0)
                     .center_y()
-                    .child(row().grow(1.0).h(34.0).px(10.0).radius(10.0).center_y().fill(t.surface).border(1.0, t.input).child(name))
+                    .child(row().grow(1.0).h(t.control(34.0)).px(10.0).radius(10.0).center_y().fill(t.surface).border(1.0, t.input).child(name))
                     .child(pill("files-create", "Create", t, |s| s.finish_create()))
                     .child(pill("files-create-cancel", "Cancel", t, |s| s.files_ui.creating = None)),
             );
@@ -194,9 +201,15 @@ fn file_row(s: &Pim, entry: &pim_client::model::FileEntry, t: &Tokens, show_path
         .key(format!("file-{}", entry.path))
         .grow(1.0)
         .min_w(0.0)
-        .h(if show_path { 46.0 } else { 38.0 })
-        .px(12.0)
-        .radius(10.0)
+        .h(if t.phone {
+            54.0
+        } else if show_path {
+            46.0
+        } else {
+            38.0
+        })
+        .px(if t.phone { 14.0 } else { 12.0 })
+        .radius(if t.phone { 14.0 } else { 10.0 })
         .continuous_corners()
         .gap(10.0)
         .center_y()
@@ -223,7 +236,9 @@ fn file_row(s: &Pim, entry: &pim_client::model::FileEntry, t: &Tokens, show_path
         ))
     } else {
         let ask = path.clone();
-        icon_button(&format!("file-delete-{path}"), LucideIcon::X, &format!("Delete {}", entry.name), t, move |s| s.files_ui.confirm_delete = Some(ask.clone()))
+        // A bare × by every row reads as "close" under a thumb; the bin says what it does.
+        let icon = if t.phone { LucideIcon::Trash2 } else { LucideIcon::X };
+        icon_button(&format!("file-delete-{path}"), icon, &format!("Delete {}", entry.name), t, move |s| s.files_ui.confirm_delete = Some(ask.clone()))
     };
     row().w_full().gap(4.0).center_y().child(open).child(actions)
 }
@@ -254,11 +269,11 @@ pub fn files(s: &Pim, t: &Tokens) -> El {
 fn card(title: &str, t: &Tokens, rows: Vec<El>) -> El {
     let mut card = col()
         .w_full()
-        .radius(14.0)
+        .radius(if t.phone { 18.0 } else { 14.0 })
         .continuous_corners()
         .fill(t.surface)
         .border(1.0, t.border)
-        .child(row().w_full().px(16.0).h(36.0).center_y().child(meta(title, t.muted_foreground)));
+        .child(row().w_full().px(16.0).h(if t.phone { 40.0 } else { 36.0 }).center_y().child(meta(title, t.muted_foreground)));
     for r in rows {
         card = card.child(hairline_h(t)).child(r);
     }
@@ -266,9 +281,11 @@ fn card(title: &str, t: &Tokens, rows: Vec<El>) -> El {
 }
 
 fn setting_row(label: &str, value: El, t: &Tokens) -> El {
+    // A value too wide for a phone goes under its label.
     row()
         .w_full()
-        .min_h(48.0)
+        .flex_wrap()
+        .min_h(if t.phone { 56.0 } else { 48.0 })
         .px(16.0)
         .py(8.0)
         .gap(12.0)
@@ -281,12 +298,15 @@ fn setting_row(label: &str, value: El, t: &Tokens) -> El {
 pub fn settings(s: &Pim, t: &Tokens) -> El {
     let choice = |key: &str, label: &str, appearance: Appearance| {
         let selected = s.prefs.appearance == appearance;
-        row()
+        let segment = row()
             .key(key.to_string())
-            .h(30.0)
+            .h(t.control(30.0))
             .px(14.0)
-            .radius(15.0)
-            .center()
+            .radius(t.control(30.0) / 2.0)
+            .center();
+        // On a phone the two share the card's width.
+        let segment = if t.phone { segment.w(0.0).grow(1.0) } else { segment };
+        segment
             .role("radio")
             .label(label.to_string())
             .checked(selected)
@@ -297,19 +317,13 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
             .child(text(label.to_string()).font(t.meta_font(500.0)).color(if selected { t.primary } else { t.muted_foreground }))
             .on_press(move |s: &mut Pim| s.set_global_appearance(appearance))
     };
-    let appearance = card(
-        "Appearance",
-        t,
-        vec![setting_row(
-            "Theme",
-            row().gap(8.0).child(choice("theme-light", Appearance::Light.label(), Appearance::Light)).child(choice(
-                "theme-dark",
-                Appearance::Dark.label(),
-                Appearance::Dark,
-            )),
-            t,
-        )],
-    );
+    let themes = |row: El| {
+        row.gap(8.0)
+            .child(choice("theme-light", if t.phone { "Light" } else { Appearance::Light.label() }, Appearance::Light))
+            .child(choice("theme-dark", if t.phone { "Dark" } else { Appearance::Dark.label() }, Appearance::Dark))
+    };
+    let theme_row = if t.phone { themes(row().w_full().padding(12.0)) } else { setting_row("Theme", themes(row().flex_wrap()), t) };
+    let appearance = card("Appearance", t, vec![theme_row]);
     let status = match s.status {
         LiveStatus::Live => "Connected",
         LiveStatus::Syncing => "Syncing",
@@ -330,7 +344,7 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
             setting_row("Signed in as", meta(&s.account.as_ref().map(|a| a.display_name()).unwrap_or_else(|| "…".into()), t.muted_foreground), t),
             setting_row("Server", meta(s.prefs.server.as_deref().unwrap_or(""), t.muted_foreground), t),
             setting_row("Connection", meta(status, t.muted_foreground), t),
-            setting_row("Disconnect this computer", signout, t),
+            setting_row(if s.mobile { "Disconnect this phone" } else { "Disconnect this computer" }, signout, t),
         ],
     );
     let toggle = |key: &str, label: &str, on: bool, f: fn(&mut Pim)| {
@@ -383,5 +397,14 @@ pub fn settings(s: &Pim, t: &Tokens) -> El {
             .map(|(what, key)| setting_row(what, meta(key, t.muted_foreground), t))
             .collect(),
     );
-    page(s, t, "Settings", None, col().w_full().gap(16.0).child(appearance).child(desktop).child(account).child(keys))
+    // A phone keeps nothing running in the background, posts no notifications yet and has no shortcuts.
+    let mut cards = col().w_full().gap(16.0).child(appearance);
+    if !s.mobile {
+        cards = cards.child(desktop);
+    }
+    cards = cards.child(account);
+    if !s.mobile {
+        cards = cards.child(keys);
+    }
+    page(s, t, "Settings", None, cards)
 }

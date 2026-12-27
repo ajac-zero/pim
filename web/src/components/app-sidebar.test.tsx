@@ -123,7 +123,7 @@ it("is the only navigation column, with no icon rail and no Skills, Triggers or 
   }
 });
 
-it("has Agents and Settings in the footer's icons, which open their dialogs and are not draggable", async () => {
+it("has Connectors and Settings in the footer's icons, which open their dialogs and are not draggable", async () => {
   const { router } = setup({
     computer: {
       state: "online",
@@ -135,7 +135,6 @@ it("has Agents and Settings in the footer's icons, which open their dialogs and 
     .parentElement as HTMLElement;
   const links = within(footer).getAllByRole("link");
   expect(links.map((link) => link.getAttribute("aria-label"))).toEqual([
-    "Agents",
     "Connectors",
     "MCP servers",
     "Terminal",
@@ -145,10 +144,6 @@ it("has Agents and Settings in the footer's icons, which open their dialogs and 
   for (const link of links) {
     expect(link.getAttribute("draggable")).toBeNull();
   }
-  fireEvent.click(within(footer).getByRole("link", { name: "Agents" }));
-  await waitFor(() =>
-    expect(router.state.location.search).toMatchObject({ dialog: "agents" }),
-  );
   fireEvent.click(within(footer).getByRole("link", { name: "Settings" }));
   await waitFor(() =>
     expect(router.state.location.search).toMatchObject({ dialog: "settings" }),
@@ -492,7 +487,7 @@ it("opens the profile menu upward with Discover, Sharing, Edit profile and Sign 
   expect(screen.getByRole("link", { name: "Sharing" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Edit profile" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
-  // Agents and Settings are the footer's icons now, not menu rows.
+  // Agents has its own row and Settings its icon: neither is a menu row.
   const menu = screen.getByRole("navigation", { name: "Profile" });
   expect(within(menu).queryByRole("link", { name: "Agents" })).toBeNull();
   expect(within(menu).queryByRole("link", { name: "Settings" })).toBeNull();
@@ -625,4 +620,19 @@ it("deletes a chat optimistically at 0ms before DELETE resolves, navigates immed
   await waitFor(() =>
     expect(router.state.location.pathname).toBe("/chat/second"),
   );
+});
+
+it("names Agents above the chats, and opens it from there", async () => {
+  const { router } = setup({ sessions: [chat("a")] });
+  const management = await screen.findByRole("navigation", { name: "Manage" });
+  // The only way to Agents in the sidebar.
+  const agents = within(management).getByRole("link", { name: "Agents" });
+  expect(screen.getAllByRole("link", { name: "Agents" })).toEqual([agents]);
+  expect(agents.textContent).toBe("Agents");
+  fireEvent.click(agents);
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({ dialog: "agents" }),
+  );
+  await waitFor(() => expect(agents.getAttribute("aria-current")).toBe("page"));
+  expect(chatLinks()).toEqual(["a"]);
 });

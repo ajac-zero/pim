@@ -26,6 +26,7 @@ mod notice;
 mod outpost;
 mod pages;
 mod paste;
+mod phone;
 mod providers;
 mod v2;
 

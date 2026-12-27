@@ -1,17 +1,18 @@
-# Pim for the desktop
+# Native Pim
 
 The native Pim app, drawn on the GPU by [Rune](https://github.com/anomalyco/rune) and written in Rust. It signs in to a Pim with an API
 token and wraps everything in an Apple macOS Sequoia browser-style multi-tab interface: rounded-top tabs, a Safari-inspired New Tab page with custom backgrounds and agent medallions, an icon-only unified toolbar with popovers, live streaming chats with single-focus inline forking and compaction nodes, a 50/50 split Reply Mode, full-bleed Canvas / ` ```ui ` apps (drawn natively by [openui-rune](https://github.com/ajac-zero/openui-rune)) with a draggable frosted PiP chat popup, approvals, coding threads, agents, triggers, memory, notifications and files.
-On a Mac it replaces both the web app and the older `PimOutpost.app`: it is its own Outpost. It is a Cargo workspace of its own, apart from the pnpm
+On a Mac it replaces both the web app and the older `PimOutpost.app`: it is its own Outpost. It also [runs on an Android phone](#on-an-android-phone). It is a Cargo workspace of its own, apart from the pnpm
 workspace: nothing here is built or tested by the Node tooling.
 
 | Crate | What it is |
 | --- | --- |
 | `crates/pim-client` | A client of Pim with no UI in it: the REST API, the Live protocol, credentials, the transcript rules. |
 | `crates/pim-outpost` | The Outpost in pure Rust: what lets your agents use this computer. Connects out to Pim, answers its calls, no Node and no Swift. |
-| `crates/pim-app` | The window: Apple Daylight & Warm Dark themes, rounded-top tab bar, New Tab page, icon-only toolbar & popovers, chat tree with inline forking & Reply Mode, full-bleed Canvas + PiP chat, and this computer's Outpost. Binary `pim`. |
+| `crates/pim-app` | The window: Apple Daylight & Warm Dark themes, rounded-top tab bar, New Tab page, icon-only toolbar & popovers, chat tree with inline forking & Reply Mode, full-bleed Canvas + PiP chat, and this computer's Outpost. Binary `pim`, and the library Android loads. Its `android/` holds the manifest and icon. |
 | `assets/` | The app icon (`pim-icon.svg`, and its 1024-point `pim-icon.png`, which the build turns into `Pim.icns`). |
 | `scripts/build-macos-app.sh` | Builds `dist/Pim.app`, with its icon. |
+| `scripts/build-android-apk.sh` | Builds a signed APK in `dist/`. |
 | `scripts/check-macos-ffi.sh` | Type-checks and lints pim-outpost's macOS code for `aarch64-apple-darwin` from any machine. |
 
 ## Run it
@@ -60,6 +61,7 @@ Every screen renders headless, so a change can be looked at without a window:
 ```sh
 cargo run -p pim-app -- --list-scenes
 cargo run -p pim-app -- --snap out.png --scene chat --size 1180x760 --scale 2    # also: streaming, chat-images, canvas-openui, settings-light, …
+cargo run -p pim-app -- --snap out.png --scene phone-chat --size 390x844         # also: phone-drawer, phone-keyboard, phone-new-chat, …
 ```
 
 The macOS Keychain stores only compile on macOS, and so does everything that talks to CoreGraphics and the Accessibility API. Check them
@@ -140,6 +142,38 @@ everything else works. `terminal` and `apps` are `unsupported` on every platform
 
 Pictures are fetched and decoded off the UI thread, scaled down to 2048 points on the long side, and only from this Pim: an address in a reply that is
 elsewhere is never loaded.
+
+## On an Android phone
+
+The same app builds as an APK (`dev.pim.app`, labelled Pim) for Android 8.0 or newer, with Rune's Gradle-free packager. It needs a JDK,
+`kotlinc` on `PATH`, and `ANDROID_HOME` pointing at an SDK with a platform, build-tools 35 or newer and an NDK.
+
+```sh
+cd apps/native
+scripts/build-android-apk.sh --release                  # dist/pim-app-arm64-v8a.apk; without --release it is a slow debug build
+adb install -r dist/pim-app-arm64-v8a.apk               # with USB debugging on
+adb logcat -s Rune                                      # its log, and any panic
+```
+
+Without `adb`, send the APK to the phone, open it, and allow installs from the app that opened it. The APK is signed with a debug key that
+the build makes once in `target/android`, so one built from another checkout cannot be installed over it: uninstall first, or pass
+`--keystore` to sign with your own.
+
+A phone, like any window narrower than 720 points, gets one column with its own look (`Tokens::phone`: warm paper or charcoal from the status bar
+to the navigation bar, 16-point prose, finger-sized controls):
+
+- the app bar has the menu, the chat and its agent, **New chat** and the chat's options (pin, done, compact, open the Canvas);
+- the sidebar is a drawer behind the menu button, with its destinations labelled;
+- only the latest reply shows its actions, and a tap on any other message shows that one's;
+- Back closes what is on top (picture, palette, popover, drawer, Canvas) before it leaves the app.
+
+On a phone:
+
+- the token is sealed in the Android Keystore, and the settings are in the app's own folder;
+- attaching opens the system's file picker or photo picker;
+- links open in the browser, and so does a computer's web app, from a button where the Mac shows it;
+- the Canvas fills the screen, with no floating chat over it;
+- there is no Outpost, no notifications, no second window and no saving a picture to Downloads.
 
 ## On a Mac
 

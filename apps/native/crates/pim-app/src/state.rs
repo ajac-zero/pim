@@ -416,6 +416,12 @@ pub struct Pim {
     pub transcript_window: usize,
     /// Max sidebar chat rows rendered per frame (expands via Show more).
     pub sidebar_limit: usize,
+    /// A phone or tablet: touch targets, the platform's pickers, and nothing a computer alone can do.
+    pub mobile: bool,
+    /// The compact layout's sidebar drawer is out.
+    pub drawer_open: bool,
+    /// Safe-area insets and keyboard height that headless phone scenes draw in place of the window's own.
+    pub preview_insets: Option<([f32; 4], f32)>,
 }
 
 impl HostState for Pim {
@@ -546,6 +552,9 @@ impl Pim {
             spin_phase: 0.0,
             transcript_window: 24,
             sidebar_limit: 36,
+            mobile: cfg!(mobile),
+            drawer_open: false,
+            preview_insets: None,
         }
     }
 
@@ -1231,6 +1240,7 @@ impl Pim {
     }
 
     pub fn open_chat(&mut self, id: &str) {
+        self.drawer_open = false;
         self.standalone_canvas = false;
         self.transcript_window = 24;
         self.tabs.open_chat(id);
@@ -1238,6 +1248,7 @@ impl Pim {
     }
 
     pub fn new_chat(&mut self, agent: Option<String>) {
+        self.drawer_open = false;
         self.standalone_canvas = false;
         if agent.is_some() {
             self.new_tab.agent = agent;
@@ -1250,6 +1261,7 @@ impl Pim {
     }
 
     pub fn open_page(&mut self, page: PageKind) {
+        self.drawer_open = false;
         self.standalone_canvas = false;
         self.tabs.open_page(page);
         self.tabs.active_tab_mut().canvas_open = false;
@@ -2647,27 +2659,10 @@ impl Pim {
         }
     }
 
-    /// Whether closing the window leaves the app running: on a Mac, while this computer is connected as an Outpost and the
-    /// person did not turn that off. Elsewhere closing the window ends the app.
-    pub fn keeps_running(&self, macos: bool) -> bool {
-        use pim_outpost::outpost::LinkState;
-        let outpost_active = self.outpost.snap.as_ref().is_some_and(|snap| {
-            snap.paired.is_some() && !snap.paused && matches!(snap.link, LinkState::Online | LinkState::Connecting | LinkState::Reconnecting { .. })
-        });
-        macos && self.prefs.keep_outpost_running && (outpost_active || self.launch_at_login)
-    }
-
     /// The window was closed: end the app unless it keeps this computer's Outpost up.
     pub fn window_closed(&mut self, tx: &mut Tx) {
         if !self.keeps_running(cfg!(target_os = "macos")) {
             tx.quit();
-        }
-    }
-
-    /// The app is quitting for good: the Outpost says goodbye to Pim first.
-    pub fn shutdown_outpost(&mut self) {
-        if let Some(engine) = self.outpost.engine.take() {
-            engine.shutdown();
         }
     }
 

@@ -10,6 +10,8 @@ export class MockAmp {
 	threads = new Map<string, { messages: MockMessage[]; state: string; queued: string[] }>();
 	creates = 0;
 	steers: string[] = [];
+	/** The repository addresses each project lookup asked about. */
+	resolved: string[][] = [];
 	auth: string[] = [];
 	/** Answer the next calls of a method with this status after doing the work (a lost answer), or before (`before`). */
 	fail: Record<string, { status: number; times: number; afterWork: boolean }> = {};
@@ -73,6 +75,7 @@ export class MockAmp {
 		}
 		switch (method) {
 			case "resolveProjectByRepositoryURLs":
+				this.resolved.push(params.repositoryURLs);
 				return answer({ projectID: "proj-1" });
 			case "listAgentModes":
 				return answer([{ key: "openai/gpt-6.1-sol", pickerModel: { startsNewThreads: true } }]);

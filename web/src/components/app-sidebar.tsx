@@ -191,10 +191,10 @@ export function useNavigationState() {
 }
 
 /**
- * The sidebar on wider screens, focused purely on chats: Pim's mark and the
- * view filters at the top, a fixed chats list filling the middle, and at the
- * bottom your profile menu beside icons that open Agents, Connectors, the
- * Terminal, the Computer and Settings over the page.
+ * The sidebar on wider screens: Pim's mark and the view filters at the top,
+ * Agents by name, a fixed chats list filling the middle, and at the bottom
+ * your profile menu beside icons that open Connectors, the Terminal, the
+ * Computer and Settings over the page.
  */
 export function AppSidebar({
   onToggleCollapse,
@@ -232,6 +232,7 @@ export function AppSidebar({
             )}
           </div>
         </div>
+        <ManagementNav />
         <ChatsPanel awaitingApproval={awaitingApproval} filter={filter} />
         <SidebarFooter />
       </div>
@@ -239,8 +240,30 @@ export function AppSidebar({
   );
 }
 
+/** What you manage, by name above the chats, so it's found without knowing the footer's icons. */
+function ManagementNav() {
+  const { t } = useI18n();
+  return (
+    <nav aria-label={t("management")} className="shrink-0 space-y-px px-3 pb-2">
+      <Link
+        to="."
+        search={(prev) => ({
+          ...prev,
+          dialog: "agents" as const,
+          tab: undefined,
+          agent: undefined,
+        })}
+        className="flex items-center gap-2 rounded-lg px-2 py-2 text-sm outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring data-[status=active]:bg-sidebar-accent"
+      >
+        <Contact className="size-4.5 text-muted-foreground" />
+        {t("agents")}
+      </Link>
+    </nav>
+  );
+}
+
 /**
- * The sidebar's bottom: your profile menu, then an icon for each of Agents,
+ * The sidebar's bottom: your profile menu, then an icon for each of
  * Connectors, MCP servers, the Terminal, the Computer and Settings, which open
  * as dialogs over the page.
  */
@@ -255,7 +278,7 @@ function SidebarFooter() {
     guestRequests,
   } = useNavigationState();
   const link = (
-    target: "agents" | "apps" | "mcp" | "terminal" | "computer" | "settings",
+    target: "apps" | "mcp" | "terminal" | "computer" | "settings",
     icon: ReactNode,
     label: string,
   ) => (
@@ -270,8 +293,6 @@ function SidebarFooter() {
         })}
         className={cn(
           iconButtonClass("size-9"),
-          // At the sidebar's narrowest, the icons share what room there is.
-          "min-w-0 shrink",
           "data-[status=active]:bg-sidebar-accent data-[status=active]:text-foreground",
         )}
         aria-label={label}
@@ -290,7 +311,6 @@ function SidebarFooter() {
           guestRequests={guestRequests}
         />
       )}
-      {link("agents", <Contact className="size-4.5" />, t("agents"))}
       {link("apps", <Blocks className="size-4.5" />, t("connectedApps"))}
       {link("mcp", <Plug className="size-4.5" />, t("mcpServers"))}
       {hasTerminal &&

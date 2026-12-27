@@ -3,9 +3,11 @@ mod auth;
 mod canvas;
 mod chat;
 mod coding;
+mod compact;
 mod composer;
 mod lists;
 mod new_tab;
+#[cfg(not(mobile))]
 pub mod outpost;
 mod pages;
 mod palette;
@@ -22,21 +24,40 @@ use crate::tabs::{PageKind, TabKind, effective_tab_bar_leading_inset};
 use crate::theme::Tokens;
 use crate::widgets::*;
 
+/// The narrowest window the desktop shell is drawn in. Below it, and on a phone, the compact one is.
+const COMPACT_BELOW: f32 = 720.0;
+
 pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
-    let t = s.tokens();
+    let viewport = cx.window_size();
+    let compact = s.mobile || viewport.0 < COMPACT_BELOW;
+    let t = if compact { s.tokens().phone() } else { s.tokens() };
+    crate::icons::tint_in_srgb(compact);
     let k = t.kit();
     cx.foreground(t.foreground);
     cx.focus_ring(2.0, 2.0, t.ring);
-    let viewport = cx.window_size();
+    // The compact shell keeps clear of the status bar, display cutouts, the navigation bar and the soft keyboard.
+    let insets = if compact {
+        let (safe, keyboard) = s.preview_insets.unwrap_or_else(|| (cx.safe_area(), cx.keyboard_inset()));
+        [safe[0], safe[1], safe[2].max(keyboard), safe[3]]
+    } else {
+        [0.0; 4]
+    };
+    let [top, right, bottom, left] = insets;
+    let size = (viewport.0 - left - right, viewport.1 - top - bottom);
     let mut layer: Vec<El> = Vec::new();
-    let body = match s.phase {
+    let mut body = match s.phase {
         Phase::Starting => col().w_full().h_full().center().child(meta("Connecting to Pim…", t.muted_foreground)),
-        Phase::SignedOut => auth::auth(s, &t),
+        Phase::SignedOut => auth::auth(s, &t, size.0, compact),
+        Phase::Ready if compact => compact::shell(s, &t, &k, size, cx, &mut layer),
         Phase::Ready => shell(s, &t, &k, viewport, cx, &mut layer),
     };
-    let active_pop = if s.phase == Phase::Ready { popovers::active_popover(s, &t) } else { None };
-    let active_pal = if s.phase == Phase::Ready { palette::palette(s, &t) } else { None };
-    let active_lb = if s.phase == Phase::Ready { lightbox_overlay(s, &t, viewport) } else { None };
+    if compact {
+        body = col().key("compact-insets").w_full().h_full().pt(top).pr(right).pb(bottom).pl(left).child(body);
+    }
+    let drawer = (compact && s.drawer_open && s.phase == Phase::Ready).then(|| compact::drawer(s, &t, viewport.0, insets));
+    let active_pop = if s.phase == Phase::Ready { popovers::active_popover(s, &t, compact, viewport.0) } else { None };
+    let active_pal = if s.phase == Phase::Ready { palette::palette(s, &t, viewport.0, compact, top) } else { None };
+    let active_lb = if s.phase == Phase::Ready { lightbox_overlay(s, &t, viewport, compact, insets) } else { None };
 
     // A closed web app must stop running; hiding it under something else is Rune's job (see `webview`).
     let web_app_open = s.phase == Phase::Ready && s.canvas_open() && s.canvas.file.as_ref().and_then(canvas::web_content).is_some();
@@ -54,9 +75,14 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
     if let Some(pop) = active_pop {
         pop_host = pop_host.child(pop);
     }
-    let mut root = col().key("app-root").w_full().h_full().fill(t.frame).child(body).child(pop_host);
+    let surface = if compact { t.background } else { t.frame };
+    let mut root = col().key("app-root").w_full().h_full().fill(surface).child(body);
+    if let Some(drawer) = drawer {
+        root = root.child(drawer);
+    }
+    root = root.child(pop_host);
     if let Some(line) = &s.notice {
-        root = root.child(notice(line, &t));
+        root = root.child(notice(line, bottom, &t));
     }
     if let Some(overlay) = active_pal {
         root = root.child(overlay);
@@ -67,8 +93,8 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
     rune_kit::root(root, layer)
 }
 
-fn notice(line: &str, t: &Tokens) -> El {
-    col().absolute(0.0, 0.0).w_full().h_full().justify_end().items_center().pb(24.0).child(
+fn notice(line: &str, bottom_inset: f32, t: &Tokens) -> El {
+    col().absolute(0.0, 0.0).w_full().h_full().justify_end().items_center().pb(24.0 + bottom_inset).child(
         row()
             .px(16.0)
             .py(10.0)
@@ -90,20 +116,11 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
     let bezel_l = if s.sidebar_open { 0.0 } else { 8.0 };
     let stage_w = (viewport.0 - sidebar_w - bezel_l - 8.0).max(320.0);
 
-    let stage_key = if s.canvas_open() {
-        format!("stage-canvas-{}", s.canvas_active.as_deref().unwrap_or("none"))
-    } else {
-        match &s.tabs.active_tab().kind {
-            TabKind::NewTab => "stage-new-tab".to_string(),
-            TabKind::NewChat { .. } => "stage-new-chat".to_string(),
-            TabKind::Chat { chat_id } => format!("stage-chat-{chat_id}"),
-            TabKind::Page(p) => format!("stage-page-{}", p.slug()),
-        }
-    };
+    let stage_key = stage_key(s);
     let stage_content = if s.canvas_open() {
-        inset_card(t, &stage_key, canvas::canvas(s, t, k, stage_w, layer, cx))
+        inset_card(t, &stage_key, canvas::canvas(s, t, k, stage_w, false, layer, cx))
     } else {
-        inset_card(t, &stage_key, main_pane(s, t, k, (stage_w, viewport.1), layer))
+        inset_card(t, &stage_key, main_pane(s, t, k, (stage_w, viewport.1), false, layer))
     };
 
     let stage = col()
@@ -125,7 +142,7 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
             .h_full()
             .min_h(0.0)
             .fill(t.frame)
-            .child(sidebar::sidebar(s, t, leading))
+            .child(sidebar::sidebar(s, t, leading, None))
             .child(stage)
     } else {
         col()
@@ -147,6 +164,19 @@ fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut 
     frame
 }
 
+/// A key of its own for each thing the main area can show, so none inherits another's scroll or focus.
+fn stage_key(s: &Pim) -> String {
+    if s.canvas_open() {
+        return format!("stage-canvas-{}", s.canvas_active.as_deref().unwrap_or("none"));
+    }
+    match &s.tabs.active_tab().kind {
+        TabKind::NewTab => "stage-new-tab".to_string(),
+        TabKind::NewChat { .. } => "stage-new-chat".to_string(),
+        TabKind::Chat { chat_id } => format!("stage-chat-{chat_id}"),
+        TabKind::Page(p) => format!("stage-page-{}", p.slug()),
+    }
+}
+
 fn inset_card(t: &Tokens, key: &str, child: El) -> El {
     col()
         .key(key.to_string())
@@ -160,11 +190,11 @@ fn inset_card(t: &Tokens, key: &str, child: El) -> El {
         .child(child)
 }
 
-fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), layer: &mut Vec<El>) -> El {
+fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), compact: bool, layer: &mut Vec<El>) -> El {
     let active = s.tabs.active_tab();
     match &active.kind {
-        TabKind::NewTab | TabKind::NewChat { .. } => new_tab::new_tab(s, t, k, viewport, layer),
-        TabKind::Chat { .. } => chat::chat_pane(s, t, k, viewport.0, layer),
+        TabKind::NewTab | TabKind::NewChat { .. } => new_tab::new_tab(s, t, k, viewport, compact, layer),
+        TabKind::Chat { .. } => chat::chat_pane(s, t, k, viewport.0, compact, layer),
         TabKind::Page(page) => match page {
             PageKind::Agents => lists::agents(s, t, k, layer),
             PageKind::Files => pages::files(s, t),
@@ -182,7 +212,8 @@ fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), layer
 
 
 /// Full-window Arc-inspired Image Inspector Lightbox opened when clicking any inline chat image.
-fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
+fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32), compact: bool, insets: [f32; 4]) -> Option<El> {
+    let side = if compact { composer::TOUCH } else { 28.0 };
     let lb = s.lightbox.as_ref()?;
     let (pixels, nat_size) = match s.images.get(lb.key.trim()) {
         Some(crate::images::Slot::Ready { pixels, size, .. }) => (Some(pixels), Some(*size)),
@@ -200,12 +231,12 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
     let dims = nat_size.map(|(w, h)| format!("{w} × {h}")).unwrap_or_default();
     let zoom_pct = format!("{}%", (lb.zoom * 100.0).round() as u32);
 
-    let mut right = row().gap(4.0).center_y();
+    let mut right = row().gap(if compact { 0.0 } else { 4.0 }).center_y();
     right = right
         .child(
             row()
                 .key("lightbox-zoom-out")
-                .size(28.0, 28.0)
+                .size(side, side)
                 .radius(8.0)
                 .continuous_corners()
                 .center()
@@ -220,7 +251,7 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
         .child(
             row()
                 .key("lightbox-zoom-reset")
-                .h(28.0)
+                .h(side)
                 .px(9.0)
                 .radius(8.0)
                 .continuous_corners()
@@ -238,7 +269,7 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
         .child(
             row()
                 .key("lightbox-zoom-in")
-                .size(28.0, 28.0)
+                .size(side, side)
                 .radius(8.0)
                 .continuous_corners()
                 .center()
@@ -251,11 +282,12 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
                 .on_press(|s: &mut Pim| s.lightbox_zoom_in()),
         );
 
-    if pixels.is_some() {
+    // Downloads is a computer's folder.
+    if pixels.is_some() && !s.mobile {
         right = right.child(
             row()
                 .key("lightbox-download")
-                .size(28.0, 28.0)
+                .size(side, side)
                 .radius(8.0)
                 .continuous_corners()
                 .center()
@@ -273,7 +305,7 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
         right = right.child(
             row()
                 .key("lightbox-open-canvas")
-                .h(28.0)
+                .h(side)
                 .px(10.0)
                 .gap(6.0)
                 .radius(8.0)
@@ -287,7 +319,7 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
                 .border(1.0, t.border)
                 .hover_fill(t.frame_tile_hover)
                 .child(icon_el(LucideIcon::PanelRight, 13.5, t.muted_foreground))
-                .child(text("Canvas".to_string()).font(font(12.0, 500.0)).color(t.foreground))
+                .children((!compact).then(|| text("Canvas".to_string()).font(font(12.0, 500.0)).color(t.foreground)))
                 .on_press(move |s: &mut Pim| {
                     s.close_lightbox();
                     s.open_file(&path);
@@ -299,7 +331,7 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
         right = right.child(
             row()
                 .key("lightbox-open-browser")
-                .size(28.0, 28.0)
+                .size(side, side)
                 .radius(8.0)
                 .continuous_corners()
                 .center()
@@ -316,7 +348,7 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
     right = right.child(
         row()
             .key("lightbox-close")
-            .size(28.0, 28.0)
+            .size(side, side)
             .radius(8.0)
             .continuous_corners()
             .center()
@@ -335,7 +367,7 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
         .gap(10.0)
         .center_y()
         .child(text(title).key("lightbox-title").font(font(13.5, 600.0)).color(t.foreground).truncate().shrink());
-    if !dims.is_empty() {
+    if !dims.is_empty() && !compact {
         left = left.child(
             row()
                 .h(22.0)
@@ -352,9 +384,9 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
         .key("lightbox-toolbar")
         .w_full()
         .max_w(860.0)
-        .h(44.0)
-        .px(14.0)
-        .gap(10.0)
+        .h(if compact { 52.0 } else { 44.0 })
+        .px(if compact { 8.0 } else { 14.0 })
+        .gap(if compact { 4.0 } else { 10.0 })
         .radius(14.0)
         .continuous_corners()
         .center_y()
@@ -365,8 +397,8 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
         .child(right)
         .on_press(|_: &mut Pim| {});
 
-    let avail_w = (viewport.0 - 80.0).max(240.0);
-    let avail_h = (viewport.1 - 136.0).max(200.0);
+    let avail_w = if compact { viewport.0 - 24.0 } else { (viewport.0 - 80.0).max(240.0) };
+    let avail_h = (viewport.1 - 136.0 - insets[0] - insets[2]).max(200.0);
     let stage = if let (Some(pixels), Some((nw, nh))) = (pixels, nat_size) {
         // Fit to viewport at 1.0x (scaling up small images modestly or keeping crisp aspect), then apply zoom.
         let scale = (avail_w / nw.max(1) as f32).min(avail_h / nh.max(1) as f32).min(2.0);
@@ -416,8 +448,9 @@ fn lightbox_overlay(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> Option<El> {
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .px(24.0)
-            .py(20.0)
+            .px(if compact { 8.0 } else { 24.0 })
+            .pt(if compact { insets[0] + 8.0 } else { 20.0 })
+            .pb(if compact { insets[2] + 8.0 } else { 20.0 })
             .gap(16.0)
             .items_center()
             .fill(Color::BLACK.alpha(0.84))

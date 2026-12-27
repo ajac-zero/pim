@@ -3,6 +3,7 @@ import type {
   HarnessQuotaDelta,
   HarnessQuotaSnapshot,
 } from "@pim/shared/quota";
+import { isAmpProject } from "@pim/shared/repository";
 import { reasoningHeadings } from "@pim/shared/transcript";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -547,7 +548,9 @@ export function StartThreadForm() {
       </h2>
       <Field
         label={t("codingRepo")}
-        hint={t("codingRepoHint")}
+        hint={t(
+          isAmpProject(form.repo) ? "codingRepoAmpHint" : "codingRepoHint",
+        )}
         problem={problems.repo}
       >
         {(props) => (
@@ -1610,7 +1613,10 @@ function ThreadView({ thread }: { thread: CodingThreadView }) {
           <RunActivity activity={thread.activity} />
           <StateNotice thread={thread} />
           <EnvironmentFailedBanner thread={thread} />
-          <EnvironmentSection thread={thread} />
+          {/* Amp prepares its own orb for a project it hosts, and Pim keeps no setup script for one. */}
+          {!isAmpProject(thread.repo.url) && (
+            <EnvironmentSection thread={thread} />
+          )}
           <ThreadActions thread={thread} controls={controls} />
           <Transcript
             thread={thread}

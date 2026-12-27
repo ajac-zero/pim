@@ -103,7 +103,8 @@ export function AgentSettings({
   const { data: agents } = useQuery(agentsQuery());
   // Every agent can be deleted but the last one, which the server keeps.
   const lastOne = !!agents && agents.length <= 1;
-  const [confirming, setConfirming] = useState(false);
+  // Undefined until Delete is asked about, so Cancel gives its button the focus back.
+  const [confirming, setConfirming] = useState<boolean>();
   const isAdmin = account?.role === "admin";
   const { data: everyones } = useQuery({
     ...defaultAgentQuery(),
@@ -271,6 +272,7 @@ export function AgentSettings({
               <Button
                 size="sm"
                 variant="ghost"
+                autoFocus
                 onClick={() => setConfirming(false)}
               >
                 {t("cancel")}
@@ -288,6 +290,7 @@ export function AgentSettings({
                   : t("deleteAgentNamed", { name: agent.name })
               }
               disabled={lastOne}
+              autoFocus={confirming === false}
               onClick={() => setConfirming(true)}
             >
               <Trash2 />
@@ -331,7 +334,9 @@ function AgentApps({ agent }: { agent: Agent }) {
       queryClient.invalidateQueries({ queryKey: ["apps"] });
       queryClient.invalidateQueries({ queryKey: ["permissions"] });
       if (result.authUrl) window.open(result.authUrl, "_blank", "noopener");
-      else toast.success(t("appConnected"));
+      else if (result.state === "failed") {
+        toast.error(result.error ?? t("appFailed"));
+      } else toast.success(t("appConnected"));
     },
     onError: (error) => toast.error(error.message),
   });
@@ -408,6 +413,16 @@ function AgentApps({ agent }: { agent: Agent }) {
                         })}
                         <ChevronDown className="size-4 transition-transform group-data-[state=open]:rotate-180" />
                       </CollapsibleTrigger>
+                    ) : server?.tools.length ? (
+                      // Connecting again forgets its tools' choices: MCP connectors asks first.
+                      <Button size="sm" variant="secondary" asChild>
+                        <Link
+                          to="."
+                          search={(prev) => ({ ...prev, dialog: "apps" })}
+                        >
+                          {t("reconnect")}
+                        </Link>
+                      </Button>
                     ) : (
                       <Button
                         size="sm"

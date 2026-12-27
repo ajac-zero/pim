@@ -190,10 +190,10 @@ export function useNavigationState() {
 }
 
 /**
- * The sidebar on wider screens, focused purely on chats: Pim's mark and the
- * view filters at the top, a fixed chats list filling the middle, and at the
- * bottom your profile menu beside icons that open Agents, Connectors, the
- * Terminal, the Computer and Settings over the page.
+ * The sidebar on wider screens: Pim's mark and the view filters at the top,
+ * Agents and MCP connectors by name, a fixed chats list filling the middle,
+ * and at the bottom your profile menu beside icons that open the Terminal, the
+ * Computer and Settings over the page.
  */
 export function AppSidebar({
   onToggleCollapse,
@@ -231,6 +231,7 @@ export function AppSidebar({
             )}
           </div>
         </div>
+        <ManagementNav />
         <ChatsPanel awaitingApproval={awaitingApproval} filter={filter} />
         <SidebarFooter />
       </div>
@@ -238,10 +239,39 @@ export function AppSidebar({
   );
 }
 
+/** The menus for what you manage, by name above the chats: your agents and MCP connectors. */
+function ManagementNav() {
+  const { t } = useI18n();
+  return (
+    <nav aria-label={t("management")} className="shrink-0 space-y-px px-3 pb-2">
+      {(
+        [
+          ["agents", Contact, t("agents")],
+          ["apps", Blocks, t("connectedApps")],
+        ] as const
+      ).map(([dialog, Icon, label]) => (
+        <Link
+          key={dialog}
+          to="."
+          search={(prev) => ({
+            ...prev,
+            dialog,
+            tab: undefined,
+            agent: undefined,
+          })}
+          className="flex items-center gap-2 rounded-lg px-2 py-2 text-sm outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring data-[status=active]:bg-sidebar-accent"
+        >
+          <Icon className="size-4.5 text-muted-foreground" />
+          {label}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
 /**
- * The sidebar's bottom: your profile menu, then an icon for each of Agents,
- * Connectors, the Terminal, the Computer and Settings, which open as dialogs
- * over the page.
+ * The sidebar's bottom: your profile menu, then an icon for each of the
+ * Terminal, the Computer and Settings, which open as dialogs over the page.
  */
 function SidebarFooter() {
   const { t } = useI18n();
@@ -254,7 +284,7 @@ function SidebarFooter() {
     guestRequests,
   } = useNavigationState();
   const link = (
-    target: "agents" | "apps" | "terminal" | "computer" | "settings",
+    target: "terminal" | "computer" | "settings",
     icon: ReactNode,
     label: string,
   ) => (
@@ -287,8 +317,6 @@ function SidebarFooter() {
           guestRequests={guestRequests}
         />
       )}
-      {link("agents", <Contact className="size-4.5" />, t("agents"))}
-      {link("apps", <Blocks className="size-4.5" />, t("connectedApps"))}
       {hasTerminal &&
         link("terminal", <Terminal className="size-4.5" />, t("terminal"))}
       {hasDesktop &&

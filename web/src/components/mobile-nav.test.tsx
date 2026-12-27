@@ -23,7 +23,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("keeps Agents and Settings in the More sheet, now that the profile menu no longer has them", async () => {
+it("leads the More sheet with Agents and MCP connectors, and keeps Settings in it", async () => {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
@@ -64,6 +64,9 @@ it("keeps Agents and Settings in the More sheet, now that the profile menu no lo
   fireEvent.click(await screen.findByRole("button", { name: "More" }));
   const agents = await screen.findByRole("link", { name: "Agents" });
   expect(agents.getAttribute("href")).toContain("dialog=agents");
+  const connectors = screen.getByRole("link", { name: "MCP connectors" });
+  expect(connectors.getAttribute("href")).toContain("dialog=apps");
+  expect(agents.nextElementSibling).toBe(connectors);
   expect(
     screen.getByRole("link", { name: "Settings" }).getAttribute("href"),
   ).toContain("dialog=settings");

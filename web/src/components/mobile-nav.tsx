@@ -266,6 +266,11 @@ function MoreSheet({
           <Contact className={ROW_ICON_CLASS} />,
           t("agents"),
         )}
+        {dialogRow(
+          "apps",
+          <Blocks className={ROW_ICON_CLASS} />,
+          t("connectedApps"),
+        )}
         <div className="mx-3 my-1 h-px bg-border" />
         {hasDesktop &&
           dialogRow(
@@ -285,11 +290,6 @@ function MoreSheet({
             <Compass className={ROW_ICON_CLASS} />,
             t("discover"),
           )}
-        {dialogRow(
-          "apps",
-          <Blocks className={ROW_ICON_CLASS} />,
-          t("connectedApps"),
-        )}
         {withOthers &&
           dialogRow(
             "sharing",

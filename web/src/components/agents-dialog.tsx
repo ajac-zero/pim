@@ -6,9 +6,7 @@ import { AgentIcon } from "~/components/agent-icon";
 import { AgentSettings, NewAgent } from "~/components/agent-settings";
 import { useI18n } from "~/components/i18n";
 import { ChevronLeft, Plus, X } from "~/components/icons";
-import { LoadFailed } from "~/components/load-failed";
 import { Button } from "~/components/ui/button";
-import { useReturnFocus } from "~/hooks/use-return-focus";
 import { defaultAgent } from "~/lib/agents";
 import type { Agent } from "~/lib/pim-api";
 import { agentsQuery, sessionsQuery } from "~/lib/queries";
@@ -51,7 +49,8 @@ export function AgentsDialog({
       replace: true,
     });
   };
-  const focus = useReturnFocus();
+  // Opened from the URL, it has no trigger of its own: closing gives the focus back to what had it.
+  const opener = useRef<HTMLElement | null>(null);
   // Where the list and the settings take turns, the focus follows: to Back, which wider screens hide, and back to the agent left.
   const back = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLElement>(null);
@@ -74,7 +73,14 @@ export function AgentsDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
         <Dialog.Content
-          {...focus}
+          onOpenAutoFocus={() => {
+            opener.current = document.activeElement as HTMLElement | null;
+          }}
+          onCloseAutoFocus={(event) => {
+            if (!opener.current?.isConnected) return;
+            event.preventDefault();
+            opener.current.focus();
+          }}
           aria-describedby={undefined}
           className="fixed inset-0 z-50 flex flex-col overflow-clip bg-background data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:inset-auto sm:top-1/2 sm:left-1/2 sm:h-[min(760px,calc(100dvh-2rem))] sm:w-[calc(100%-2rem)] sm:max-w-5xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:flex-row sm:rounded-2xl sm:border sm:shadow-xl"
         >
@@ -107,8 +113,18 @@ export function AgentsDialog({
             </div>
             {!agents ? (
               error ? (
-                <div className="px-3">
-                  <LoadFailed error={error} onRetry={() => void refetch()} />
+                <div role="alert" className="space-y-2 px-3 text-sm">
+                  <p>{t("loadFailed")}</p>
+                  <p className="text-muted-foreground text-xs">
+                    {error.message}
+                  </p>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void refetch()}
+                  >
+                    {t("tryAgain")}
+                  </Button>
                 </div>
               ) : (
                 <p role="status" className="px-3 text-muted-foreground text-sm">

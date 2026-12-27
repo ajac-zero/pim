@@ -5,7 +5,9 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  Link,
   RouterProvider,
+  useNavigate,
   useSearch,
 } from "@tanstack/react-router";
 import {
@@ -50,7 +52,8 @@ const agent = (id: string, name: string, role: string, isDefault = false) =>
     updatedAt: 1,
   }) as Agent;
 
-function setup() {
+/** The dialog as the app opens it, from the URL, with a link that opens it as the sidebar's does. */
+function setup(at = "/?dialog=agents") {
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => new Response("{}", { status: 404 })),
@@ -64,16 +67,31 @@ function setup() {
     role: "member",
     alone: true,
   } as never);
-  function Dialog() {
-    const { agent: asked } = useSearch({ strict: false }) as { agent?: string };
-    return <AgentsDialog open agent={asked} onOpenChange={() => {}} />;
+  function App() {
+    const { dialog, agent: asked } = useSearch({ strict: false }) as {
+      dialog?: string;
+      agent?: string;
+    };
+    const navigate = useNavigate();
+    return (
+      <>
+        <Link to="." search={{ dialog: "agents" } as never}>
+          Manage agents
+        </Link>
+        <AgentsDialog
+          open={dialog === "agents"}
+          agent={asked}
+          onOpenChange={() => navigate({ to: ".", search: {} })}
+        />
+      </>
+    );
   }
-  const root = createRootRoute({ component: Dialog });
+  const root = createRootRoute({ component: App });
   const router = createRouter({
     routeTree: root.addChildren([
       createRoute({ getParentRoute: () => root, path: "/" }),
     ]),
-    history: createMemoryHistory({ initialEntries: ["/?dialog=agents"] }),
+    history: createMemoryHistory({ initialEntries: [at] }),
   });
   render(
     <QueryClientProvider client={client}>
@@ -121,4 +139,68 @@ it("says the agents didn't load, and loads them when asked again", async () => {
   fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
   await screen.findByRole("button", { name: /Ada.*Researcher/ });
   expect(load).toHaveBeenCalledTimes(2);
+});
+
+it("makes an agent and opens it, then deletes it only once confirmed", async () => {
+  let agents = [agent("a", "Ada", "Researcher", true)];
+  vi.spyOn(pim, "agents").mockImplementation(async () => agents);
+  const create = vi.spyOn(pim, "createAgent").mockImplementation(async () => {
+    const made = agent("b", "Bo", "Coach");
+    agents = [...agents, made];
+    return made;
+  });
+  const remove = vi.spyOn(pim, "deleteAgent").mockImplementation(async () => {
+    agents = agents.filter((other) => other.id !== "b");
+    return { deleted: true };
+  });
+  const { router } = setup();
+  const list = await screen.findByRole("navigation", { name: "Agents" });
+  await within(list).findByRole("button", { name: /Ada/ });
+  fireEvent.click(within(list).getByRole("button", { name: "New agent" }));
+  const form = await screen.findByRole("form", { name: "New agent" });
+  fireEvent.change(within(form).getByRole("textbox", { name: "Name" }), {
+    target: { value: "Bo" },
+  });
+  fireEvent.change(within(form).getByRole("textbox", { name: /^Role/ }), {
+    target: { value: "Coach" },
+  });
+  fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+  await within(list).findByRole("button", { name: /Bo.*Coach/ });
+  await screen.findByRole("heading", { name: "Bo" });
+  expect(create).toHaveBeenCalledWith(
+    expect.objectContaining({ name: "Bo", role: "Coach" }),
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Delete Bo" }));
+  const cancel = screen.getByRole("button", { name: "Cancel" });
+  expect(document.activeElement).toBe(cancel);
+  fireEvent.click(cancel);
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Delete Bo" }),
+  );
+  expect(remove).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Delete Bo" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await waitFor(() =>
+    expect(within(list).queryByRole("button", { name: /Bo/ })).toBeNull(),
+  );
+  expect(remove).toHaveBeenCalledWith("b");
+  expect(router.state.location.search).not.toHaveProperty("agent");
+});
+
+it("gives the focus back to what opened it", async () => {
+  vi.spyOn(pim, "agents").mockResolvedValue([
+    agent("a", "Ada", "Researcher", true),
+  ]);
+  setup("/");
+  const opener = await screen.findByRole("link", { name: "Manage agents" });
+  opener.focus();
+  fireEvent.click(opener);
+  const dialog = await screen.findByRole("dialog", { name: "Agents" });
+  await waitFor(() =>
+    expect(dialog.contains(document.activeElement)).toBe(true),
+  );
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(document.activeElement).toBe(opener));
 });

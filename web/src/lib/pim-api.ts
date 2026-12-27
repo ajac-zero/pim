@@ -441,16 +441,6 @@ export type ConnectedApp = {
   tools: { name: string }[];
 };
 
-/** What a connection's server reported, and whether Pim holds a credential for it, which it never sends back. */
-export type ConnectorDetail = {
-  hasCredential: boolean;
-  discoveredTools: {
-    name: string;
-    description?: string;
-    annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
-  }[];
-};
-
 export type ApprovalStatus = "pending" | "approved" | "denied";
 
 export type Approval = {
@@ -2299,21 +2289,8 @@ export const pim = {
   /** The connectors you can connect. */
   appDirectory: () =>
     call<{ apps: DirectoryApp[] }>("/app-directory").then((body) => body.apps),
-  connectorDetail: (id: string) =>
-    call<ConnectorDetail>(`/connectors/${encodeURIComponent(id)}`).then(
-      ({ hasCredential, discoveredTools }) => ({
-        hasCredential,
-        discoveredTools,
-      }),
-    ),
   connectApp: (ref: string) =>
-    call<{
-      id: string;
-      state: string;
-      authUrl?: string;
-      /** Why it failed, when `state` is `failed`. */
-      error?: string;
-    }>("/mcp", {
+    call<{ id: string; state: string; authUrl?: string }>("/mcp", {
       method: "POST",
       body: JSON.stringify({ app: ref }),
     }),

@@ -312,14 +312,6 @@ export const emailQuery = () =>
 export const appsQuery = () =>
   queryOptions({ queryKey: ["apps"], queryFn: pim.apps });
 
-/** One connection's tools; under `apps`, so what refreshes the connections refreshes it. */
-export const connectorDetailQuery = (id: string, state: string) =>
-  queryOptions({
-    // With its state, so a finished sign-in reads the tools again.
-    queryKey: ["apps", id, state],
-    queryFn: () => pim.connectorDetail(id),
-  });
-
 /** The connectors you can connect: the extensions', and those the admin added. */
 export const appDirectoryQuery = () =>
   queryOptions({ queryKey: ["app-directory"], queryFn: pim.appDirectory });

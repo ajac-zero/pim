@@ -166,9 +166,6 @@ export function screenRoutes(env: Env): Route[] {
 			if (b.description !== undefined && b.description !== null && (typeof b.description !== "string" || b.description.length > 1000)) throw new BadRequestError("description must be a string of at most 1000 characters");
 			if (!/^https:\/\//.test(String(b.url ?? "")) && !/^http:\/\/(localhost|127\.0\.0\.1)/.test(String(b.url ?? "")) && !(process.env.PIM_CONNECTOR_ALLOW_PRIVATE === "1" && /^http:\/\//.test(String(b.url ?? "")))) throw new BadRequestError("A connector's url is https");
 			const url = String(b.url).trim();
-			// The directory shows its address to everyone, so it holds no sign-in.
-			const address = URL.canParse(url) ? new URL(url) : null;
-			if (!address || address.username || address.password) throw new BadRequestError("A connector's url is https, with no username or password in it");
 			if (b.category !== undefined && b.category !== null && b.category !== "" && !APP_CATEGORIES.includes(b.category)) throw new BadRequestError(`category must be one of ${APP_CATEGORIES.join(", ")}`);
 			const given = iconGiven(b.icon);
 			const same = (list: CustomApp[]) => list.some((c) => c.url === url || c.name.toLowerCase() === name.toLowerCase());

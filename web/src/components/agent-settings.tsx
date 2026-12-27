@@ -334,9 +334,7 @@ function AgentApps({ agent }: { agent: Agent }) {
       queryClient.invalidateQueries({ queryKey: ["apps"] });
       queryClient.invalidateQueries({ queryKey: ["permissions"] });
       if (result.authUrl) window.open(result.authUrl, "_blank", "noopener");
-      else if (result.state === "failed") {
-        toast.error(result.error ?? t("appFailed"));
-      } else toast.success(t("appConnected"));
+      else toast.success(t("appConnected"));
     },
     onError: (error) => toast.error(error.message),
   });
@@ -413,16 +411,6 @@ function AgentApps({ agent }: { agent: Agent }) {
                         })}
                         <ChevronDown className="size-4 transition-transform group-data-[state=open]:rotate-180" />
                       </CollapsibleTrigger>
-                    ) : server?.tools.length ? (
-                      // Connecting again forgets its tools' choices: MCP connectors asks first.
-                      <Button size="sm" variant="secondary" asChild>
-                        <Link
-                          to="."
-                          search={(prev) => ({ ...prev, dialog: "apps" })}
-                        >
-                          {t("reconnect")}
-                        </Link>
-                      </Button>
                     ) : (
                       <Button
                         size="sm"

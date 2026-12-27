@@ -123,7 +123,7 @@ it("is the only navigation column, with no icon rail and no Skills, Triggers or 
   }
 });
 
-it("names Agents and MCP connectors above the chats, and keeps the rest in the footer's icons", async () => {
+it("has Agents and Settings in the footer's icons, which open their dialogs and are not draggable", async () => {
   const { router } = setup({
     computer: {
       state: "online",
@@ -135,6 +135,8 @@ it("names Agents and MCP connectors above the chats, and keeps the rest in the f
     .parentElement as HTMLElement;
   const links = within(footer).getAllByRole("link");
   expect(links.map((link) => link.getAttribute("aria-label"))).toEqual([
+    "Agents",
+    "Connectors",
     "Terminal",
     "Computer",
     "Settings",
@@ -142,13 +144,7 @@ it("names Agents and MCP connectors above the chats, and keeps the rest in the f
   for (const link of links) {
     expect(link.getAttribute("draggable")).toBeNull();
   }
-  const management = screen.getByRole("navigation", { name: "Manage" });
-  expect(
-    within(management)
-      .getAllByRole("link")
-      .map((link) => link.textContent),
-  ).toEqual(["Agents", "MCP connectors"]);
-  fireEvent.click(within(management).getByRole("link", { name: "Agents" }));
+  fireEvent.click(within(footer).getByRole("link", { name: "Agents" }));
   await waitFor(() =>
     expect(router.state.location.search).toMatchObject({ dialog: "agents" }),
   );
@@ -509,11 +505,9 @@ it("opens the profile menu upward with Discover, Sharing, Edit profile and Sign 
   );
 });
 
-it("lists MCP connectors always, and the Shell and Computer only where the computer has them", async () => {
+it("lists Connectors always, and the Shell and Computer only where the computer has them", async () => {
   const { router } = setup();
-  const connectors = await screen.findByRole("link", {
-    name: "MCP connectors",
-  });
+  const connectors = await screen.findByRole("link", { name: "Connectors" });
   expect(screen.queryByRole("link", { name: "Terminal" })).toBeNull();
   expect(screen.queryByRole("link", { name: "Computer" })).toBeNull();
   expect(connectors.getAttribute("aria-current")).toBeNull();
@@ -521,11 +515,11 @@ it("lists MCP connectors always, and the Shell and Computer only where the compu
   await waitFor(() =>
     expect(router.state.location.search).toMatchObject({ dialog: "apps" }),
   );
-  // The open dialog's entry is the active one.
+  // The open dialog's icon is the active one.
   await waitFor(() =>
     expect(
       screen
-        .getByRole("link", { name: "MCP connectors" })
+        .getByRole("link", { name: "Connectors" })
         .getAttribute("aria-current"),
     ).toBe("page"),
   );
@@ -626,4 +620,16 @@ it("deletes a chat optimistically at 0ms before DELETE resolves, navigates immed
   await waitFor(() =>
     expect(router.state.location.pathname).toBe("/chat/second"),
   );
+});
+
+it("names Agents above the chats, and opens it from there", async () => {
+  const { router } = setup({ sessions: [chat("a")] });
+  const management = await screen.findByRole("navigation", { name: "Manage" });
+  const agents = within(management).getByRole("link", { name: "Agents" });
+  expect(agents.textContent).toBe("Agents");
+  fireEvent.click(agents);
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({ dialog: "agents" }),
+  );
+  expect(chatLinks()).toEqual(["a"]);
 });

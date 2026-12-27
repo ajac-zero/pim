@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { AlertDialog, Dialog } from "radix-ui";
-import { type FormEvent, type ReactNode, useId, useRef, useState } from "react";
+import { Dialog } from "radix-ui";
+import { type FormEvent, type ReactNode, useId, useState } from "react";
 import { toast } from "sonner";
 import { AppIcon } from "~/components/app-icon";
 import { useI18n } from "~/components/i18n";
@@ -15,7 +14,6 @@ import {
   Unplug,
   X,
 } from "~/components/icons";
-import { LoadFailed } from "~/components/load-failed";
 import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
@@ -34,9 +32,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "~/components/ui/select";
-import { useReturnFocus } from "~/hooks/use-return-focus";
 import {
-  type Agent,
   APP_CATEGORIES,
   type AppCategory,
   admin,
@@ -44,13 +40,7 @@ import {
   type DirectoryApp,
   pim,
 } from "~/lib/pim-api";
-import {
-  accountQuery,
-  agentsQuery,
-  appDirectoryQuery,
-  appsQuery,
-  connectorDetailQuery,
-} from "~/lib/queries";
+import { accountQuery, appDirectoryQuery, appsQuery } from "~/lib/queries";
 import { cn } from "~/lib/utils";
 
 type Category = AppCategory | "other";
@@ -73,10 +63,6 @@ const CATEGORIES: readonly Category[] = [...APP_CATEGORIES, "other"];
 
 /** A connector this Pim offers with your connection to it, or a connection to one it no longer offers. */
 type Row = { app: DirectoryApp | null; connection: ConnectedApp | undefined };
-
-/** A server as it is shown: its host alone, since the rest of an address can hold a key. */
-const serverHost = (url: string) =>
-  URL.canParse(url) ? new URL(url).host : "";
 
 /** A connector is connected once its sign-in succeeds, not while it waits for one or after one failed. */
 const isConnected = ({ connection }: Row) =>
@@ -102,15 +88,11 @@ export function AppsDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { t } = useI18n();
-  const focus = useReturnFocus();
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
-        <Dialog.Content
-          {...focus}
-          className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-background data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:inset-auto sm:top-1/2 sm:left-1/2 sm:h-[min(800px,calc(100dvh-2rem))] sm:w-[calc(100%-2rem)] sm:max-w-5xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border sm:shadow-xl"
-        >
+        <Dialog.Content className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-background data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:inset-auto sm:top-1/2 sm:left-1/2 sm:h-[min(800px,calc(100dvh-2rem))] sm:w-[calc(100%-2rem)] sm:max-w-5xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border sm:shadow-xl">
           <Apps />
           <Dialog.Close className="absolute top-4 right-4 rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground">
             <X className="size-4" />
@@ -127,29 +109,8 @@ function Apps() {
   const queryClient = useQueryClient();
   const { data: account } = useQuery(accountQuery());
   const isAdmin = account?.role === "admin";
-  const {
-    data: directory,
-    error: directoryError,
-    refetch: refetchDirectory,
-  } = useQuery(appDirectoryQuery());
-  const {
-    data: connections,
-    error: connectionsError,
-    refetch: refetchConnections,
-  } = useQuery({
-    ...appsQuery(),
-    // A sign-in finishes in another tab: look again until it has.
-    refetchInterval: (query) =>
-      query.state.data?.some((app) => app.state === "authenticating")
-        ? 3000
-        : false,
-    refetchOnWindowFocus: "always",
-  });
-  const { data: agents } = useQuery(agentsQuery());
-  // The connection whose details are open, and what waits to be confirmed.
-  const [detailsOf, setDetailsOf] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<Confirmation | null>(null);
-  const search = useRef<HTMLInputElement>(null);
+  const { data: directory } = useQuery(appDirectoryQuery());
+  const { data: connections } = useQuery(appsQuery());
   const [query, setQuery] = useState("");
   const [onlyConnected, setOnlyConnected] = useState(false);
   const [category, setCategory] = useState<Category | null>(null);
@@ -166,9 +127,7 @@ function Apps() {
     onSuccess: (result) => {
       refresh();
       if (result.authUrl) window.open(result.authUrl, "_blank", "noopener");
-      else if (result.state === "failed") {
-        toast.error(result.error ?? t("appFailed"));
-      } else toast.success(t("appConnected"));
+      else toast.success(t("appConnected"));
     },
     onError,
   });
@@ -190,41 +149,10 @@ function Apps() {
     onError,
   });
 
-  const connectionTo = (app: DirectoryApp) =>
-    connections?.find((candidate) => candidate.app === app.ref);
-  // Connecting again replaces the connection: with tools chosen for it, that is asked first.
-  const askConnect = (app: DirectoryApp) => {
-    if (!connectionTo(app)?.tools.length) return connect.mutate(app);
-    setConfirming({
-      title: t("reconnectTitle", { name: app.name }),
-      body: t("reconnectConfirm"),
-      action: t("reconnect"),
-      run: () => connect.mutate(app),
-    });
-  };
-  const askDisconnect = (connection: ConnectedApp) =>
-    setConfirming({
-      title: t("disconnectTitle", { name: connection.name }),
-      body: t("disconnectConfirm"),
-      action: t("disconnect"),
-      run: () => disconnect.mutate(connection),
-    });
-  const askUnlist = (app: DirectoryApp) =>
-    setConfirming({
-      title: t("unlistTitle", { name: app.name }),
-      body: t("unlistConfirm"),
-      action: t("removeFromPim"),
-      run: () => unlist.mutate(app),
-    });
-  const usedBy = (connection: ConnectedApp | undefined) =>
-    agents?.filter((agent) => connection?.agents.includes(agent.id)) ?? [];
-  const details = connections?.find((candidate) => candidate.id === detailsOf);
-  const busy = connect.isPending || disconnect.isPending || unlist.isPending;
-
   const rows: Row[] = [
     ...(directory ?? []).map((app) => ({
       app,
-      connection: connectionTo(app),
+      connection: connections?.find((candidate) => candidate.app === app.ref),
     })),
     ...(connections ?? [])
       .filter((connection) => connection.app === null)
@@ -255,33 +183,21 @@ function Apps() {
   const offered = CATEGORIES.filter((candidate) =>
     rows.some((row) => categoryOf(row) === candidate),
   );
-  // Yours first, whatever their category; the rest by category.
-  const inCategory = found.filter(
-    (row) => category === null || categoryOf(row) === category,
-  );
-  const sections = [
-    {
-      id: "yours",
-      title: t("yourConnections"),
-      rows: inCategory.filter((row) => row.connection),
-    },
-    ...CATEGORIES.map((candidate) => ({
-      id: candidate,
-      title: label(candidate),
-      rows: inCategory.filter(
-        (row) => !row.connection && categoryOf(row) === candidate,
-      ),
-    })),
-  ].filter((section) => section.rows.length > 0);
+  const sections = CATEGORIES.filter(
+    (candidate) =>
+      (category === null || category === candidate) && counts.has(candidate),
+  ).map((candidate) => ({
+    category: candidate,
+    rows: found.filter((row) => categoryOf(row) === candidate),
+  }));
   const connectedCount = rows.filter(isConnected).length;
   const filtered = onlyConnected || category !== null;
   const loading = !directory || !connections;
-  const loadError = directoryError ?? connectionsError;
 
   return (
     <>
       <div className="@container w-full shrink-0 px-6 pt-6 sm:px-8 sm:pt-8">
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pr-8">
+        <div className="flex items-center justify-between gap-4 pr-8">
           <Dialog.Title className="font-semibold text-xl">
             {t("connectedApps")}
           </Dialog.Title>
@@ -302,7 +218,6 @@ function Apps() {
           <div className="relative min-w-0 flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
-              ref={search}
               type="search"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -406,19 +321,7 @@ function Apps() {
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto border-t scrollbar-thin">
         <div className="@container w-full px-6 pb-8 sm:px-8">
-          {loading && loadError ? (
-            <LoadFailed
-              error={loadError}
-              onRetry={() => {
-                void refetchDirectory();
-                void refetchConnections();
-              }}
-            />
-          ) : loading ? (
-            <p role="status" className="py-6 text-muted-foreground text-sm">
-              {t("loading")}
-            </p>
-          ) : rows.length === 0 ? (
+          {loading ? null : rows.length === 0 ? (
             <p className="py-6 text-muted-foreground text-sm">
               {t("noAppsOffered")}
             </p>
@@ -430,12 +333,15 @@ function Apps() {
             </p>
           ) : (
             sections.map((section) => (
-              <section key={section.id} aria-labelledby={`apps-${section.id}`}>
+              <section
+                key={section.category}
+                aria-labelledby={`apps-${section.category}`}
+              >
                 <h2
-                  id={`apps-${section.id}`}
+                  id={`apps-${section.category}`}
                   className="sticky top-0 z-10 flex items-baseline gap-2 bg-background pt-5 pb-2 font-medium text-muted-foreground text-xs uppercase tracking-wide"
                 >
-                  {section.title}
+                  {label(section.category)}
                   <span className="tabular-nums opacity-70">
                     {section.rows.length}
                   </span>
@@ -445,14 +351,18 @@ function Apps() {
                     <AppCard
                       key={row.app?.ref ?? row.connection?.id}
                       row={row}
-                      usedBy={usedBy(row.connection).map((agent) => agent.name)}
                       isAdmin={isAdmin}
-                      busy={busy}
-                      onConnect={askConnect}
-                      onDetails={(connection) => setDetailsOf(connection.id)}
-                      onDisconnect={askDisconnect}
+                      busy={
+                        connect.isPending ||
+                        disconnect.isPending ||
+                        unlist.isPending
+                      }
+                      onConnect={(app) => connect.mutate(app)}
+                      onDisconnect={(connection) =>
+                        disconnect.mutate(connection)
+                      }
                       onChangeIcon={setChangingIcon}
-                      onUnlist={askUnlist}
+                      onUnlist={(app) => unlist.mutate(app)}
                     />
                   ))}
                 </ul>
@@ -461,27 +371,6 @@ function Apps() {
           )}
         </div>
       </div>
-      <AppDialog
-        title={details?.name ?? ""}
-        open={details !== undefined}
-        onOpenChange={(open) => !open && setDetailsOf(null)}
-      >
-        {details && (
-          <ConnectorDetails
-            connection={details}
-            app={directory?.find((app) => app.ref === details.app)}
-            usedBy={usedBy(details)}
-            busy={busy}
-            onReconnect={askConnect}
-            onDisconnect={askDisconnect}
-          />
-        )}
-      </AppDialog>
-      <ConfirmDialog
-        confirmation={confirming}
-        onClose={() => setConfirming(null)}
-        fallback={() => search.current}
-      />
       <AppDialog
         title={t("createApp")}
         open={creating}
@@ -516,22 +405,17 @@ function Apps() {
  */
 export function AppCard({
   row: { app, connection },
-  usedBy,
   isAdmin,
   busy,
   onConnect,
-  onDetails,
   onDisconnect,
   onChangeIcon,
   onUnlist,
 }: {
   row: Row;
-  /** The names of your agents that work with it. */
-  usedBy: string[];
   isAdmin: boolean;
   busy: boolean;
   onConnect: (app: DirectoryApp) => void;
-  onDetails: (connection: ConnectedApp) => void;
   onDisconnect: (connection: ConnectedApp) => void;
   onChangeIcon: (app: DirectoryApp) => void;
   onUnlist: (app: DirectoryApp) => void;
@@ -539,6 +423,14 @@ export function AppCard({
   const { t } = useI18n();
   const name = app?.name ?? connection?.name ?? "";
   const state = connection?.state;
+  const stateLabel =
+    state === "ready"
+      ? t("appReady")
+      : state === "authenticating"
+        ? t("appNeedsSignIn")
+        : state === "failed"
+          ? t("appFailed")
+          : t("appConnecting");
   const adminActions = isAdmin && app?.custom;
   return (
     <li className="flex flex-col gap-2 rounded-xl border bg-card p-3.5 transition-colors hover:border-foreground/20">
@@ -564,9 +456,7 @@ export function AppCard({
         )}
       </div>
       <p className="line-clamp-2 text-muted-foreground text-xs leading-relaxed">
-        {app
-          ? app.description || serverHost(app.url ?? "")
-          : t("appNoLongerOffered")}
+        {app ? app.description || app.url : t("appNoLongerOffered")}
       </p>
       {state === "failed" && connection?.error && (
         <p className="line-clamp-2 text-destructive text-xs leading-relaxed">
@@ -574,11 +464,23 @@ export function AppCard({
         </p>
       )}
       {(connection || adminActions) && (
-        <div className="mt-auto flex flex-wrap items-center gap-1 border-t pt-2">
-          <span className="flex min-w-0 flex-auto items-center gap-1.5 text-muted-foreground text-xs">
+        <div className="mt-auto flex items-center gap-1 border-t pt-2">
+          <span className="flex min-w-0 flex-1 items-center gap-1.5 text-muted-foreground text-xs">
             {connection && (
               <>
-                <StatusPill connection={connection} />
+                <span
+                  className={cn(
+                    "shrink-0 rounded-full px-1.5 py-px text-[10px]",
+                    state === "ready"
+                      ? "bg-success/12 text-success"
+                      : state === "failed"
+                        ? "bg-destructive/10 text-destructive"
+                        : "bg-muted",
+                  )}
+                  title={connection.error ?? undefined}
+                >
+                  {stateLabel}
+                </span>
                 {state === "ready" && (
                   <span className="shrink-0">
                     {t("toolCount", { count: connection.tools.length })} ·
@@ -586,313 +488,60 @@ export function AppCard({
                 )}
                 <span
                   className="truncate"
-                  title={usedBy.join(", ") || undefined}
+                  title={connection.agents.join(", ") || undefined}
                 >
-                  {usedBy.length > 0
-                    ? t("appUsedBy", { agents: usedBy.join(", ") })
+                  {connection.agents.length > 0
+                    ? t("appUsedBy", { agents: connection.agents.join(", ") })
                     : t("appUnused")}
                 </span>
               </>
             )}
           </span>
-          {/* Together, so a long status moves them to their own line. */}
-          <span className="ml-auto flex items-center gap-1">
-            {connection && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-muted-foreground text-xs"
-                aria-label={t("connectorDetailsNamed", { name })}
-                onClick={() => onDetails(connection)}
-              >
-                {t("connectorDetails")}
-              </Button>
-            )}
-            {adminActions && (
-              <>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="text-muted-foreground"
-                  aria-label={t("changeAppIconNamed", { name })}
-                  title={t("changeAppIconNamed", { name })}
-                  onClick={() => onChangeIcon(app)}
-                >
-                  <ImageIcon />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="text-muted-foreground"
-                  aria-label={t("unlistAppNamed", { name })}
-                  title={t("unlistAppNamed", { name })}
-                  disabled={busy}
-                  onClick={() => onUnlist(app)}
-                >
-                  <Trash2 />
-                </Button>
-              </>
-            )}
-            {connection && (
+          {adminActions && (
+            <>
               <Button
                 variant="ghost"
                 size="icon-sm"
                 className="text-muted-foreground"
-                aria-label={t("removeAppNamed", { name })}
-                title={t("removeAppNamed", { name })}
-                disabled={busy}
-                onClick={() => onDisconnect(connection)}
+                aria-label={t("changeAppIconNamed", { name })}
+                title={t("changeAppIconNamed", { name })}
+                onClick={() => onChangeIcon(app)}
               >
-                <Unplug />
+                <ImageIcon />
               </Button>
-            )}
-          </span>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="text-muted-foreground"
+                aria-label={t("unlistAppNamed", { name })}
+                title={t("unlistAppNamed", { name })}
+                disabled={busy}
+                onClick={() => onUnlist(app)}
+              >
+                <Trash2 />
+              </Button>
+            </>
+          )}
+          {connection && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="text-muted-foreground"
+              aria-label={t("removeAppNamed", { name })}
+              title={t("removeAppNamed", { name })}
+              disabled={busy}
+              onClick={() => onDisconnect(connection)}
+            >
+              <Unplug />
+            </Button>
+          )}
         </div>
       )}
     </li>
   );
 }
 
-/** How a connection stands, in words and color. */
-function StatusPill({ connection }: { connection: ConnectedApp }) {
-  const { t } = useI18n();
-  const { state, error } = connection;
-  return (
-    <span
-      className={cn(
-        "shrink-0 rounded-full px-1.5 py-px text-[10px]",
-        state === "ready"
-          ? "bg-success/12 text-success"
-          : state === "failed"
-            ? "bg-destructive/10 text-destructive"
-            : "bg-muted",
-      )}
-      title={error ?? undefined}
-    >
-      {state === "ready"
-        ? t("appReady")
-        : state === "authenticating"
-          ? t("appNeedsSignIn")
-          : state === "failed"
-            ? t("appFailed")
-            : t("appConnecting")}
-    </span>
-  );
-}
-
-/** One connection: how it stands, who works with it, and the tools its server reported. */
-function ConnectorDetails({
-  connection,
-  app,
-  usedBy,
-  busy,
-  onReconnect,
-  onDisconnect,
-}: {
-  connection: ConnectedApp;
-  /** Its entry in the directory; none once this Pim stops offering it. */
-  app: DirectoryApp | undefined;
-  usedBy: Agent[];
-  busy: boolean;
-  onReconnect: (app: DirectoryApp) => void;
-  onDisconnect: (connection: ConnectedApp) => void;
-}) {
-  const { t } = useI18n();
-  const {
-    data: detail,
-    error,
-    refetch,
-  } = useQuery(connectorDetailQuery(connection.id, connection.state));
-  const ready = connection.state === "ready";
-  const host = serverHost(connection.url);
-  const term = "text-muted-foreground text-[13px]";
-  return (
-    <div className="space-y-4 text-sm">
-      <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-4 gap-y-2">
-        <dt className={term}>{t("connectorStatus")}</dt>
-        <dd>
-          <StatusPill connection={connection} />
-        </dd>
-        {host && (
-          <>
-            <dt className={term}>{t("connectorServer")}</dt>
-            <dd className="break-all">{host}</dd>
-          </>
-        )}
-        {detail && (
-          <>
-            <dt className={term}>{t("connectorSignIn")}</dt>
-            <dd>
-              {t(
-                detail.hasCredential
-                  ? "connectorCredentialStored"
-                  : ready
-                    ? "connectorNoCredential"
-                    : "connectorNotSignedIn",
-              )}
-            </dd>
-          </>
-        )}
-        <dt className={term}>{t("connectorUsedBy")}</dt>
-        <dd className="flex flex-wrap gap-x-3">
-          {usedBy.length === 0
-            ? t("appUnused")
-            : usedBy.map((agent) => (
-                <Link
-                  key={agent.id}
-                  to="."
-                  search={(prev) => ({
-                    ...prev,
-                    dialog: "agents",
-                    agent: agent.id,
-                  })}
-                  className="underline underline-offset-2"
-                >
-                  {agent.name}
-                </Link>
-              ))}
-        </dd>
-      </dl>
-      {connection.error && (
-        <p role="alert" className="break-words text-destructive text-xs">
-          {connection.error}
-        </p>
-      )}
-      <section aria-label={t("connectorTools")} className="space-y-2">
-        <h3 className={term}>{t("connectorTools")}</h3>
-        {!detail ? (
-          error ? (
-            <LoadFailed error={error} onRetry={() => void refetch()} />
-          ) : (
-            <p role="status" className="text-muted-foreground">
-              {t("loading")}
-            </p>
-          )
-        ) : detail.discoveredTools.length === 0 ? (
-          <p className="text-muted-foreground">
-            {t(ready ? "connectorNoTools" : "connectorToolsLater")}
-          </p>
-        ) : (
-          <>
-            <ul className="divide-y rounded-xl border">
-              {detail.discoveredTools.map((tool) => (
-                <li key={tool.name} className="px-3 py-2">
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span className="break-all font-mono text-[13px]">
-                      {tool.name}
-                    </span>
-                    {(tool.annotations?.destructiveHint ||
-                      tool.annotations?.readOnlyHint) && (
-                      <span className="rounded-full bg-secondary px-2 text-[11px] text-muted-foreground">
-                        {t(
-                          tool.annotations.destructiveHint
-                            ? "destructiveTool"
-                            : "readOnlyTool",
-                        )}
-                      </span>
-                    )}
-                  </span>
-                  {tool.description && (
-                    <span className="block text-muted-foreground text-xs">
-                      {tool.description}
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-            <p className="text-muted-foreground text-xs">
-              {t("connectorToolsHint")}
-            </p>
-          </>
-        )}
-      </section>
-      <div className="flex flex-wrap justify-end gap-2 border-t pt-4">
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={busy}
-          onClick={() => onDisconnect(connection)}
-        >
-          {t("disconnect")}
-        </Button>
-        {app && !ready && (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={busy}
-            onClick={() => onReconnect(app)}
-          >
-            {t("reconnect")}
-          </Button>
-        )}
-        {connection.authUrl && connection.state === "authenticating" && (
-          <Button size="sm" asChild>
-            <a href={connection.authUrl} target="_blank" rel="noopener">
-              {t("signIn")} <ExternalLink />
-            </a>
-          </Button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/** Something that can't be undone, waiting for the person's yes. */
-type Confirmation = {
-  title: string;
-  body: string;
-  action: string;
-  run: () => void;
-};
-
-function ConfirmDialog({
-  confirmation,
-  onClose,
-  fallback,
-}: {
-  confirmation: Confirmation | null;
-  onClose: () => void;
-  /** Where the focus goes when what asked is gone. */
-  fallback: () => HTMLElement | null;
-}) {
-  const { t } = useI18n();
-  const focus = useReturnFocus(fallback);
-  return (
-    <AlertDialog.Root
-      open={confirmation !== null}
-      onOpenChange={(open) => !open && onClose()}
-    >
-      <AlertDialog.Portal>
-        <AlertDialog.Overlay className="fixed inset-0 z-50 bg-black/30 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
-        <AlertDialog.Content
-          {...focus}
-          className="fixed inset-x-0 bottom-0 z-50 rounded-t-2xl bg-background p-5 shadow-xl data-[state=open]:animate-in data-[state=open]:fade-in-0 sm:inset-x-auto sm:top-1/2 sm:bottom-auto sm:left-1/2 sm:w-[calc(100%-2rem)] sm:max-w-md sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border sm:p-6"
-        >
-          <AlertDialog.Title className="font-semibold text-lg">
-            {confirmation?.title}
-          </AlertDialog.Title>
-          <AlertDialog.Description className="mt-2 text-muted-foreground text-sm">
-            {confirmation?.body}
-          </AlertDialog.Description>
-          <div className="mt-5 flex justify-end gap-2">
-            <AlertDialog.Cancel asChild>
-              <Button variant="ghost" size="sm">
-                {t("cancel")}
-              </Button>
-            </AlertDialog.Cancel>
-            <AlertDialog.Action asChild>
-              <Button variant="secondary" size="sm" onClick={confirmation?.run}>
-                {confirmation?.action}
-              </Button>
-            </AlertDialog.Action>
-          </div>
-        </AlertDialog.Content>
-      </AlertDialog.Portal>
-    </AlertDialog.Root>
-  );
-}
-
-/** A dialog for the admin's forms and a connection's details. */
+/** A dialog for the admin's forms. */
 function AppDialog({
   title,
   open,
@@ -905,13 +554,11 @@ function AppDialog({
   children: ReactNode;
 }) {
   const { t } = useI18n();
-  const focus = useReturnFocus();
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
         <Dialog.Content
-          {...focus}
           aria-describedby={undefined}
           className="fixed inset-x-0 bottom-0 z-50 max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-t-2xl bg-background p-5 shadow-xl data-[state=open]:animate-in data-[state=open]:fade-in-0 max-sm:data-[state=open]:slide-in-from-bottom-4 sm:inset-x-auto sm:top-1/2 sm:bottom-auto sm:left-1/2 sm:w-[calc(100%-2rem)] sm:max-w-lg sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border sm:p-6"
         >

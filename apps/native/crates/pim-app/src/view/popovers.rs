@@ -8,6 +8,7 @@
 //! 7. User Utility & Navigation Menu (`Popover::UserMenu`)
 
 use pim_client::live::LiveStatus;
+use pim_client::model::SessionContext;
 use pim_outpost::Pane;
 use pim_outpost::outpost::LinkState;
 use rune::{Align, Color, El, ScrollSpec, Side, col, el, row, spacer, text, text_input};
@@ -54,17 +55,67 @@ pub fn active_popover(s: &Pim, t: &Tokens) -> Option<El> {
     )
 }
 
-/// Context-window fullness of the active chat (`0.0..=1.0`), from live stats or the session's token count.
-pub fn context_usage_fraction(s: &Pim) -> f32 {
-    if let Some(ctx) = &s.session_context {
-        return ctx.fraction();
+/// How full the active chat's context is, as the toolbar's bar and the popover both show it.
+pub struct ContextReading {
+    pub tokens: i64,
+    /// `None` when neither Pim nor the model list says how much the model holds.
+    pub window: Option<i64>,
+    pub compact_at: Option<i64>,
+}
+
+impl ContextReading {
+    pub fn fraction(&self) -> Option<f32> {
+        self.window.map(|w| (self.tokens.max(0) as f32 / w as f32).clamp(0.0, 1.0))
     }
-    if let Some(chat_id) = s.active_chat_id()
-        && let Some(tokens) = s.session(chat_id).and_then(|c| c.context_tokens)
-    {
-        return (tokens.max(0) as f32 / 200_000.0).clamp(0.0, 1.0);
+
+    /// The percentage as shown, a dash while the window is unknown.
+    pub fn percent(&self) -> String {
+        self.fraction().map_or_else(|| "–".into(), |f| format!("{}%", (f * 100.0).round() as u32))
     }
-    0.0
+
+    /// Red past the point where Pim compacts and amber on the way to it; without one, fixed marks.
+    pub fn color(&self, t: &Tokens) -> Color {
+        let fraction = self.fraction().unwrap_or(0.0);
+        let (warn, over) = match (self.compact_at, self.window) {
+            (Some(at), Some(window)) if at > 0 => {
+                let mark = at as f32 / window as f32;
+                (0.8 * mark, mark)
+            }
+            _ => (0.72, 0.90),
+        };
+        if fraction > over {
+            t.destructive
+        } else if fraction > warn {
+            t.warning
+        } else {
+            t.primary
+        }
+    }
+}
+
+/// The fetched context of the active chat, if it is this chat's.
+fn fetched_context(s: &Pim) -> Option<(&SessionContext, Option<i64>)> {
+    let (chat, asked_at) = s.context_of.as_ref()?;
+    let ctx = s.session_context.as_ref()?;
+    (s.active_chat_id() == Some(chat.as_str())).then_some((ctx, *asked_at))
+}
+
+/// The active chat's context: the fetched numbers, with the sidebar's live token count over them when it has moved on
+/// since they were asked for. Before they arrive, the live count over the window of the model that answered.
+pub fn context_reading(s: &Pim) -> Option<ContextReading> {
+    let session = s.active_chat_id().and_then(|id| s.session(id));
+    let live = session.and_then(|c| c.context_tokens);
+    let known = |w: &i64| *w > 0;
+    if let Some((ctx, asked_at)) = fetched_context(s) {
+        let tokens = live.filter(|_| live != asked_at).unwrap_or(ctx.tokens);
+        return Some(ContextReading { tokens, window: Some(ctx.window).filter(known), compact_at: ctx.compact_at });
+    }
+    let answered = session.and_then(|c| c.context_model.as_ref()).and_then(|m| s.models.iter().find(|c| c.provider == m.provider && c.id == m.id));
+    let window = match answered {
+        Some(model) => model.context_window,
+        None => s.effective_model().and_then(|m| m.context_window),
+    };
+    live.map(|tokens| ContextReading { tokens, window: window.filter(known), compact_at: None })
 }
 
 // ---- Unread Bell ----
@@ -306,29 +357,21 @@ fn outposts_popover(s: &Pim, t: &Tokens) -> El {
 // ---- 3. Context Window Stats ----
 
 fn context_popover(s: &Pim, t: &Tokens) -> El {
-    let frac = context_usage_fraction(s);
-    let pct = (frac * 100.0).round() as u32;
-    let bar_color = if frac > 0.90 {
-        t.destructive
-    } else if frac > 0.72 {
-        t.warning
-    } else {
-        t.primary
-    };
+    let reading = context_reading(s);
+    let frac = reading.as_ref().and_then(ContextReading::fraction).unwrap_or(0.0);
+    let bar_color = reading.as_ref().map_or(t.primary, |r| r.color(t));
 
-    let (tokens_line, model_line, compact_line) = if let Some(ctx) = &s.session_context {
-        (
-            format!("{} / {} tokens ({pct}%)", format_tokens(ctx.tokens), format_tokens(ctx.window)),
-            format!("{} ({})", ctx.model, ctx.provider),
-            ctx.compact_at.map(|c| format!("Auto-compacts around {} tokens", format_tokens(c))).unwrap_or_default(),
-        )
-    } else if let Some(chat_id) = s.active_chat_id()
-        && let Some(tokens) = s.session(chat_id).and_then(|c| c.context_tokens)
-    {
-        (format!("{} tokens ({pct}%)", format_tokens(tokens)), s.effective_model().map(|m| s.model_title(&m)).unwrap_or_default(), String::new())
-    } else {
-        ("No active context yet".into(), s.effective_model().map(|m| s.model_title(&m)).unwrap_or_default(), String::new())
+    let tokens_line = match &reading {
+        Some(r) => match r.window {
+            Some(window) => format!("{} / {} tokens ({})", format_tokens(r.tokens), format_tokens(window), r.percent()),
+            None => format!("{} tokens", format_tokens(r.tokens)),
+        },
+        None => "No active context yet".into(),
     };
+    let model_line = fetched_context(s)
+        .map(|(ctx, _)| format!("{} ({})", ctx.model, ctx.provider))
+        .unwrap_or_else(|| s.effective_model().map(|m| s.model_title(&m)).unwrap_or_default());
+    let compact_line = reading.as_ref().and_then(|r| r.compact_at).map(|c| format!("Auto-compacts around {} tokens", format_tokens(c))).unwrap_or_default();
 
     let mut body = col()
         .w_full()

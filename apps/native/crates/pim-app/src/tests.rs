@@ -20,6 +20,7 @@ mod activity;
 mod attach;
 mod codemode;
 mod coding;
+mod context;
 mod followup;
 mod notice;
 mod outpost;

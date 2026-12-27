@@ -85,6 +85,8 @@ pub struct Session {
     pub model: Option<ChosenModel>,
     pub thinking_level: Option<String>,
     pub context_tokens: Option<i64>,
+    /// The model that last answered, whose window Pim measures the context against.
+    pub context_model: Option<ModelRef>,
     pub compacting: bool,
     /// The chat an agent started this one from, for a task.
     pub started_by: Option<String>,
@@ -111,6 +113,7 @@ impl Session {
             model: get("model").and_then(|m| serde_json::from_value(m.clone()).ok()),
             thinking_level: get("thinkingLevel").and_then(Value::as_str).map(str::to_string),
             context_tokens: get("contextTokens").and_then(Value::as_i64),
+            context_model: get("contextModel").and_then(|m| serde_json::from_value(m.clone()).ok()),
             compacting: get("compacting").and_then(Value::as_bool).unwrap_or(false),
             started_by: get("startedBy").and_then(|s| s.get("session")).and_then(Value::as_str).map(str::to_string),
         }
@@ -350,6 +353,9 @@ pub struct ModelInfo {
     /// The reasoning efforts the model takes natively, least to most; empty when it has no choice to offer.
     #[serde(default)]
     pub thinking_levels: Vec<String>,
+    /// How many tokens the model's context holds, when Pim says.
+    #[serde(default)]
+    pub context_window: Option<i64>,
 }
 
 impl ModelInfo {

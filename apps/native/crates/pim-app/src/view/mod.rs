@@ -10,7 +10,7 @@ pub mod outpost;
 mod pages;
 mod palette;
 pub mod pip;
-mod popovers;
+pub(crate) mod popovers;
 pub mod sidebar;
 pub mod subscriptions;
 pub mod tab_bar;

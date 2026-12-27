@@ -33,6 +33,20 @@ fn a_live_summary_keeps_the_agent_and_model_the_snapshot_knew() {
 }
 
 #[test]
+fn live_summaries_carry_the_context_size_and_the_model_that_answered() {
+    let mut state = SidebarState::default();
+    for tokens in [42_000, 120_000, 18_000] {
+        let summary = json!({ "contextTokens": tokens, "contextModel": { "provider": "p", "id": "m" } });
+        state.apply(&update("sidebar", "p:1:2", "sidebar.summary", row("c1", "Trip", false, tokens, summary)));
+        let session = state.session("c1").unwrap();
+        assert_eq!(session.context_tokens, Some(tokens));
+        assert_eq!(session.context_model, Some(ModelRef { provider: "p".into(), id: "m".into() }));
+    }
+    let model: ModelInfo = serde_json::from_value(json!({ "provider": "p", "id": "m", "contextWindow": 1_000_000 })).unwrap();
+    assert_eq!(model.context_window, Some(1_000_000));
+}
+
+#[test]
 fn the_most_recently_active_chat_is_first_and_done_chats_are_listed_apart() {
     let mut sidebar = SidebarState::default();
     for (id, at, done) in [("old", 1, false), ("new", 3, false), ("mid", 2, true)] {

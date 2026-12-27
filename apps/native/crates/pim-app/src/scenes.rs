@@ -142,6 +142,7 @@ pub fn open_chat(s: &mut Pim, streaming: bool) {
         input_price_per_m: Some(3.0),
         last_call_at: None,
     });
+    s.context_of = Some(("c1".into(), Some(42_000)));
     s.session_cost = Some(SessionCost { total: 0.03, cache_hit_ratio: Some(0.64), models: vec![], coding: vec![] });
     s.sync_ui_blocks();
 }

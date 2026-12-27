@@ -20,7 +20,7 @@ use crate::theme::Tokens;
 use crate::tree::{ActivitySummary, ConversationTree, NodeKind, TreeNode, format_cost};
 
 use crate::view::composer;
-use crate::view::popovers::context_usage_fraction;
+use crate::view::popovers::context_reading;
 use crate::widgets::*;
 
 /// Readable width for centered full-width reading view.
@@ -157,15 +157,10 @@ pub fn chat_header_parts(s: &Pim, t: &Tokens, pane_w: f32) -> (El, El) {
                     .on_press(move |s: &mut Pim| s.toggle_pin_chat(&pin_id)),
             );
         }
-        let gauge = context_usage_fraction(s);
-        let gauge_pct = (gauge * 100.0).round() as u32;
-        let bar_color = if gauge > 0.90 {
-            t.destructive
-        } else if gauge > 0.72 {
-            t.warning
-        } else {
-            t.primary
-        };
+        let reading = context_reading(s);
+        let gauge = reading.as_ref().and_then(|r| r.fraction()).unwrap_or(0.0);
+        let gauge_pct = reading.as_ref().map_or_else(|| "0%".into(), |r| r.percent());
+        let bar_color = reading.as_ref().map_or(t.primary, |r| r.color(t));
         let bar_w = 48.0;
         let fill_w = if gauge > 0.0 { (gauge * bar_w).clamp(3.0, bar_w) } else { 0.0 };
         let ctx_active = s.popover == Some(Popover::Context);
@@ -178,8 +173,8 @@ pub fn chat_header_parts(s: &Pim, t: &Tokens, pane_w: f32) -> (El, El) {
             .continuous_corners()
             .center_y()
             .role("button")
-            .label(format!("Context window · {gauge_pct}%"))
-            .help(format!("Context window · {gauge_pct}% (click for details)"))
+            .label(format!("Context window · {gauge_pct}"))
+            .help(format!("Context window · {gauge_pct} (click for details)"))
             .checked(ctx_active)
             .focusable(true)
             .fill(if ctx_active { t.secondary } else { Color::TRANSPARENT })
@@ -193,7 +188,7 @@ pub fn chat_header_parts(s: &Pim, t: &Tokens, pane_w: f32) -> (El, El) {
                     .fill(t.secondary)
                     .child(el().w(fill_w).h(5.0).radius(2.5).fill(bar_color)),
             )
-            .child(text(format!("{gauge_pct}%")).font(font(11.5, 500.0)).color(t.muted_foreground))
+            .child(text(gauge_pct).font(font(11.5, 500.0)).color(t.muted_foreground))
             .on_press(|s: &mut Pim| s.toggle_popover(Popover::Context));
         let compact_btn = toolbar_icon_button(
             "hd-compact",

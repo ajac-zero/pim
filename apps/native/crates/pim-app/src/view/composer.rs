@@ -260,6 +260,7 @@ pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<E
                     if let Some((provider, id)) = id.split_once('|') {
                         s.pending_model = Some(pim_client::model::ModelRef { provider: provider.into(), id: id.into() });
                         s.pending_thinking = None;
+                        s.refresh_session_meta();
                     }
                     s.menu = None;
                 })

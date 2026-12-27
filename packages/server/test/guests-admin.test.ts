@@ -365,6 +365,8 @@ real("guests, circles and the admin's agents", () => {
 		expect((await host.web.call("GET", "/api/builtin-apps")).json.apps).toEqual([]);
 
 		// A credential or a delete asks the admin each time, and runs only on a yes.
+		// The directory shows its address to everyone, so one with a sign-in in it is refused.
+		expect((await host.web.call("POST", "/api/admin/apps", { name: "Leaky", url: "https://ada:hunter2@example.com/mcp" })).status).toBe(400);
 		const entry = (await host.web.call("POST", "/api/admin/apps", { name: "Temp", url: "https://example.com/mcp" })).json.app.id as string;
 		await send(host, "remove the temp connector", true, toolUse(fauxToolCall("admin_write_approved", { method: "DELETE", path: `/api/admin/apps/${entry}` })));
 		const approval = await waitFor("the admin's approval", async () => (await d.stack.admin.query("SELECT id, args FROM pim_app.approvals WHERE tool = 'admin:write' AND state = 'waiting'")).rows[0], 60_000);

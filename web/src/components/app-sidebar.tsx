@@ -36,6 +36,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plug,
   RotateCcw,
   Search,
   Settings,
@@ -240,8 +241,8 @@ export function AppSidebar({
 
 /**
  * The sidebar's bottom: your profile menu, then an icon for each of Agents,
- * Connectors, the Terminal, the Computer and Settings, which open as dialogs
- * over the page.
+ * Connectors, MCP servers, the Terminal, the Computer and Settings, which open
+ * as dialogs over the page.
  */
 function SidebarFooter() {
   const { t } = useI18n();
@@ -254,7 +255,7 @@ function SidebarFooter() {
     guestRequests,
   } = useNavigationState();
   const link = (
-    target: "agents" | "apps" | "terminal" | "computer" | "settings",
+    target: "agents" | "apps" | "mcp" | "terminal" | "computer" | "settings",
     icon: ReactNode,
     label: string,
   ) => (
@@ -269,6 +270,8 @@ function SidebarFooter() {
         })}
         className={cn(
           iconButtonClass("size-9"),
+          // At the sidebar's narrowest, the icons share what room there is.
+          "min-w-0 shrink",
           "data-[status=active]:bg-sidebar-accent data-[status=active]:text-foreground",
         )}
         aria-label={label}
@@ -289,6 +292,7 @@ function SidebarFooter() {
       )}
       {link("agents", <Contact className="size-4.5" />, t("agents"))}
       {link("apps", <Blocks className="size-4.5" />, t("connectedApps"))}
+      {link("mcp", <Plug className="size-4.5" />, t("mcpServers"))}
       {hasTerminal &&
         link("terminal", <Terminal className="size-4.5" />, t("terminal"))}
       {hasDesktop &&

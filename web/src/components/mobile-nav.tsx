@@ -20,6 +20,7 @@ import {
   MessagesSquare,
   Monitor,
   MoreHorizontal,
+  Plug,
   Settings,
   Terminal,
   Users,
@@ -199,6 +200,7 @@ function MoreSheet({
       | "sharing"
       | "discover"
       | "apps"
+      | "mcp"
       | "computer"
       | "terminal"
       | "agents",
@@ -290,6 +292,7 @@ function MoreSheet({
           <Blocks className={ROW_ICON_CLASS} />,
           t("connectedApps"),
         )}
+        {dialogRow("mcp", <Plug className={ROW_ICON_CLASS} />, t("mcpServers"))}
         {withOthers &&
           dialogRow(
             "sharing",

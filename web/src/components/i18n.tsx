@@ -210,6 +210,35 @@ const translations = {
     messageVisit: "Message {username}'s space…",
     visitBanner:
       "You're messaging {username}'s space. It acts for {username}, within what they allow you. Your messages use your own usage.",
+    mcpServers: "MCP servers",
+    mcpDescription: "Remote tool servers your agents can work with.",
+    mcpAddServer: "Add server",
+    mcpNoServers: "No MCP servers connected yet.",
+    mcpLoadFailed: "Couldn't load your MCP servers.",
+    mcpSignInHint: "Sign in in the tab that opens, then come back here.",
+    mcpStartSignInAgain: "Start sign-in again",
+    mcpCantRetry:
+      "Pim can't retry this connection. Disconnect it, then add the server again.",
+    mcpDisconnectConfirm:
+      "Disconnect {name}? Your agents lose its tools and the permissions you set for them, and anything watching it stops.",
+    mcpReconnectConfirm:
+      "Reconnect {name}? This replaces the connection: you'll set its tool permissions again, and anything watching it stops.",
+    mcpTools: "Tools ({count})",
+    mcpNoTools: "This server reports no tools.",
+    mcpToolsAfterConnect: "Its tools appear once it's connected.",
+    mcpToolsOffHint:
+      "Its tools are off for each agent until you turn them on in that agent's settings.",
+    mcpUnlistedAgentsHint:
+      "This Pim doesn't list this server, so agent settings can't add it.",
+    mcpOpenAgents: "Open Agents",
+    mcpAddUnlisted: "Add a server that isn't listed",
+    mcpOnlyAdmin:
+      "Only this Pim's admin can add servers that aren't listed here.",
+    mcpNoneToAdd: "No listed MCP servers are left to connect.",
+    mcpSearchServers: "Search servers",
+    mcpNoMatch: "No servers match your search.",
+    mcpConnectNamed: "Connect {name}",
+    appUrlCredentials: "Leave usernames and passwords out of the address.",
     connectedApps: "Connectors",
     connectedAppsDescription:
       "Connect a connector once with your own account, and every agent of yours that lists it can use it.",
@@ -2430,6 +2459,37 @@ const translations = {
     messageVisit: "Escribe al espacio de {username}…",
     visitBanner:
       "Estás escribiendo al espacio de {username}. Actúa para {username}, dentro de lo que te permite. Tus mensajes usan tu propio uso.",
+    mcpServers: "Servidores MCP",
+    mcpDescription:
+      "Servidores de herramientas remotos con los que pueden trabajar tus agentes.",
+    mcpAddServer: "Añadir servidor",
+    mcpNoServers: "Todavía no hay servidores MCP conectados.",
+    mcpLoadFailed: "No se pudieron cargar tus servidores MCP.",
+    mcpSignInHint: "Inicia sesión en la pestaña que se abre y vuelve aquí.",
+    mcpStartSignInAgain: "Volver a empezar el inicio de sesión",
+    mcpCantRetry:
+      "Pim no puede reintentar esta conexión. Desconéctala y vuelve a añadir el servidor.",
+    mcpDisconnectConfirm:
+      "¿Desconectar {name}? Tus agentes pierden sus herramientas y los permisos que les diste, y se detiene todo lo que lo esté observando.",
+    mcpReconnectConfirm:
+      "¿Volver a conectar {name}? Esto sustituye la conexión: tendrás que fijar de nuevo los permisos de sus herramientas, y se detiene todo lo que lo esté observando.",
+    mcpTools: "Herramientas ({count})",
+    mcpNoTools: "Este servidor no indica ninguna herramienta.",
+    mcpToolsAfterConnect: "Sus herramientas aparecen cuando esté conectado.",
+    mcpToolsOffHint:
+      "Sus herramientas están desactivadas para cada agente hasta que las actives en los ajustes de ese agente.",
+    mcpUnlistedAgentsHint:
+      "Este Pim no incluye este servidor en su lista, así que no se puede añadir desde los ajustes de un agente.",
+    mcpOpenAgents: "Abrir Agentes",
+    mcpAddUnlisted: "Añadir un servidor que no está en la lista",
+    mcpOnlyAdmin:
+      "Solo quien administra este Pim puede añadir servidores que no estén aquí.",
+    mcpNoneToAdd: "No quedan servidores MCP de la lista por conectar.",
+    mcpSearchServers: "Buscar servidores",
+    mcpNoMatch: "Ningún servidor coincide con tu búsqueda.",
+    mcpConnectNamed: "Conectar {name}",
+    appUrlCredentials:
+      "No incluyas nombres de usuario ni contraseñas en la dirección.",
     connectedApps: "Conectores",
     connectedAppsDescription:
       "Conecta un conector una vez con tu propia cuenta y todos tus agentes que lo indiquen podrán usarlo.",

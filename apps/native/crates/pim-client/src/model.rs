@@ -763,7 +763,7 @@ pub struct Created {
     pub id: String,
 }
 
-// ---- session context, cost, compaction, forks and connected MCPs ----
+// ---- session context, cost, compaction and forks ----
 
 /// Context window fullness for a chat (`GET /api/sessions/:id/context`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -852,21 +852,6 @@ pub struct ForkedSession {
     pub id: String,
     #[serde(default)]
     pub title: Option<String>,
-}
-
-/// A connected app / MCP server (`GET /api/mcp`).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectedMcp {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub tool_count: Option<usize>,
 }
 
 #[cfg(test)]

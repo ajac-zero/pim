@@ -8,6 +8,7 @@ use pim_client::model::*;
 use pim_client::view::{ChatView, SidebarState};
 use serde_json::json;
 
+use crate::mcp::{McpConfirm, McpView};
 use crate::state::{FileKind2, Loadable, OpenFile, Phase, Pim, Popover};
 use crate::tabs::{PageKind, TabStrip};
 use crate::theme::Appearance;
@@ -458,6 +459,10 @@ pub const SCENES: &[Scene] = &[
         s.outpost.snap = Some(outpost_snapshot(pim_outpost::LinkState::Online, false, true, true, true));
         s.popover = Some(Popover::Outposts);
     }),
+    ("user-menu", |s| {
+        open_chat(s, false);
+        s.popover = Some(Popover::UserMenu);
+    }),
     ("streaming", |s| open_chat(s, true)),
     ("new-chat", |s| {
         signed_in(s);
@@ -637,6 +642,29 @@ pub const SCENES: &[Scene] = &[
         phone(s, 0.0);
         s.tabs.open_page(PageKind::Settings);
     }),
+    ("mcp", |s| mcp_page(s, McpView::List)),
+    ("mcp-failed", |s| mcp_page(s, McpView::Server("m2".into()))),
+    ("mcp-add", |s| mcp_page(s, McpView::Add)),
+    ("mcp-empty", |s| {
+        mcp_page(s, McpView::List);
+        s.mcp_servers = crate::hub::loaded(Vec::new());
+    }),
+    ("mcp-load-failed", |s| {
+        mcp_page(s, McpView::List);
+        s.mcp_page.directory = Loadable { data: None, loading: false, error: Some("Could not connect to that server.".into()) };
+    }),
+    ("mcp-reconnect", |s| {
+        mcp_page(s, McpView::Server("m2".into()));
+        s.mcp_page.confirm = Some(McpConfirm::Reconnect("m2".into()));
+    }),
+    ("phone-mcp", |s| {
+        mcp_page(s, McpView::List);
+        phone(s, 0.0);
+    }),
+    ("phone-mcp-server", |s| {
+        mcp_page(s, McpView::Server("m1".into()));
+        phone(s, 0.0);
+    }),
     ("phone-files", |s| {
         signed_in(s);
         phone(s, 0.0);
@@ -644,6 +672,33 @@ pub const SCENES: &[Scene] = &[
         s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
     }),
 ];
+
+/// The MCP servers page over made-up connections: one ready, one that failed and one waiting for a sign-in.
+fn mcp_page(s: &mut Pim, view: McpView) {
+    signed_in(s);
+    s.tabs.open_page(PageKind::Mcp);
+    let servers = json!([
+        { "id": "m1", "app": "pim.apps/linear", "name": "Linear", "url": "https://mcp.linear.app/mcp", "state": "ready", "agents": ["ag1", "ag2"],
+          "tools": [{ "name": "list_issues" }, { "name": "delete_issue" }] },
+        { "id": "m2", "app": "pim.apps/sentry", "name": "Sentry", "url": "https://mcp.sentry.dev/mcp", "state": "failed", "error": "The server did not answer in time.", "tools": [] },
+        { "id": "m3", "app": "pim.apps/notion", "name": "Notion", "url": "https://mcp.notion.com/mcp", "state": "authenticating", "authUrl": "https://mcp.notion.com/authorize", "tools": [] }
+    ]);
+    let directory = json!([
+        { "ref": "pim.apps/linear", "name": "Linear", "description": "Issues, projects and cycles.", "url": "https://mcp.linear.app/mcp" },
+        { "ref": "pim.apps/sentry", "name": "Sentry", "description": "Errors and performance of your services.", "url": "https://mcp.sentry.dev/mcp" },
+        { "ref": "pim.apps/notion", "name": "Notion", "description": "Pages and databases.", "url": "https://mcp.notion.com/mcp" },
+        { "ref": "pim.apps/neon", "name": "Neon", "description": "Postgres projects and branches.", "url": "https://mcp.neon.tech/mcp" },
+        { "ref": "custom/wiki", "name": "Team wiki", "description": "", "url": "https://wiki.example.com/mcp" }
+    ]);
+    let tools = json!([
+        { "app": "m1", "tool": "list_issues", "description": "Lists the issues that match a filter.", "readOnly": true },
+        { "app": "m1", "tool": "delete_issue", "description": "Deletes one issue.", "destructive": true }
+    ]);
+    s.mcp_servers = crate::hub::loaded(serde_json::from_value(servers).unwrap());
+    s.mcp_page.directory = crate::hub::loaded(serde_json::from_value(directory).unwrap());
+    s.mcp_page.tools = crate::hub::loaded(serde_json::from_value(tools).unwrap());
+    s.mcp_page.view = view;
+}
 
 /// Helper used by tests that want to jump straight to a page tab.
 #[cfg(test)]

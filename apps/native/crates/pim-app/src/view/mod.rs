@@ -6,6 +6,7 @@ mod coding;
 mod compact;
 mod composer;
 mod lists;
+mod mcp;
 mod new_tab;
 #[cfg(not(mobile))]
 pub mod outpost;
@@ -197,6 +198,7 @@ fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), compa
         TabKind::Chat { .. } => chat::chat_pane(s, t, k, viewport.0, compact, layer),
         TabKind::Page(page) => match page {
             PageKind::Agents => lists::agents(s, t, k, layer),
+            PageKind::Mcp => mcp::mcp(s, t, viewport.0, compact),
             PageKind::Files => pages::files(s, t),
             PageKind::Apps => apps::apps(s, t),
             PageKind::Coding => coding::coding(s, t, k, layer),

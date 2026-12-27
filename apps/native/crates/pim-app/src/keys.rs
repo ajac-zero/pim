@@ -97,7 +97,7 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                     s.close_canvas();
                     true
                 } else {
-                    false
+                    s.mcp_back()
                 }
             }
             Key::Text(ch) if s.lightbox.is_some() => match ch.as_str() {

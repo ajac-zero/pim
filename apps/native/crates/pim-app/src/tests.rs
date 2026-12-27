@@ -22,6 +22,7 @@ mod codemode;
 mod coding;
 mod context;
 mod followup;
+mod mcp;
 mod notice;
 mod outpost;
 mod pages;
@@ -95,7 +96,7 @@ impl Transport for Fake {
             ("GET", "/api/triggers") => ok(json!({ "triggers": [], "nextCursor": null })),
             ("GET", "/api/memory") => ok(json!({ "count": 0, "scopes": [] })),
             ("GET", "/api/memory/log") => ok(json!({ "entries": [] })),
-            ("GET", "/api/mcp") => ok(json!({ "servers": [{ "id": "mcp1", "name": "Gmail", "status": "connected", "toolCount": 6 }] })),
+            ("GET", "/api/mcp") => ok(json!({ "servers": [{ "id": "mcp1", "name": "Gmail", "url": "", "state": "ready", "tools": [] }] })),
             ("GET", "/api/account") => ok(json!({ "username": "ada", "ownerId": "o_1", "role": "admin" })),
             ("GET", "/api/agents") => ok(json!({ "agents": [
                 { "id": "ag1", "name": "Ada", "role": "Researcher", "default": true, "color": "teal", "model": null },

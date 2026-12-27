@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod live;
+pub mod mcp;
 pub mod model;
 pub mod pages;
 pub mod store;

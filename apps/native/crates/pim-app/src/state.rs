@@ -12,6 +12,7 @@ use openui_rune::{HostState, OpenUiState};
 use pim_client::api::Transport;
 use pim_client::credentials::{CredentialStore, Credentials, ServerUrl};
 use pim_client::live::{CanvasNotice, LiveStatus, parse_canvas_notice};
+use pim_client::mcp::ConnectedMcp;
 use pim_client::model::*;
 use pim_client::transcript::ui_turn;
 use pim_client::view::{ChatView, SidebarState};
@@ -20,6 +21,7 @@ use rune::{AppHandle, NativeView, TextEdit, Tx};
 
 use crate::attach::{AttachTarget, Attachment, FilePicker, UploadState};
 use crate::hub::{AgentsPage, CodingPage, FilesUi, MemoryPage, TriggersPage};
+use crate::mcp::McpPage;
 use crate::menubar::MenuBarSink;
 use crate::vault::VaultUi;
 use pim_client::vault::VaultSummary;
@@ -306,6 +308,8 @@ pub struct Pim {
     pub session_cost: Option<SessionCost>,
     /// Connected apps / MCP servers (`GET /api/mcp`).
     pub mcp_servers: Loadable<Vec<ConnectedMcp>>,
+    /// The MCP servers page over them.
+    pub mcp_page: McpPage,
 
     pub composer: TextEdit,
     pub pasted_images: Vec<PastedImage>,
@@ -482,6 +486,7 @@ impl Pim {
             meta_seq: 0,
             session_cost: None,
             mcp_servers: Loadable::default(),
+            mcp_page: McpPage::default(),
             composer: TextEdit::new(""),
             pasted_images: Vec::new(),
             composer_files: Vec::new(),
@@ -767,22 +772,6 @@ impl Pim {
         );
     }
 
-    pub fn load_mcp_servers(&mut self) {
-        self.mcp_servers.loading = true;
-        self.run_with(
-            |c| c.mcp_servers(),
-            |s, servers, _| s.mcp_servers = Loadable { data: Some(servers), loading: false, error: None },
-            |s, e, _| {
-                s.mcp_servers.loading = false;
-                if e.is_unauthorized() {
-                    s.fail(e);
-                } else {
-                    s.mcp_servers.error = Some(e.message());
-                }
-            },
-        );
-    }
-
     /// What the context and cost of the active chat depend on.
     fn meta_key(&self, chat_id: &str) -> MetaKey {
         let session = self.session(chat_id);
@@ -908,6 +897,7 @@ impl Pim {
         self.forget_attachments();
         self.forget_session_meta();
         self.mcp_servers = Loadable::default();
+        self.mcp_page.reset();
         self.agents.clear();
         self.models.clear();
         self.model_providers = ModelProviders::default();
@@ -1153,6 +1143,7 @@ impl Pim {
                 self.reply_mode = None;
                 match page {
                     PageKind::Agents => self.refresh_agents_and_models(),
+                    PageKind::Mcp => self.load_mcp(),
                     PageKind::Triggers => self.load_triggers(),
                     PageKind::Memory => self.load_memory(),
                     PageKind::Notifications => self.load_notifications(),
@@ -1348,6 +1339,10 @@ impl Pim {
             && let Some(conn) = &self.conn
         {
             conn.engine.probe();
+        }
+        // A sign-in finishes in the browser.
+        if focused && !self.focused && self.active_page() == Some(PageKind::Mcp) {
+            self.load_mcp_servers();
         }
         self.focused = focused;
     }

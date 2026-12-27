@@ -8,6 +8,7 @@
 //! 7. User Utility & Navigation Menu (`Popover::UserMenu`)
 
 use pim_client::live::LiveStatus;
+use pim_client::mcp::McpState;
 use pim_client::model::SessionContext;
 #[cfg(not(mobile))]
 use pim_outpost::Pane;
@@ -265,27 +266,34 @@ fn outposts_popover(s: &Pim, t: &Tokens) -> El {
     body = body.child(remote_col).child(hairline_h(t));
 
     // Connected Apps / MCPs.
-    let mut apps_col = col().w_full().gap(6.0).child(meta("Connected Apps & MCPs", t.muted_foreground));
+    let mut apps_col =
+        col().w_full().gap(6.0).child(row().w_full().center_y().child(meta("Connected Apps & MCPs", t.muted_foreground)).child(spacer()).child(ghost(
+            "pop-open-mcp",
+            "MCP servers",
+            t,
+            |s| s.open_page(PageKind::Mcp),
+        )));
     match &s.mcp_servers.data {
         Some(servers) if !servers.is_empty() => {
             for srv in servers.iter().take(5) {
-                let status = srv.status.as_deref().unwrap_or("Connected");
+                let state = srv.state();
                 apps_col = apps_col.child(
                     row()
                         .w_full()
                         .h(26.0)
                         .gap(8.0)
                         .center_y()
-                        .child(dot(7.0, t.primary))
-                        .child(
-                            text(if srv.name.is_empty() { srv.id.clone() } else { srv.name.clone() })
-                                .font(t.meta_font(400.0))
-                                .color(t.foreground)
-                                .truncate()
-                                .shrink(),
-                        )
+                        .child(dot(
+                            7.0,
+                            match state {
+                                McpState::Ready => t.success,
+                                McpState::Failed => t.destructive,
+                                _ => t.muted_foreground,
+                            },
+                        ))
+                        .child(text(srv.title().to_string()).font(t.meta_font(400.0)).color(t.foreground).truncate().shrink())
                         .child(spacer())
-                        .child(meta(status, t.muted_foreground)),
+                        .child(meta(state.label(), t.muted_foreground)),
                 );
             }
         }

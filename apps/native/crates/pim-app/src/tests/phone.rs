@@ -102,3 +102,28 @@ fn a_desktop_window_keeps_its_sidebar() {
     let h = Harness::boot(|s| scenes::open_chat(s, false));
     assert!(h.has("sidebar") && h.has("chat-header") && !h.has("compact-menu"));
 }
+
+#[test]
+fn a_phone_shows_one_app_to_a_row_and_a_rows_label_says_what_it_shows() {
+    let mut h = phone(true);
+    h.rt.update(|s, _| {
+        let app = |name: &str| {
+            let mut entry = scenes::files()[1].clone();
+            (entry.name, entry.path) = (name.into(), format!("/workspace/apps/{name}"));
+            entry
+        };
+        s.apps_entries = crate::hub::loaded(vec![app("budget.openui"), app("trips.openui")]);
+        // Listed already, so opening the page does not ask Pim again.
+        s.open_page(PageKind::Apps);
+    });
+    h.frames(3);
+    let [_, first, _, height] = bounds(&h, "app-open-/workspace/apps/budget.openui");
+    let [_, second, _, _] = bounds(&h, "app-open-/workspace/apps/trips.openui");
+    assert!(second >= first + height, "one card to a row: {first} {second} {height}");
+
+    h.rt.update(|s, _| s.open_page(PageKind::Files));
+    h.until("the files", |s| s.canvas.entries.data.is_some());
+    h.frames(3);
+    let tree = h.rt.accessibility_json().to_string();
+    assert!(tree.contains("budget.csv, 20.5 KB") && tree.contains("docs, folder"), "{tree}");
+}

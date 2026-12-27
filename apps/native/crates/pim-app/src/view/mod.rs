@@ -196,7 +196,7 @@ fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), compa
         TabKind::Page(page) => match page {
             PageKind::Agents => lists::agents(s, t, k, layer),
             PageKind::Files => pages::files(s, t),
-            PageKind::Apps => apps::apps(s, t),
+            PageKind::Apps => apps::apps(s, t, compact),
             PageKind::Coding => coding::coding(s, t, k, layer),
             PageKind::Outpost => pages::outposts(s, t),
             PageKind::Approvals => lists::approvals(s, t),

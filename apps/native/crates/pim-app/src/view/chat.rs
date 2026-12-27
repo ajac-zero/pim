@@ -1370,6 +1370,7 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
     }
     let owned = key.to_string();
     let lines = source.lines().count();
+    let about = format!("{lines} lines{}", if open { " · still arriving" } else { "" });
     row()
         .key(format!("ui-card-{key}"))
         .w_full()
@@ -1382,7 +1383,7 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
         .fill(t.surface)
         .border(1.0, t.border)
         .role("button")
-        .label("Open interactive view")
+        .label(format!("Open interactive view, {about}"))
         .focusable(true)
         .hover_fill(t.muted)
         .child(icon_el(LucideIcon::Sparkles, 15.5, t.primary))
@@ -1391,7 +1392,7 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
                 .grow(1.0)
                 .gap(2.0)
                 .child(text("Interactive view".to_string()).font(t.body_font(500.0)).color(t.foreground))
-                .child(meta(&format!("{lines} lines{}", if open { " · still arriving" } else { "" }), t.muted_foreground)),
+                .child(meta(&about, t.muted_foreground)),
         )
         .child(text("Open".to_string()).font(t.meta_font(500.0)).color(t.link))
         .on_press(move |s: &mut Pim| s.ui.focus(&owned))

@@ -204,7 +204,13 @@ fn file_row(s: &Pim, entry: &pim_client::model::FileEntry, t: &Tokens, show_path
         .gap(10.0)
         .center_y()
         .role("button")
-        .label(entry.name.clone())
+        // A button's label is all a screen reader is given of it, so it says what the row shows.
+        .label(match (is_dir, show_path) {
+            (true, false) => format!("{}, folder", entry.name),
+            (true, true) => format!("{}, folder, {}", entry.name, entry.path),
+            (false, false) => format!("{}, {}", entry.name, human_size(entry.size)),
+            (false, true) => format!("{}, {}, {}", entry.name, human_size(entry.size), entry.path),
+        })
         .focusable(true)
         .fill(t.surface)
         .border(1.0, t.border)

@@ -241,6 +241,17 @@ pub struct Canvas {
     pub inline_ui_title: Option<String>,
 }
 
+/// What a chat's context and cost depend on: when any of it changes they are asked for again.
+#[derive(Debug, Clone, PartialEq)]
+struct MetaKey {
+    chat: String,
+    tokens: Option<i64>,
+    context_model: Option<ModelRef>,
+    model: Option<ModelRef>,
+    busy: bool,
+    compacting: bool,
+}
+
 pub struct Pim {
     /// Where the Canvas puts its web view (see `webview`).
     pub web_view: NativeView,
@@ -285,6 +296,12 @@ pub struct Pim {
     pub pip: PipState,
     /// Live context-window stats for the active chat (`GET /api/sessions/:id/context`).
     pub session_context: Option<SessionContext>,
+    /// Whose `session_context` it is, and the chat's token count when it was asked for.
+    pub context_of: Option<(String, Option<i64>)>,
+    /// What the chat looked like when its context and cost were last asked for.
+    meta_asked: Option<MetaKey>,
+    /// Numbers those requests, so that only the newest one's answer is kept.
+    meta_seq: u64,
     /// Live session cost summary for the active chat (`GET /api/sessions/:id/cost`).
     pub session_cost: Option<SessionCost>,
     /// Connected apps / MCP servers (`GET /api/mcp`).
@@ -454,6 +471,9 @@ impl Pim {
             reply_mode: None,
             pip: PipState::new(),
             session_context: None,
+            context_of: None,
+            meta_asked: None,
+            meta_seq: 0,
             session_cost: None,
             mcp_servers: Loadable::default(),
             composer: TextEdit::new(""),
@@ -754,14 +774,44 @@ impl Pim {
         );
     }
 
+    /// What the context and cost of the active chat depend on.
+    fn meta_key(&self, chat_id: &str) -> MetaKey {
+        let session = self.session(chat_id);
+        MetaKey {
+            chat: chat_id.to_string(),
+            tokens: session.and_then(|s| s.context_tokens),
+            context_model: session.and_then(|s| s.context_model.clone()),
+            model: self.effective_model().map(|m| ModelRef { provider: m.provider, id: m.id }),
+            busy: session.is_some_and(|s| s.busy),
+            compacting: session.is_some_and(|s| s.compacting),
+        }
+    }
+
+    /// Asks for the active chat's context and cost again when its size, model or run changed since they were last asked for.
+    pub fn refresh_session_meta(&mut self) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else { return };
+        if self.meta_asked.as_ref() != Some(&self.meta_key(&chat_id)) {
+            self.load_session_meta(&chat_id);
+        }
+    }
+
     pub fn load_session_meta(&mut self, chat_id: &str) {
+        if self.conn.is_none() {
+            return;
+        }
+        let key = self.meta_key(chat_id);
+        let tokens = key.tokens;
+        self.meta_asked = Some(key);
+        self.meta_seq += 1;
+        let seq = self.meta_seq;
         let cid_ctx = chat_id.to_string();
         let cid_ctx_done = chat_id.to_string();
         self.run_with(
             move |c| c.session_context(&cid_ctx),
             move |s, ctx, _| {
-                if s.active_chat_id() == Some(cid_ctx_done.as_str()) {
+                if s.meta_seq == seq && s.active_chat_id() == Some(cid_ctx_done.as_str()) {
                     s.session_context = ctx;
+                    s.context_of = Some((cid_ctx_done, tokens));
                 }
             },
             |_, _, _| {},
@@ -771,12 +821,20 @@ impl Pim {
         self.run_with(
             move |c| c.session_cost(&cid_cost),
             move |s, cost, _| {
-                if s.active_chat_id() == Some(cid_cost_done.as_str()) {
+                if s.meta_seq == seq && s.active_chat_id() == Some(cid_cost_done.as_str()) {
                     s.session_cost = Some(cost);
                 }
             },
             |_, _, _| {},
         );
+    }
+
+    /// Drops what is held about a chat's context and cost.
+    fn forget_session_meta(&mut self) {
+        self.session_context = None;
+        self.context_of = None;
+        self.session_cost = None;
+        self.meta_asked = None;
     }
 
     /// The sign-in screen's Connect: checks the token before keeping it.
@@ -839,8 +897,7 @@ impl Pim {
         self.popover = None;
         self.reply_mode = None;
         self.forget_attachments();
-        self.session_context = None;
-        self.session_cost = None;
+        self.forget_session_meta();
         self.mcp_servers = Loadable::default();
         self.agents.clear();
         self.models.clear();
@@ -891,6 +948,8 @@ impl Pim {
                     // Coding notices sent while the socket was down are gone.
                     if reconnected {
                         self.load_coding();
+                        // A request made while the connection was down may have failed.
+                        self.meta_asked = None;
                     }
                 }
                 Event::Sidebar(s) => {
@@ -926,6 +985,7 @@ impl Pim {
                 Event::Error(e) => self.say(e),
             }
         }
+        self.refresh_session_meta();
         tx.instant();
     }
 
@@ -1048,16 +1108,14 @@ impl Pim {
             TabKind::NewTab => {
                 self.chat = None;
                 self.reply_mode = None;
-                self.session_context = None;
-                self.session_cost = None;
+                self.forget_session_meta();
                 if let Some(conn) = &self.conn {
                     conn.engine.follow(None, true);
                 }
             }
             TabKind::NewChat { .. } => {
                 self.chat = None;
-                self.session_context = None;
-                self.session_cost = None;
+                self.forget_session_meta();
                 self.reply_mode = Some(ReplyMode::targeting(None, 1));
                 self.composer.focused = true;
                 if let Some(conn) = &self.conn {
@@ -1068,8 +1126,7 @@ impl Pim {
                 self.reply_mode = None;
                 if self.chat.as_ref().is_none_or(|c| c.id != chat_id) {
                     self.chat = None;
-                    self.session_context = None;
-                    self.session_cost = None;
+                    self.forget_session_meta();
                 }
                 if let Some(conn) = &self.conn {
                     conn.engine.follow(Some(&chat_id), true);
@@ -1551,7 +1608,11 @@ impl Pim {
         self.say("Compacting chat…");
         self.run_with(
             move |c| c.compact_chat(&chat_id),
-            |s, _, _| s.say("Chat compacted"),
+            |s, _, _| {
+                s.say("Chat compacted");
+                s.meta_asked = None;
+                s.refresh_session_meta();
+            },
             |s, e, _| {
                 if e.is_unauthorized() {
                     s.fail(e);

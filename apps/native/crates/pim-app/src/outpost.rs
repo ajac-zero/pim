@@ -185,6 +185,28 @@ impl Pim {
         );
     }
 
+    /// Whether closing the window leaves the app running: on a Mac, while this computer is connected as an Outpost and the
+    /// person did not turn that off. Elsewhere closing the window ends the app.
+    pub fn keeps_running(&self, macos: bool) -> bool {
+        use pim_outpost::outpost::LinkState;
+        let outpost_active = self.outpost.snap.as_ref().is_some_and(|snap| {
+            snap.paired.is_some() && !snap.paused && matches!(snap.link, LinkState::Online | LinkState::Connecting | LinkState::Reconnecting { .. })
+        });
+        macos && self.prefs.keep_outpost_running && (outpost_active || self.launch_at_login)
+    }
+
+    /// The app is quitting for good: the Outpost says goodbye to Pim first.
+    pub fn shutdown_outpost(&mut self) {
+        if let Some(engine) = self.outpost.engine.take() {
+            engine.shutdown();
+        }
+    }
+
+    /// The Outpost this computer is paired as.
+    pub fn this_outpost_id(&self) -> Option<&str> {
+        self.outpost.snap.as_ref()?.paired.as_ref().map(|p| p.outpost_id.as_str())
+    }
+
     /// A press on one of the live controls.
     pub fn outpost_do(&mut self, action: OutpostAction) {
         let Some(engine) = self.outpost.engine.clone() else { return };

@@ -46,10 +46,11 @@ fn agent_row(s: &Pim, agent: &Agent, t: &Tokens) -> El {
         .map(|m| s.model_title(m))
         .or_else(|| agent.model.as_ref().map(|m| m.id.clone()))
         .unwrap_or_else(|| "Default model".into());
+    let role = if agent.role.is_empty() { "Agent" } else { &agent.role };
     row_card(t)
         .key(format!("agent-row-{}", agent.id))
         .role("button")
-        .label(format!("Edit {}", agent.name))
+        .label(format!("Edit {}, {role}, {model}", agent.name))
         .checked(editing)
         .focusable(true)
         .hover_fill(t.secondary)
@@ -60,7 +61,7 @@ fn agent_row(s: &Pim, agent: &Agent, t: &Tokens) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text(agent.name.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink())
-                .child(meta(&format!("{} · {model}", if agent.role.is_empty() { "Agent" } else { &agent.role }), t.muted_foreground).truncate().shrink()),
+                .child(meta(&format!("{role} · {model}"), t.muted_foreground).truncate().shrink()),
         )
         .child(if agent.default { tag("Default", t) } else { el().size(0.0, 0.0) })
         .on_press(move |s: &mut Pim| s.edit_agent(Some(&id)))
@@ -189,7 +190,7 @@ fn trigger_card(s: &Pim, trigger: &Trigger, t: &Tokens) -> El {
     let head = row_card(t)
         .key(format!("trigger-{}", trigger.id))
         .role("button")
-        .label(title.clone())
+        .label(format!("{title}, {meta_line}"))
         .checked(selected)
         .focusable(true)
         .hover_fill(t.secondary)
@@ -381,7 +382,7 @@ fn notification_row(s: &Pim, n: &Notification, t: &Tokens) -> El {
     let mut line = row_card(t)
         .key(format!("notif-{}", n.id))
         .role("button")
-        .label(n.title.clone())
+        .label(format!("{}, {}", n.title, n.body))
         .focusable(true)
         .hover_fill(t.secondary)
         .child(if n.unread() { dot(8.0, t.link) } else { dot(8.0, rune::Color::TRANSPARENT) })

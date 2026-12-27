@@ -2,12 +2,15 @@
 
 use rune::{AppSpec, Tx};
 
+#[cfg(not(mobile))]
+use crate::scenes;
 use crate::state::Pim;
-use crate::{keys, scenes, view};
+use crate::{keys, view};
 
 pub fn spec() -> AppSpec<Pim> {
     AppSpec::<Pim> {
-        min_size: Some((720.0, 480.0)),
+        min_size: if cfg!(mobile) { None } else { Some((720.0, 480.0)) },
+        #[cfg(not(mobile))]
         scenes: scenes::SCENES,
         poll: Some(poll),
         on_key: Some(keys::on_key),

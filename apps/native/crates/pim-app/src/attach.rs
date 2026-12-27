@@ -1,17 +1,19 @@
 //! Files attached to a message, as Pim Web's composer does them (`web/src/components/chat/composer.tsx`): each file
-//! picked in the Finder is saved to `/workspace/uploads/` under its own name, linked from the message by its path, and,
+//! picked (in the Finder, or a phone's document or photo picker) is saved to `/workspace/uploads/` under its own name, linked from the message by its path, and,
 //! when it is a picture, also sent inline so a model that sees pictures gets it. All reading, decoding and uploading
 //! happens off the UI thread.
 
 use std::collections::HashSet;
-use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::io::{Cursor, Read as _};
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use image::{DynamicImage, ImageDecoder as _, ImageFormat};
 use pim_client::model::ModelRef;
 use pim_client::{Client, Error};
+use rune::{FileDialogOptions, FileHandle, PhotoPickerOptions, Tx};
 
 use crate::state::{MAX_PASTED_IMAGES, Pim};
 
@@ -47,8 +49,8 @@ pub enum AttachStatus {
 #[derive(Clone)]
 pub struct Attachment {
     pub id: u64,
-    /// The file on this computer, read again if its upload is retried.
-    pub local: PathBuf,
+    /// The file on this device, read again if its upload is retried.
+    pub local: FileHandle,
     /// The file's own name, and once saved the name it was saved under.
     pub name: String,
     pub status: AttachStatus,
@@ -102,21 +104,32 @@ impl Pim {
     }
 
     /// Opens the file panel and attaches what is chosen. Cancelling it changes nothing.
-    pub fn pick_attachments(&mut self, target: AttachTarget) {
-        let Some(handle) = self.handle.clone() else { return };
+    pub fn pick_attachments(&mut self, target: AttachTarget, tx: &mut Tx) {
         if self.conn.is_none() || self.uploads.picking {
             return;
         }
+        let epoch = self.uploads.epoch;
+        // A phone's picker hands over documents, not paths: Rune shows it and answers on the UI thread.
+        if self.mobile {
+            self.uploads.picking = true;
+            self.menu = None;
+            tx.pick_files(FileDialogOptions::default(), move |s: &mut Pim, picked, _| match picked {
+                Ok(files) => s.attach_picked(target, epoch, files.unwrap_or_default()),
+                Err(e) => s.picker_failed(e.to_string()),
+            });
+            return;
+        }
+        let Some(handle) = self.handle.clone() else { return };
         self.uploads.picking = true;
         self.menu = None;
-        let (picker, epoch) = (self.file_picker.clone(), self.uploads.epoch);
+        let picker = self.file_picker.clone();
         // Off the UI thread: the panel is modal, and must not run inside the event handler that asked for it.
         std::thread::spawn(move || {
-            let files: Vec<(PathBuf, std::io::Result<u64>)> = picker()
+            let files: Vec<(FileHandle, std::io::Result<u64>)> = picker()
                 .into_iter()
                 .map(|path| {
                     let size = std::fs::metadata(&path).and_then(|m| if m.is_file() { Ok(m.len()) } else { Err(std::io::Error::other("not a file")) });
-                    (path, size)
+                    (FileHandle::from_path(path), size)
                 })
                 .collect();
             handle.update(move |s, _| {
@@ -128,14 +141,46 @@ impl Pim {
         });
     }
 
-    fn attach_files(&mut self, target: AttachTarget, files: Vec<(PathBuf, std::io::Result<u64>)>) {
+    /// Opens a phone's photo picker and attaches what is chosen.
+    pub fn pick_photos(&mut self, target: AttachTarget, tx: &mut Tx) {
+        let Some(room) = NonZeroUsize::new(MAX_FILES.saturating_sub(self.attachments(target).len())) else {
+            self.say(format!("A message can carry at most {MAX_FILES} files."));
+            return;
+        };
+        if self.conn.is_none() || self.uploads.picking {
+            return;
+        }
+        self.uploads.picking = true;
+        self.menu = None;
+        let epoch = self.uploads.epoch;
+        tx.pick_photos(PhotoPickerOptions { selection_limit: Some(room), ..Default::default() }, move |s: &mut Pim, picked, _| match picked {
+            Ok(files) => s.attach_picked(target, epoch, files.unwrap_or_default()),
+            Err(e) => s.picker_failed(e.to_string()),
+        });
+    }
+
+    fn attach_picked(&mut self, target: AttachTarget, epoch: u64, files: Vec<FileHandle>) {
+        self.uploads.picking = false;
+        if self.uploads.epoch == epoch && self.conn.is_some() {
+            // A size the provider does not know is checked again as the file is read.
+            let files = files.into_iter().map(|f| (f.clone(), Ok(f.size().unwrap_or(0)))).collect();
+            self.attach_files(target, files);
+        }
+    }
+
+    fn picker_failed(&mut self, why: String) {
+        self.uploads.picking = false;
+        self.say(format!("Could not open the picker: {why}"));
+    }
+
+    fn attach_files(&mut self, target: AttachTarget, files: Vec<(FileHandle, std::io::Result<u64>)>) {
         if files.is_empty() {
             return;
         }
         let mut problems = Vec::new();
         let mut too_many = false;
         for (local, size) in files {
-            let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+            let name = if local.name().is_empty() { "file".to_string() } else { local.name().to_string() };
             match size {
                 Err(e) => problems.push(format!("Could not read {name}: {e}")),
                 Ok(size) if size > MAX_FILE_BYTES => problems.push(format!("{name} is too large: at most 25 MB.")),
@@ -283,8 +328,9 @@ impl Pim {
 }
 
 /// Reads a file, saves it under a free name in [`UPLOADS`], and gives its path and, for a picture, its inline form.
-fn save_upload(client: &Client, lock: &Mutex<()>, local: &Path, name: &str) -> Result<(String, Option<(String, String)>), Error> {
-    let bytes = std::fs::read(local).map_err(|e| Error::Store(format!("the file could not be read: {e}")))?;
+fn save_upload(client: &Client, lock: &Mutex<()>, local: &FileHandle, name: &str) -> Result<(String, Option<(String, String)>), Error> {
+    let mut bytes = Vec::new();
+    local.reader().and_then(|r| r.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)).map_err(|e| Error::Store(format!("the file could not be read: {e}")))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::Store("it is too large: at most 25 MB.".into()));
     }

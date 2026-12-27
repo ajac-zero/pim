@@ -76,10 +76,11 @@ fn filter(key: &str, label: &str, on: bool, t: &Tokens, on_press: impl Fn(&mut P
 
 fn thread_row(c: &CodingThread, t: &Tokens) -> El {
     let id = c.id.clone();
+    let detail = format!("{} · {} · {}", c.repo_name(), if c.branch.is_empty() { "no branch" } else { &c.branch }, c.state);
     row_card(t)
         .key(format!("thread-{}", c.id))
         .role("button")
-        .label(c.task.clone())
+        .label(format!("{}, {detail}", c.task))
         .focusable(true)
         .hover_fill(t.secondary)
         .child(dot(
@@ -94,7 +95,7 @@ fn thread_row(c: &CodingThread, t: &Tokens) -> El {
         ))
         .child(
             col().grow(1.0).min_w(0.0).gap(2.0).child(text(c.task.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink()).child(
-                meta(&format!("{} · {} · {}", c.repo_name(), if c.branch.is_empty() { "no branch" } else { &c.branch }, c.state), t.muted_foreground)
+                meta(&detail, t.muted_foreground)
                     .truncate()
                     .shrink(),
             ),

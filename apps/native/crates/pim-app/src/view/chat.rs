@@ -33,15 +33,16 @@ const PEEK_OUTER: f32 = 12.0;
 const PEEK_MIN_W: f32 = 112.0;
 const PEEK_MAX_W: f32 = 180.0;
 
-pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
+pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, compact: bool, layer: &mut Vec<El>) -> El {
     let body = match &s.tabs.active_tab().kind {
         TabKind::Chat { .. } => transcript_linear(s, t, k, pane_w, layer),
         _ => col().w_full().grow(1.0),
     };
     // The transcript fills the pane edge to edge; the Liquid Glass composer pill floats over its bottom.
-    let stage = col().key("chat-stage").w_full().grow(1.0).min_h(0.0).child(body).child(composer::composer_overlay(s, t, k, layer));
+    let stage = col().key("chat-stage").w_full().grow(1.0).min_h(0.0).child(body).child(composer::composer_overlay(s, t, k, compact, layer));
     let mut pane = col().key("chat-pane").w_full().h_full().min_h(0.0);
-    if s.sidebar_open {
+    // The compact shell has a header of its own.
+    if s.sidebar_open && !compact {
         pane = pane.child(chat_header(s, t, pane_w));
     }
     pane.child(stage)
@@ -385,12 +386,22 @@ fn render_node_body(
     style: &MarkdownStyle,
     layer: &mut Vec<El>,
 ) -> El {
+    // The size of a message's action buttons.
+    let chip = if s.mobile { 40.0 } else { 26.0 };
     match &node.kind {
         NodeKind::User { text: body, images, sources } => {
             let clean_body = strip_upload_links(body);
-            let mut stack = col().items_end().gap(6.0).max_w(520.0);
+            // A long message wraps at the column, which on a phone is narrower than a bubble's widest.
+            let widest = if content_max_w < 400.0 { content_max_w } else { 520.0 };
+            let mut stack = col().items_end().gap(6.0).max_w(widest);
             if !sources.is_empty() {
-                let (img_w, img_h) = if sources.len() == 1 { (340.0, 260.0) } else { (254.0, 190.0) };
+                let (mut img_w, mut img_h) = if sources.len() == 1 { (340.0, 260.0) } else { (254.0, 190.0) };
+                // A phone's column is narrower than two of these side by side.
+                if content_max_w < 400.0 {
+                    let per_row = sources.len().min(2) as f32;
+                    let width = f32::min(img_w, (content_max_w - 6.0 * (per_row - 1.0)) / per_row);
+                    (img_w, img_h) = (width, img_h * width / img_w);
+                }
                 for (chunk_idx, chunk) in sources.chunks(2).enumerate() {
                     let mut imgs = row().justify_end().gap(6.0);
                     for (offset, source) in chunk.iter().enumerate() {
@@ -426,7 +437,7 @@ fn render_node_body(
             if !clean_body.is_empty() {
                 let bubble = col()
                     .key(format!("user-{}", node.id))
-                    .max_w(520.0)
+                    .max_w(widest)
                     .px(16.0)
                     .py(10.5)
                     .radius(16.0)
@@ -441,11 +452,12 @@ fn render_node_body(
             let id_retry = node.id.clone();
             let copied_user = clean_body.clone();
             let mut user_meta = row().key(format!("user-actions-{}", node.id)).pt(2.0).gap(6.0).center_y();
-            let mut user_btns = row().gap(2.0).center_y().group_opacity(0.0, 1.0).child(action_chip(
+            let mut user_btns = row().gap(2.0).center_y().group_opacity(if s.mobile { 1.0 } else { 0.0 }, 1.0).child(action_chip(
                 &format!("retry-msg-{}", node.id),
                 LucideIcon::RotateCcw,
                 "Retry",
                 false,
+                chip,
                 t,
                 move |s| s.retry_message(&id_retry),
             ));
@@ -455,6 +467,7 @@ fn render_node_body(
                     LucideIcon::Copy,
                     "Copy",
                     false,
+                    chip,
                     t,
                     move |s| s.pending_copy = Some(copied_user.clone()),
                 ));
@@ -541,16 +554,16 @@ fn render_node_body(
                 let mut hover_btns = row()
                     .gap(2.0)
                     .center_y()
-                    .group_opacity(0.0, 1.0)
-                    .child(action_chip(&format!("retry-msg-{}", node.id), LucideIcon::RotateCcw, "Retry", false, t, move |s| {
+                    .group_opacity(if s.mobile { 1.0 } else { 0.0 }, 1.0)
+                    .child(action_chip(&format!("retry-msg-{}", node.id), LucideIcon::RotateCcw, "Retry", false, chip, t, move |s| {
                         s.retry_message(&id_retry);
                     }))
-                    .child(action_chip(&format!("fork-msg-{}", node.id), LucideIcon::GitBranch, "Fork", false, t, move |s| {
+                    .child(action_chip(&format!("fork-msg-{}", node.id), LucideIcon::GitBranch, "Fork", false, chip, t, move |s| {
                         s.fork_from_message(&id_fork);
                     }));
                 if !whole.trim().is_empty() {
                     let copied = whole.clone();
-                    hover_btns = hover_btns.child(action_chip(&format!("copy-msg-{}", node.id), LucideIcon::Copy, "Copy", false, t, move |s| {
+                    hover_btns = hover_btns.child(action_chip(&format!("copy-msg-{}", node.id), LucideIcon::Copy, "Copy", false, chip, t, move |s| {
                         s.pending_copy = Some(copied.clone());
                     }));
                 }
@@ -752,13 +765,13 @@ pub(super) fn queued_line(queued: &Queued) -> String {
     format!("Queued: {words}")
 }
 
-fn action_chip(key: &str, ic: LucideIcon, label: &str, active: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
+fn action_chip(key: &str, ic: LucideIcon, label: &str, active: bool, side: f32, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
     let fg = if active { t.primary_foreground } else { t.muted_foreground };
     let bg = if active { t.primary } else { Color::TRANSPARENT };
     let hover = if active { t.primary } else { t.secondary };
     row()
         .key(key.to_string())
-        .size(26.0, 26.0)
+        .size(side, side)
         .radius(7.0)
         .continuous_corners()
         .center()
@@ -1293,15 +1306,18 @@ pub fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
         card = card.child(meta(reason, t.muted_foreground).wrap());
     }
     let mut buttons = row().w_full().gap(8.0).center_y();
+    // A decision is a primary control: a finger's size on a phone.
+    let button_h = if s.mobile { 40.0 } else { 30.0 };
     match &a.elicitation {
         Some(ask) if !ask.choices.is_empty() => {
             for (n, choice) in ask.choices.iter().enumerate() {
                 let (id, value) = (a.id.clone(), choice.value.clone());
-                buttons =
-                    buttons.child(pill(&format!("choice-{}-{n}", a.id), &choice.label, t, move |s| s.decide_approval(&id, true, false, Some(value.clone()))));
+                buttons = buttons.child(
+                    pill(&format!("choice-{}-{n}", a.id), &choice.label, t, move |s| s.decide_approval(&id, true, false, Some(value.clone()))).h(button_h),
+                );
             }
             let id = a.id.clone();
-            buttons = buttons.child(pill(&format!("deny-{}", a.id), "Deny", t, move |s| s.decide_approval(&id, false, false, None)));
+            buttons = buttons.child(pill(&format!("deny-{}", a.id), "Deny", t, move |s| s.decide_approval(&id, false, false, None)).h(button_h));
         }
         _ => {
             let (yes, no) = (a.id.clone(), a.id.clone());
@@ -1310,15 +1326,15 @@ pub fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
                     primary(&format!("approve-{}", a.id), if deciding { "Sending…" } else { "Approve" }, t, !deciding, move |s| {
                         s.decide_approval(&yes, true, false, None)
                     })
-                    .h(30.0)
+                    .h(button_h)
                     .px(14.0),
                 )
-                .child(pill(&format!("deny-{}", a.id), "Deny", t, move |s| s.decide_approval(&no, false, false, None)));
+                .child(pill(&format!("deny-{}", a.id), "Deny", t, move |s| s.decide_approval(&no, false, false, None)).h(button_h));
             if a.tool.is_some() {
                 let id = a.id.clone();
                 buttons = buttons
                     .child(spacer())
-                    .child(ghost(&format!("approve-always-{}", a.id), "Always approve", t, move |s| s.decide_approval(&id, true, true, None)));
+                    .child(ghost(&format!("approve-always-{}", a.id), "Always approve", t, move |s| s.decide_approval(&id, true, true, None)).h(button_h));
             }
         }
     }

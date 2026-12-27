@@ -177,7 +177,7 @@ fn a_message_does_not_go_while_a_file_is_still_on_its_way() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
     h.rt.state.composer_files.push(crate::attach::Attachment {
         id: 99,
-        local: "/nowhere".into(),
+        local: rune::FileHandle::from_path("/nowhere"),
         name: "slow.bin".into(),
         status: AttachStatus::Uploading,
         image: None,

@@ -3,6 +3,7 @@
 
 use rune::TextEdit;
 
+#[cfg(not(mobile))]
 use crate::outpost::OutpostAction;
 use crate::state::{Pim, Popover, line};
 use crate::tabs::PageKind;
@@ -42,6 +43,7 @@ pub enum Command {
     SetTheme(Appearance),
     ToggleTheme,
     OpenCustomize,
+    #[cfg(not(mobile))]
     Outpost(OutpostAction),
 }
 
@@ -100,9 +102,12 @@ impl Pim {
             Entry { command: Command::NewChat, label: "New Chat".into(), group: "Action" },
             Entry { command: Command::NewTab, label: "New Tab".into(), group: "Tab" },
             Entry { command: Command::CloseTab, label: "Close Tab".into(), group: "Tab" },
-            Entry { command: Command::DetachTab, label: "Detach Tab to New Window".into(), group: "Tab" },
         ];
-        for page in PageKind::ALL {
+        // A phone has one window.
+        if !self.mobile {
+            entries.push(Entry { command: Command::DetachTab, label: "Detach Tab to New Window".into(), group: "Tab" });
+        }
+        for page in PageKind::ALL.into_iter().filter(|p| !(self.mobile && *p == PageKind::Outpost)) {
             entries.push(Entry { command: Command::Go(page), label: page.label().to_string(), group: "Go to" });
         }
         let dark = self.prefs.appearance.dark();
@@ -118,7 +123,10 @@ impl Pim {
         entries.push(Entry { command: Command::SetTheme(Appearance::Light), label: "Theme: Light (Liquid Glass Daylight)".into(), group: "Theme" });
         entries.push(Entry { command: Command::SetTheme(Appearance::Dark), label: "Theme: Dark (Dark Obsidian)".into(), group: "Theme" });
         entries.push(Entry { command: Command::OpenCustomize, label: "Customize Appearance".into(), group: "Theme" });
-        if let Some(snap) = self.outpost.snap.as_ref().filter(|s| s.paired.is_some()) {
+        #[cfg(not(mobile))]
+        if !self.mobile
+            && let Some(snap) = self.outpost.snap.as_ref().filter(|s| s.paired.is_some())
+        {
             let action = |action, label: &str| Entry { command: Command::Outpost(action), label: label.to_string(), group: "Outpost" };
             if snap.paused {
                 entries.push(action(OutpostAction::Resume, "Resume Outpost"));
@@ -128,7 +136,9 @@ impl Pim {
             entries.push(action(OutpostAction::Stop, "Stop Active Task"));
             entries.push(action(OutpostAction::Reconnect, "Reconnect Outpost"));
         }
-        entries.push(Entry { command: Command::Go(PageKind::Outpost), label: "Open Outpost".into(), group: "Outpost" });
+        if !self.mobile {
+            entries.push(Entry { command: Command::Go(PageKind::Outpost), label: "Open Outpost".into(), group: "Outpost" });
+        }
         for agent in &self.agents {
             entries.push(Entry { command: Command::NewChatWith(agent.id.clone()), label: format!("Chat with {}", agent.name), group: "Agent" });
         }
@@ -200,6 +210,7 @@ impl Pim {
                 self.set_global_appearance(next);
             }
             Command::OpenCustomize => self.toggle_popover(Popover::Customize),
+            #[cfg(not(mobile))]
             Command::Outpost(action) => self.outpost_do(action),
         }
     }

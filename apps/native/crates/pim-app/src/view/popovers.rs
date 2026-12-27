@@ -9,33 +9,38 @@
 
 use pim_client::live::LiveStatus;
 use pim_client::model::SessionContext;
+#[cfg(not(mobile))]
 use pim_outpost::Pane;
+#[cfg(not(mobile))]
 use pim_outpost::outpost::LinkState;
 use rune::{Align, Color, El, ScrollSpec, Side, col, el, row, spacer, text, text_input};
 
+#[cfg(not(mobile))]
 use crate::outpost::OutpostAction;
 use crate::state::{CustomizeScope, Pim, Popover};
 use crate::tabs::PageKind;
 use crate::theme::{AccentColor, Appearance, FontChoice, FontSizeChoice, Tokens, Wallpaper};
 use crate::tree::{MinimapRole, format_cost};
+#[cfg(not(mobile))]
 use crate::view::outpost::tone_color;
 use crate::view::tab_bar::page_icon;
 use crate::widgets::*;
 
 /// Renders the currently open popover (if any) with a click-outside scrim that starts under the header, so a click on
 /// another header button switches popovers in one press.
-pub fn active_popover(s: &Pim, t: &Tokens) -> Option<El> {
+pub fn active_popover(s: &Pim, t: &Tokens, compact: bool, window_w: f32) -> Option<El> {
     let pop = s.popover?;
     let (anchor_key, side, align, card) = match pop {
         Popover::Outposts => ("hd-computers", Side::Right, Align::Start, outposts_popover(s, t)),
         Popover::Unread => ("hd-bell", Side::Right, Align::Start, unread_popover(s, t)),
         Popover::NewTabAgent => ("nt-agent-pill", Side::Top, Align::Start, agent_picker_popover(s, t)),
         Popover::Context => ("tb-context", Side::Bottom, Align::End, context_popover(s, t)),
-        Popover::SessionInfo => ("tb-info", Side::Bottom, Align::End, session_info_popover(s, t)),
+        Popover::SessionInfo => ("tb-info", Side::Bottom, Align::End, session_info_popover(s, t, compact)),
         Popover::Minimap => ("tb-minimap", Side::Bottom, Align::End, minimap_popover(s, t)),
         Popover::Customize => ("hd-settings", Side::Top, Align::Start, customize_popover(s, t)),
-        Popover::UserMenu => ("hd-menu", Side::Top, Align::Start, user_menu_popover(s, t)),
+        Popover::UserMenu => ("hd-menu", Side::Top, Align::Start, user_menu_popover(s, t, compact)),
     };
+    let card = if compact { card.max_w(window_w - 24.0) } else { card };
 
     let anchored = card
         .anchored_fit(anchor_key, side, align, 8.0)
@@ -43,7 +48,7 @@ pub fn active_popover(s: &Pim, t: &Tokens) -> Option<El> {
         // Swallow presses inside the popover so the scrim does not dismiss it.
         .on_press(|_: &mut Pim| {});
 
-    let scrim_x = if s.sidebar_open { crate::view::sidebar::SIDEBAR_WIDTH } else { 0.0 };
+    let scrim_x = if s.sidebar_open && !compact { crate::view::sidebar::SIDEBAR_WIDTH } else { 0.0 };
     Some(
         el().key("popover-scrim")
             .absolute(scrim_x, 0.0)
@@ -221,11 +226,82 @@ fn popover_header(title: &str, trailing: Option<El>, t: &Tokens) -> El {
 // ---- 1. Connected Apps & Outposts ----
 
 fn outposts_popover(s: &Pim, t: &Tokens) -> El {
-    let (badge_label, tone) = s.outpost.badge();
-    let tone_c = tone_color(tone, t);
     let mut body = col().w_full().px(14.0).py(12.0).gap(12.0);
 
-    // Local Outpost section.
+    #[cfg(not(mobile))]
+    if !s.mobile {
+        body = body.child(this_computer(s, t)).child(hairline_h(t));
+    }
+
+    // Remote Outposts.
+    let mine = s.this_outpost_id();
+    let remotes: Vec<_> = s.outposts.data.iter().flatten().filter(|o| Some(o.id.as_str()) != mine).collect();
+    let (heading, none) = if s.mobile { ("Your computers", "No computers paired") } else { ("Remote Outposts", "No remote Outposts paired") };
+    let mut remote_col = col().w_full().gap(6.0).child(meta(heading, t.muted_foreground));
+    if remotes.is_empty() {
+        remote_col = remote_col.child(meta(none, t.muted_foreground));
+    } else {
+        for o in remotes.iter().take(4) {
+            remote_col = remote_col.child(
+                row()
+                    .w_full()
+                    .h(26.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(dot(7.0, if o.online { t.success } else { t.muted_foreground }))
+                    .child(text(o.name.clone()).font(t.meta_font(400.0)).color(t.foreground).truncate().shrink())
+                    .child(spacer())
+                    .child(meta(if o.online { "Online" } else { "Offline" }, t.muted_foreground)),
+            );
+        }
+    }
+    body = body.child(remote_col).child(hairline_h(t));
+
+    // Connected Apps / MCPs.
+    let mut apps_col = col().w_full().gap(6.0).child(meta("Connected Apps & MCPs", t.muted_foreground));
+    match &s.mcp_servers.data {
+        Some(servers) if !servers.is_empty() => {
+            for srv in servers.iter().take(5) {
+                let status = srv.status.as_deref().unwrap_or("Connected");
+                apps_col = apps_col.child(
+                    row()
+                        .w_full()
+                        .h(26.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(dot(7.0, t.primary))
+                        .child(
+                            text(if srv.name.is_empty() { srv.id.clone() } else { srv.name.clone() })
+                                .font(t.meta_font(400.0))
+                                .color(t.foreground)
+                                .truncate()
+                                .shrink(),
+                        )
+                        .child(spacer())
+                        .child(meta(status, t.muted_foreground)),
+                );
+            }
+        }
+        _ => {
+            apps_col = apps_col.child(meta("No external MCP connectors connected", t.muted_foreground));
+        }
+    }
+    body = body.child(apps_col);
+
+    let manage = (!s.mobile).then(|| ghost("pop-open-outpost", "Manage", t, |s| s.open_page(PageKind::Outpost)));
+    frosted_surface(t, 16.0)
+        .key("popover-outposts")
+        .w(340.0)
+        .child(popover_header(if s.mobile { "Connected Apps & Computers" } else { "Connected Apps & Outposts" }, manage, t))
+        .child(hairline_h(t))
+        .child(body)
+}
+
+/// The popover's controls for this computer's own Outpost.
+#[cfg(not(mobile))]
+fn this_computer(s: &Pim, t: &Tokens) -> El {
+    let (badge_label, tone) = s.outpost.badge();
+    let tone_c = tone_color(tone, t);
     let mut local = col().w_full().gap(8.0).child(
         row()
             .w_full()
@@ -290,68 +366,7 @@ fn outposts_popover(s: &Pim, t: &Tokens) -> El {
             local = local.child(meta("Not paired yet. Enable this computer on the Outpost page.", t.muted_foreground).wrap());
         }
     }
-    body = body.child(local).child(hairline_h(t));
-
-    // Remote Outposts.
-    let mine = s.outpost.snap.as_ref().and_then(|snap| snap.paired.as_ref()).map(|p| p.outpost_id.as_str());
-    let remotes: Vec<_> = s.outposts.data.iter().flatten().filter(|o| Some(o.id.as_str()) != mine).collect();
-    let mut remote_col = col().w_full().gap(6.0).child(meta("Remote Outposts", t.muted_foreground));
-    if remotes.is_empty() {
-        remote_col = remote_col.child(meta("No remote Outposts paired", t.muted_foreground));
-    } else {
-        for o in remotes.iter().take(4) {
-            remote_col = remote_col.child(
-                row()
-                    .w_full()
-                    .h(26.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(dot(7.0, if o.online { t.success } else { t.muted_foreground }))
-                    .child(text(o.name.clone()).font(t.meta_font(400.0)).color(t.foreground).truncate().shrink())
-                    .child(spacer())
-                    .child(meta(if o.online { "Online" } else { "Offline" }, t.muted_foreground)),
-            );
-        }
-    }
-    body = body.child(remote_col).child(hairline_h(t));
-
-    // Connected Apps / MCPs.
-    let mut apps_col = col().w_full().gap(6.0).child(meta("Connected Apps & MCPs", t.muted_foreground));
-    match &s.mcp_servers.data {
-        Some(servers) if !servers.is_empty() => {
-            for srv in servers.iter().take(5) {
-                let status = srv.status.as_deref().unwrap_or("Connected");
-                apps_col = apps_col.child(
-                    row()
-                        .w_full()
-                        .h(26.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(dot(7.0, t.primary))
-                        .child(
-                            text(if srv.name.is_empty() { srv.id.clone() } else { srv.name.clone() })
-                                .font(t.meta_font(400.0))
-                                .color(t.foreground)
-                                .truncate()
-                                .shrink(),
-                        )
-                        .child(spacer())
-                        .child(meta(status, t.muted_foreground)),
-                );
-            }
-        }
-        _ => {
-            apps_col = apps_col.child(meta("No external MCP connectors connected", t.muted_foreground));
-        }
-    }
-    body = body.child(apps_col);
-
-    frosted_surface(t, 16.0)
-        .key("popover-outposts")
-        .w(340.0)
-        .child(popover_header("Connected Apps & Outposts", Some(ghost("pop-open-outpost", "Manage", t, |s| s.open_page(PageKind::Outpost))), t))
-        .child(hairline_h(t))
-        .child(body)
+    local
 }
 
 // ---- 3. Context Window Stats ----
@@ -414,7 +429,8 @@ fn format_tokens(n: i64) -> String {
 
 // ---- 4. Session Info ----
 
-fn session_info_popover(s: &Pim, t: &Tokens) -> El {
+fn session_info_popover(s: &Pim, t: &Tokens, compact: bool) -> El {
+    let action_h = if compact { 40.0 } else { 30.0 };
     let mut body = col().w_full().px(14.0).py(12.0).gap(10.0);
     let active_tab_id = s.tabs.active_tab().id;
 
@@ -467,23 +483,62 @@ fn session_info_popover(s: &Pim, t: &Tokens) -> El {
             body = body.child(tag_row);
         }
 
+        if compact && let Some(reading) = context_reading(s) {
+            body = body.child(
+                row()
+                    .key("pop-info-context")
+                    .w_full()
+                    .center_y()
+                    .child(meta("Context used", t.muted_foreground))
+                    .child(spacer())
+                    .child(text(reading.percent()).font(t.meta_font(500.0)).color(reading.color(t))),
+            );
+        }
+
         body = body.child(hairline_h(t)).child(
             row()
                 .w_full()
                 .gap(8.0)
-                .child(pill("done-toggle", if done { "Reopen" } else { "Mark done" }, t, |s| {
-                    s.toggle_done();
-                    s.close_popover();
-                }))
-                .child(pill("pop-canvas-toggle", if s.canvas_open() { "Close Canvas" } else { "Open Canvas" }, t, |s| {
-                    s.toggle_canvas();
-                    s.close_popover();
-                })),
+                .child(
+                    pill("done-toggle", if done { "Reopen" } else { "Mark done" }, t, |s| {
+                        s.toggle_done();
+                        s.close_popover();
+                    })
+                    .h(action_h),
+                )
+                .child(
+                    pill("pop-canvas-toggle", if s.canvas_open() { "Close Canvas" } else { "Open Canvas" }, t, |s| {
+                        s.toggle_canvas();
+                        s.close_popover();
+                    })
+                    .h(action_h),
+                ),
         );
+        if compact {
+            let pinned = s.is_chat_pinned(&chat_id);
+            let pin_id = chat_id.clone();
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(pill("pop-pin-chat", if pinned { "Unpin chat" } else { "Pin chat" }, t, move |s| s.toggle_pin_chat(&pin_id)).h(action_h))
+                    .child(
+                        pill("pop-compact-chat", "Compact chat", t, |s| {
+                            s.close_popover();
+                            s.compact_at("");
+                        })
+                        .h(action_h),
+                    ),
+            );
+        }
     } else {
         body = body.child(meta("No chat session active in this tab.", t.muted_foreground));
     }
 
+    // A phone has one window.
+    if s.mobile {
+        return frosted_surface(t, 16.0).key("popover-session-info").w(316.0).child(popover_header("Session Info", None, t)).child(hairline_h(t)).child(body);
+    }
     body = body.child(
         row()
             .key("pop-detach-tab")
@@ -773,7 +828,8 @@ fn segment_btn(key: &str, label: &str, selected: bool, t: &Tokens, on_press: imp
 
 // ---- 7. User Utility & Navigation Menu ----
 
-fn user_menu_popover(s: &Pim, t: &Tokens) -> El {
+fn user_menu_popover(s: &Pim, t: &Tokens, compact: bool) -> El {
+    let (row_h, confirm_h) = if compact { (44.0, 40.0) } else { (32.0, 26.0) };
     let name = s.account.as_ref().map(|a| a.display_name()).unwrap_or_else(|| "Signed in".into());
     let (status_label, status_color) = match s.status {
         LiveStatus::Live => ("Live", t.success),
@@ -784,7 +840,7 @@ fn user_menu_popover(s: &Pim, t: &Tokens) -> El {
     let unread_notifs = s.unread_notifications();
 
     let mut list = col().w_full().px(6.0).py(6.0).gap(2.0);
-    for page in PageKind::ALL {
+    for page in PageKind::ALL.into_iter().filter(|p| !(s.mobile && *p == PageKind::Outpost)) {
         let active = s.active_page() == Some(page);
         let badge = match page {
             PageKind::Approvals if approvals_count > 0 => Some(count_badge("menu-approvals-badge", approvals_count, t.warning, Color::WHITE)),
@@ -794,7 +850,7 @@ fn user_menu_popover(s: &Pim, t: &Tokens) -> El {
         let mut item = row()
             .key(format!("menu-{}", page.slug()))
             .w_full()
-            .h(32.0)
+            .h(row_h)
             .px(10.0)
             .radius(8.0)
             .continuous_corners()
@@ -824,21 +880,21 @@ fn user_menu_popover(s: &Pim, t: &Tokens) -> El {
             .py(6.0)
             .gap(6.0)
             .center_y()
-            .child(pill("menu-signout-cancel", "Cancel", t, |s| s.confirm_sign_out = false).h(26.0).px(10.0))
+            .child(pill("menu-signout-cancel", "Cancel", t, |s| s.confirm_sign_out = false).h(confirm_h).px(10.0))
             .child(spacer())
             .child(
                 pill("menu-signout-confirm", "Sign out", t, |s| {
                     s.confirm_sign_out = false;
                     s.sign_out(None);
                 })
-                .h(26.0)
+                .h(confirm_h)
                 .px(10.0),
             )
     } else {
         row()
             .key("menu-signout")
             .w_full()
-            .h(32.0)
+            .h(row_h)
             .px(10.0)
             .gap(10.0)
             .radius(8.0)

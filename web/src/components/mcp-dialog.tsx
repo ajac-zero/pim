@@ -159,6 +159,9 @@ function McpServers() {
     onError,
   });
   const busy = connect.isPending || disconnect.isPending;
+  // On narrow screens the list has the screen until something is chosen, but
+  // not before it loads: the other side says it is loading, or why it failed.
+  const listOnly = current === null && loaded;
 
   return (
     <>
@@ -166,7 +169,7 @@ function McpServers() {
         aria-label={t("mcpServers")}
         className={cn(
           "flex min-h-0 flex-col bg-sidebar sm:w-72 sm:shrink-0",
-          current === null ? "max-sm:flex-1" : "max-sm:hidden",
+          current !== null ? "max-sm:hidden" : loaded && "max-sm:flex-1",
         )}
       >
         <div className="shrink-0 px-5 pt-5 pr-14 sm:pr-5">
@@ -237,7 +240,7 @@ function McpServers() {
       <div
         className={cn(
           "min-h-0 flex-1 overflow-y-auto px-5 py-5 scrollbar-thin sm:border-l sm:px-8 sm:py-6",
-          current === null && "max-sm:hidden",
+          listOnly && "max-sm:hidden",
         )}
       >
         {current !== null && (
@@ -361,11 +364,10 @@ function ServerDetails({
   const { t } = useI18n();
   const { state } = server;
   const reconnect = () => {
-    if (!entry) return;
-    // Connecting again makes a new connection, so what was set on this one goes.
-    const inUse = server.tools.length > 0 || server.agents.length > 0;
+    // Connecting again makes a new connection, so what was set on this one
+    // goes. Always ask: a watch can be left on one with no tools or agents.
     if (
-      !inUse ||
+      entry &&
       window.confirm(t("mcpReconnectConfirm", { name: server.name }))
     ) {
       onConnect(entry);

@@ -222,7 +222,7 @@ const translations = {
     mcpDisconnectConfirm:
       "Disconnect {name}? Your agents lose its tools and the permissions you set for them, and anything watching it stops.",
     mcpReconnectConfirm:
-      "Reconnect {name}? This replaces the connection: you'll set its tool permissions again, and anything watching it stops.",
+      "Reconnect {name}? This replaces the connection: any tool permissions you set on it are lost, and anything watching it stops.",
     mcpTools: "Tools ({count})",
     mcpNoTools: "This server reports no tools.",
     mcpToolsAfterConnect: "Its tools appear once it's connected.",
@@ -2472,7 +2472,7 @@ const translations = {
     mcpDisconnectConfirm:
       "¿Desconectar {name}? Tus agentes pierden sus herramientas y los permisos que les diste, y se detiene todo lo que lo esté observando.",
     mcpReconnectConfirm:
-      "¿Volver a conectar {name}? Esto sustituye la conexión: tendrás que fijar de nuevo los permisos de sus herramientas, y se detiene todo lo que lo esté observando.",
+      "¿Volver a conectar {name}? Esto sustituye la conexión: se pierden los permisos que hayas fijado para sus herramientas, y se detiene todo lo que lo esté observando.",
     mcpTools: "Herramientas ({count})",
     mcpNoTools: "Este servidor no indica ninguna herramienta.",
     mcpToolsAfterConnect: "Sus herramientas aparecen cuando esté conectado.",

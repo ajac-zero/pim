@@ -223,8 +223,17 @@ it("connects a listed server and offers its sign-in", async () => {
   expect(toast.success).not.toHaveBeenCalled();
 });
 
-it("reconnects a failed server once confirmed, and reports one whose tools couldn't be read", async () => {
-  servers = [{ ...linear, state: "failed", error: "Token revoked" }];
+it("reconnects a failed server only once confirmed, and reports one whose tools couldn't be read", async () => {
+  // With no tools or agents left, something may still be watching it.
+  servers = [
+    {
+      ...linear,
+      state: "failed",
+      error: "Token revoked",
+      tools: [],
+      agents: [],
+    },
+  ];
   // A server that needs no sign-in answers `ready` even when reading it failed.
   const connect = vi.spyOn(pim, "connectApp").mockResolvedValue({
     id: "cn_linear",
@@ -236,7 +245,7 @@ it("reconnects a failed server once confirmed, and reports one whose tools could
   const button = await screen.findByRole("button", { name: "Reconnect" });
   fireEvent.click(button);
   expect(vi.mocked(confirm).mock.calls[0]?.[0]).toContain(
-    "set its tool permissions again",
+    "anything watching it stops",
   );
   expect(connect).not.toHaveBeenCalled();
 
@@ -285,9 +294,36 @@ it("lets the admin list a server, but not one with a password in its address", a
   );
 });
 
-it("says when the servers can't be loaded, and tries again", async () => {
-  vi.mocked(pim.apps).mockRejectedValueOnce(new Error("offline"));
+// No stylesheet applies here, so this reads the class that hides a pane on phones.
+const hiddenOnPhones = (element: Element) =>
+  element.closest(".max-sm\\:hidden") !== null;
+
+it("shows on phones that the servers are loading", async () => {
+  vi.mocked(pim.apps).mockReturnValue(new Promise(() => {}));
   setup();
-  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
-  await within(await list()).findByRole("button", { name: /Linear/ });
+  const loading = await screen.findByRole("status");
+  expect(loading.textContent).toBe("Loading…");
+  expect(hiddenOnPhones(loading)).toBe(false);
 });
+
+it.each(["apps", "appDirectory"] as const)(
+  "shows on phones that %s failed to load, and tries again",
+  async (request) => {
+    vi.mocked(pim[request]).mockRejectedValueOnce(new Error("offline"));
+    setup();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load your MCP servers.");
+    expect(hiddenOnPhones(alert)).toBe(false);
+
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    const server = await within(await list()).findByRole("button", {
+      name: /Linear/,
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    // Loaded, the list has the phone's screen until a server is chosen.
+    expect(hiddenOnPhones(server)).toBe(false);
+    expect(
+      hiddenOnPhones(screen.getByRole("heading", { name: "Linear" })),
+    ).toBe(true);
+  },
+);

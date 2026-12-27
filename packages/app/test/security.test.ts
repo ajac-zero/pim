@@ -208,6 +208,19 @@ describe("grants, standing approvals and delegation", () => {
 		await expect(authz.revokeCoding(f.admin.principal, owner, "cg_gone")).rejects.toMatchObject({ name: "NotFoundError" });
 	});
 
+	it("says an address is unsupported, not ungranted, and grants an Amp project only by its own name", async () => {
+		const amy = await member(f.app, f.admin.principal, "amy");
+		const owner = amy.account.ownerId;
+		const authz = f.app.identity.authz;
+		const start = (repository: string) => authz.authorize({ principal: agentOf(owner, "amy"), ownerId: owner, action: "coding:start", resource: { harness: "amp", repository } });
+		await expect(start("ampcode.com/threads/T-1")).rejects.toMatchObject({ reason: "no-coding-grant" });
+		await expect(authz.grantCoding(f.admin.principal, { ownerId: owner, permissions: ["coding:start"], repositories: ["@amy/*"] })).rejects.toThrow(/ampcode\.com\/@<owner>\/\*/);
+		await authz.grantCoding(f.admin.principal, { ownerId: owner, permissions: ["coding:start"], repositories: ["https://ampcode.com/@amy/model"] });
+		await expect(start("ampcode.com/@amy/model")).resolves.toEqual({ outcome: "allow" });
+		await expect(start("ampcode.com/@amy/other")).rejects.toMatchObject({ name: "ForbiddenError", reason: "repository-not-granted" });
+		for (const bad of ["ampcode.com/threads/T-1", "ampcode.com.evil.example/@amy/model", "user@ampcode.com/@amy/model"]) await expect(start(bad), bad).rejects.toMatchObject({ name: "BadRequestError", message: expect.stringContaining("Not a supported repository address") });
+	});
+
 	it("never grants coding to a guest, a missing account, an unknown permission or a malformed repository", async () => {
 		const g = await member(f.app, f.admin.principal, "gus");
 		const owner = g.account.ownerId;

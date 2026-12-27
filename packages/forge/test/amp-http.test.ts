@@ -47,6 +47,16 @@ describe("AmpHttpOrbClient against a local Amp", () => {
 		expect(amp.threads.get(t.orb!.threadId)!.messages).toHaveLength(1);
 	});
 
+	it("asks Amp for an Amp project by its own address", async () => {
+		const project = "https://ampcode.com/@ajac-zero/baku-modeling";
+		const id = (await s.forge.start(ada, startReq(`amp-http-${++n}`, { harness: "amp", repo: `${project}.git/` }))).threadId;
+		expect((await s.store.get(id))!.repo).toBe(project);
+		expect(await worker().step(id)).toBe("done");
+		expect(amp.resolved.at(-1)).toEqual([project]);
+		// Pim has no git access to a repository Amp hosts, and says so instead of failing as if it were a bad GitHub address.
+		for (const call of [() => s.forge.diff(ada, id), () => s.forge.openPullRequest(ada, id), () => s.forge.merge(ada, id)]) await expect(call()).rejects.toMatchObject({ code: "unsupported", message: expect.stringContaining("do that in the Amp thread") });
+	});
+
 	it("a start whose answer was lost (5xx after the thread was made) is never started again: it waits for a person to check Amp", async () => {
 		amp.fail.createRemoteExecutorThread = { status: 502, times: 1, afterWork: true };
 		const before = amp.creates;

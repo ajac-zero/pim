@@ -7,6 +7,11 @@ import type {
   HarnessQuotaSnapshot,
 } from "@pim/shared/quota";
 import {
+  ampProjectUrl,
+  isAmpProject,
+  isRepository,
+} from "@pim/shared/repository";
+import {
   type MessagePart,
   projectEntries,
   type TranscriptMessage,
@@ -744,9 +749,9 @@ export function repoName(url: string): string {
   return url.replace(/^https:\/\/[^/]+\//, "").replace(/\/$/, "");
 }
 
-/** Whether a repository's address is on Gitea (any host but GitHub's). */
+/** Whether a repository's address is on Gitea (any host but GitHub's and Amp's). */
 export const isGiteaRepo = (url: string) =>
-  new URL(url).hostname !== "github.com";
+  new URL(url).hostname !== "github.com" && !isAmpProject(url);
 
 export type StartForm = {
   repo: string;
@@ -814,7 +819,10 @@ export function startProblems(form: StartForm): StartProblems {
   const problems: StartProblems = {};
   const repo = form.repo.trim();
   if (!repo) problems.repo = "codingRepoMissing";
-  else if (!REPO_URL.test(repo)) problems.repo = "codingRepoInvalid";
+  else if (!ampProjectUrl(repo) && !(REPO_URL.test(repo) && isRepository(repo)))
+    problems.repo = "codingRepoInvalid";
+  else if (isAmpProject(repo) && form.harness !== "amp")
+    problems.repo = "codingRepoAmpOnly";
   const task = form.task.trim();
   if (!task) problems.task = "codingTaskMissing";
   else if (task.length > MAX_TASK) problems.task = "codingTaskTooLong";

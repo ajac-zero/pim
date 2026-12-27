@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import { type AuthzRequest, type Authorizer, ForbiddenError } from "@pim/contracts/authz";
 import { OwnerId, type Principal } from "@pim/contracts/identity";
+import { normalizeRepository } from "@pim/shared/repository";
 import type { App } from "@pim/app/app";
 import { newId } from "@pim/app/ids";
 import { type ApprovalFiled, repoName } from "@pim/forge/authz";
@@ -154,8 +155,12 @@ export function pageApproval(app: App): (ownerId: string, forgeApproval: string)
 		});
 }
 
-/** `host/owner/name` as Forge names a repository: `owner/name`; a wildcard keeps its star. */
-const forgeRepo = (repository: string) => (repository.split("/").length >= 3 ? repository.split("/").slice(1).join("/") : repository);
+/** `host/owner/name` as Forge names a repository: `owner/name`; a wildcard keeps its star. An Amp entry keeps `ampcode.com`, the one host where `@owner` names anything. */
+const forgeRepo = (repository: string) => {
+	const named = normalizeRepository(repository);
+	if (named?.startsWith("ampcode.com/")) return named;
+	return repository.split("/").length >= 3 ? repository.split("/").slice(1).join("/") : repository;
+};
 /** The permissions a Forge grant stands for: steering a thread includes aborting it, as Forge names the two. */
 const forgePermissions = (permission: string) => (permission === "coding:steer" ? ["coding:steer", "coding:abort"] : [permission]);
 

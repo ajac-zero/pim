@@ -1982,7 +1982,9 @@ const translations = {
     codingRepo: "Repository",
     codingRepoMissing: "Enter the repository's address.",
     codingRepoInvalid:
-      "Use a GitHub or Gitea address, such as https://github.com/owner/name.",
+      "Use a GitHub or Gitea address, such as https://github.com/owner/name, or an Amp project, such as https://ampcode.com/@owner/project.",
+    codingRepoAmpOnly:
+      "Only Amp can work on an Amp project. Choose Amp as the coding agent.",
     codingRepoForbidden:
       "No coding grant covers that repository. Ask an admin for access.",
     codingRef: "Branch, tag or commit",
@@ -2095,7 +2097,9 @@ const translations = {
       "Coding threads that use {harness} run with your account.",
     codingDisconnect: "Disconnect",
     codingRepoHint:
-      "A GitHub or Gitea repository, such as https://gitea.example.com/owner/name.",
+      "A GitHub or Gitea repository, such as https://gitea.example.com/owner/name, or with Amp an Amp project.",
+    codingRepoAmpHint:
+      "An Amp project. Pim can't diff it, open a pull request or merge it: do that in the Amp thread.",
     giteaTitle: "Gitea",
     giteaNotConfigured:
       "Gitea isn't set up on this Pim. The owner creates an OAuth2 application in Gitea with the redirect URI {redirect}, then sets its client ID and secret as the Worker secrets PIM_GITEA_CLIENT_ID and PIM_GITEA_CLIENT_SECRET.",
@@ -4231,7 +4235,9 @@ const translations = {
     codingRepo: "Repositorio",
     codingRepoMissing: "Escribe la dirección del repositorio.",
     codingRepoInvalid:
-      "Usa una dirección de GitHub o Gitea, como https://github.com/dueño/nombre.",
+      "Usa una dirección de GitHub o Gitea, como https://github.com/dueño/nombre, o un proyecto de Amp, como https://ampcode.com/@dueño/proyecto.",
+    codingRepoAmpOnly:
+      "Solo Amp puede trabajar en un proyecto de Amp. Elige Amp como agente de código.",
     codingRepoForbidden:
       "Ningún permiso de código cubre ese repositorio. Pide acceso a un admin.",
     codingRef: "Rama, etiqueta o commit",
@@ -4346,7 +4352,9 @@ const translations = {
       "Los hilos de código que usan {harness} se ejecutan con tu cuenta.",
     codingDisconnect: "Desconectar",
     codingRepoHint:
-      "Un repositorio de GitHub o Gitea, como https://gitea.example.com/dueño/nombre.",
+      "Un repositorio de GitHub o Gitea, como https://gitea.example.com/dueño/nombre, o con Amp un proyecto de Amp.",
+    codingRepoAmpHint:
+      "Un proyecto de Amp. Pim no puede mostrar su diff, abrir una pull request ni fusionarlo: hazlo en el hilo de Amp.",
     giteaTitle: "Gitea",
     giteaNotConfigured:
       "Gitea no está configurado en este Pim. El propietario crea una aplicación OAuth2 en Gitea con la URI de redirección {redirect} y define su ID y su secreto como los secretos del Worker PIM_GITEA_CLIENT_ID y PIM_GITEA_CLIENT_SECRET.",

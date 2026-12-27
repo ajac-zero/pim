@@ -30,6 +30,8 @@ vi.mock("~/lib/pim-api", async (importOriginal) => {
 });
 
 beforeEach(() => {
+  // No server here: what the test doesn't give the query client isn't found.
+  vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
   vi.stubGlobal("localStorage", { getItem: () => "en", setItem: () => {} });
   getChatRepl.mockReset().mockResolvedValue({ available: true });
   evalChatRepl.mockReset();

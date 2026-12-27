@@ -85,6 +85,10 @@ it("shows app titles in the mobile menu and closes it when opening an app", asyn
   await show(true, close);
   const link = screen.getByRole("link", { name: "Scratchpad" });
   expect(link.textContent).toContain("Scratchpad");
+  // Only the menu closing is under test: don't let happy-dom open the app's window and fetch its page. On the document, so the link's own handlers have run first.
+  document.addEventListener("click", (event) => event.preventDefault(), {
+    once: true,
+  });
   fireEvent.click(link);
   expect(close).toHaveBeenCalledOnce();
 });

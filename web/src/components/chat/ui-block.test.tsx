@@ -41,6 +41,8 @@ import {
   pim,
   type StoredUiState,
 } from "~/lib/pim-api";
+import { resetThemes } from "~/lib/themes";
+import { themeList } from "~/test/theme-list";
 
 /** What Pim keeps of the blocks of message m1, as the API would hold it. */
 let kept: Record<string, StoredUiState>;
@@ -48,6 +50,8 @@ let saveUiState: MockInstance<typeof pim.saveUiState>;
 
 beforeEach(() => {
   kept = {};
+  // Code blocks load the color themes, which no server answers here.
+  vi.stubGlobal("fetch", async () => Response.json(themeList));
   vi.spyOn(pim, "uiStates").mockImplementation(async () =>
     structuredClone(kept),
   );
@@ -69,6 +73,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  resetThemes();
 });
 
 /** A block, in a message that can send turns the way the chat does. */

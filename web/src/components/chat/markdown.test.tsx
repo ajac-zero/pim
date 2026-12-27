@@ -24,12 +24,13 @@ import {
   settingsQuery,
 } from "~/lib/queries";
 import { resetThemes } from "~/lib/themes";
+import { themeList } from "~/test/theme-list";
 
-// Code blocks load the color themes; with no server here, they get an empty list.
+// Code blocks load the color themes, which no server answers here.
 beforeEach(() => {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => Response.json({ default: "pim", themes: [] })),
+    vi.fn(async () => Response.json(themeList)),
   );
 });
 

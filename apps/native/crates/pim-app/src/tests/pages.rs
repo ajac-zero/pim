@@ -1,4 +1,4 @@
-//! The pages beyond chats, driven like a person would: approvals, the coding workspace, the command palette, agents,
+//! The pages beyond chats, driven like a person would: approvals, the coding workspace, the command palette,
 //! triggers, memory, notifications, files and pictures, chat extras and desktop notifications. A fake Pim answers.
 
 use std::sync::{Arc, Mutex};
@@ -16,29 +16,8 @@ fn png(w: u32, h: u32) -> Vec<u8> {
     out.into_inner()
 }
 
-/// Clears a field the person is in, then types.
-fn retype(h: &mut Harness, key: &str, text: &str) {
-    h.click(key);
-    let len = h.rt.state.accessible_text(key).chars().count();
-    for _ in 0..len {
-        h.press(Key::Backspace);
-    }
-    h.type_text(text);
-}
-
-impl Pim {
-    /// The text of a field by its key, for the tests that retype it.
-    fn accessible_text(&self, key: &str) -> String {
-        match key {
-            "agent-name" => self.agents_page.edit.as_ref().map(|e| e.name.text.clone()).unwrap_or_default(),
-            "agent-role" => self.agents_page.edit.as_ref().map(|e| e.role.text.clone()).unwrap_or_default(),
-            _ => String::new(),
-        }
-    }
-}
-
 /// Whether an element's key has `part` in it: a menu's own parts are keyed from the key it was given.
-fn has_like(h: &Harness, part: &str) -> bool {
+pub(super) fn has_like(h: &Harness, part: &str) -> bool {
     h.rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.contains(part)))
 }
 
@@ -219,67 +198,6 @@ fn notifications_show_an_unread_count_and_are_marked_read_one_by_one_or_all_at_o
     assert_eq!(h.rt.state.unread_notifications(), 0);
     h.frames(3);
     assert!(!h.has("notifs-read-all"));
-}
-
-// ---- agents ----
-
-fn agent_json(id: &str, name: &str, role: &str, instructions: &str) -> Value {
-    json!({ "id": id, "name": name, "role": role, "instructions": instructions, "description": "", "default": id == "ag1", "model": null })
-}
-
-#[test]
-fn agents_are_listed_edited_given_a_model_and_made() {
-    let mut h = Harness::boot(scenes::signed_in);
-    h.open_menu_page("agents");
-    h.frames(3);
-    assert!(h.has("agent-row-ag1") && h.has("agent-row-ag2") && h.has("agents-new"));
-
-    h.fake.answer("PUT", "/api/agents/ag1", 200, agent_json("ag1", "Ada Lovelace", "Researcher", "Be brief"));
-    h.click("agent-row-ag1");
-    for key in ["agent-editor", "agent-name", "agent-role", "agent-instructions", "agent-save"] {
-        assert!(h.has(key), "no {key}");
-    }
-    assert!(has_like(&h, "agent-model"), "the model is chosen from a menu");
-    assert_eq!(h.rt.state.agents_page.edit.as_ref().unwrap().name.text, "Ada");
-    retype(&mut h, "agent-name", "Ada Lovelace");
-    h.click("agent-instructions");
-    h.type_text("Be brief");
-    h.rt.update(|s, _| s.agents_page.edit.as_mut().unwrap().model = Some(pim_client::model::ModelRef { provider: "own:gateway".into(), id: "small".into() }));
-    h.fake.answer("PUT", "/api/agents/ag1/model", 204, json!(null));
-    h.click("agent-save");
-    h.until_sent("the model", "PUT", "/api/agents/ag1/model", 1);
-    assert_eq!(h.fake.sent("PUT", "/api/agents/ag1")[0], json!({ "name": "Ada Lovelace", "instructions": "Be brief", "role": "Researcher" }));
-    assert_eq!(h.fake.sent("PUT", "/api/agents/ag1/model")[0], json!({ "provider": "own:gateway", "id": "small" }));
-    h.until("the editor closes", |s| s.agents_page.edit.is_none());
-    h.until_sent("the agents read again", "GET", "/api/agents", 2);
-
-    // A new agent: it needs a name, and is made with what was typed.
-    h.click("agents-new");
-    h.click("agent-save");
-    assert!(h.rt.accessibility_json().to_string().contains("An agent needs a name."));
-    assert_eq!(h.fake.count("POST", "/api/agents"), 0);
-    h.fake.answer("POST", "/api/agents", 201, agent_json("ag9", "Eve", "", "Edit well"));
-    h.click("agent-name");
-    h.type_text("Eve");
-    h.click("agent-instructions");
-    h.type_text("Edit well");
-    h.click("agent-save");
-    h.until_sent("the new agent", "POST", "/api/agents", 1);
-    assert_eq!(h.fake.sent("POST", "/api/agents")[0], json!({ "name": "Eve", "description": "", "instructions": "Edit well", "apps": [] }));
-    assert_eq!(h.fake.count("PUT", "/api/agents/ag9/model"), 0, "the default model is left alone");
-}
-
-#[test]
-fn a_refused_agent_save_keeps_what_was_typed_and_says_why() {
-    let mut h = Harness::boot(scenes::signed_in);
-    h.open_menu_page("agents");
-    h.fake.answer("PUT", "/api/agents/ag2", 400, json!({ "error": "bad_request", "message": "An agent named Bo already exists" }));
-    h.click("agent-row-ag2");
-    h.click("agent-save");
-    h.until("the refusal", |s| s.agents_page.edit.as_ref().is_some_and(|e| e.error.is_some()));
-    h.frames(2);
-    assert!(h.has("agent-error") && h.has("agent-editor"));
-    assert!(!h.rt.state.agents_page.edit.as_ref().unwrap().saving);
 }
 
 // ---- triggers ----

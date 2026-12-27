@@ -1,11 +1,9 @@
-//! The pages that list what Pim keeps: agents, triggers and schedules, memory, and notifications.
+//! The pages that list what Pim keeps: triggers and schedules, memory, and notifications.
 
-use pim_client::model::{Agent, MemoryEntry, Notification, Trigger, TriggerRun};
-use rune::{El, col, el, row, spacer, text, text_input};
-use rune_kit::{ControlSize, Kit, Select, SelectOption};
+use pim_client::model::{MemoryEntry, Notification, Trigger, TriggerRun};
+use rune::{El, col, row, spacer, text, text_input};
 
-use crate::hub::AgentEdit;
-use crate::state::{Loadable, Menu, Pim};
+use crate::state::{Loadable, Pim};
 use crate::theme::Tokens;
 use crate::view::chat::approval_card;
 use crate::view::pages::{note, page, row_card};
@@ -18,116 +16,6 @@ fn empty_or_loading<T>(slot: &Loadable<T>, none: &str, t: &Tokens) -> Option<El>
         Loadable { data: Some(_), .. } => None,
         _ => Some(meta(none, t.muted_foreground)),
     }
-}
-
-// ---- agents ----
-
-pub fn agents(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut body = col().w_full().gap(10.0);
-    if let Some(edit) = &s.agents_page.edit {
-        body = body.child(agent_editor(s, edit, t, k, layer));
-    }
-    if s.agents.is_empty() {
-        body = body.child(meta("No agents yet", t.muted_foreground));
-    }
-    for agent in &s.agents {
-        body = body.child(agent_row(s, agent, t));
-    }
-    page(s, t, "Agents", Some(pill("agents-new", "New agent", t, |s| s.edit_agent(None))), body)
-}
-
-fn agent_row(s: &Pim, agent: &Agent, t: &Tokens) -> El {
-    let id = agent.id.clone();
-    let editing = s.agents_page.edit.as_ref().and_then(|e| e.id.as_deref()) == Some(agent.id.as_str());
-    let model = agent
-        .model
-        .as_ref()
-        .and_then(|m| s.models.iter().find(|c| c.provider == m.provider && c.id == m.id))
-        .map(|m| s.model_title(m))
-        .or_else(|| agent.model.as_ref().map(|m| m.id.clone()))
-        .unwrap_or_else(|| "Default model".into());
-    let role = if agent.role.is_empty() { "Agent" } else { &agent.role };
-    row_card(t)
-        .key(format!("agent-row-{}", agent.id))
-        .role("button")
-        .label(format!("Edit {}, {role}, {model}", agent.name))
-        .checked(editing)
-        .focusable(true)
-        .hover_fill(t.secondary)
-        .child(agent_avatar(s, Some(agent), &agent.name, 30.0, t))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(agent.name.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink())
-                .child(meta(&format!("{role} · {model}"), t.muted_foreground).truncate().shrink()),
-        )
-        .child(if agent.default { tag("Default", t) } else { el().size(0.0, 0.0) })
-        .on_press(move |s: &mut Pim| s.edit_agent(Some(&id)))
-}
-
-fn agent_editor(s: &Pim, edit: &AgentEdit, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
-    let single = |key: &str, label: &str, value: &rune::TextEdit, f: fn(&mut Pim) -> &mut rune::TextEdit| {
-        text_input(value, font(BODY, 400.0)).key(key.to_string()).label(label.to_string()).color(t.foreground).grow(1.0).on_edit(f)
-    };
-    let name = single("agent-name", "Name", &edit.name, |s| &mut s.agents_page.edit.as_mut().expect("an agent is being edited").name);
-    let role = single("agent-role", "Role", &edit.role, |s| &mut s.agents_page.edit.as_mut().expect("an agent is being edited").role);
-    let instructions = text_input(&edit.instructions, font(BODY, 400.0))
-        .key("agent-instructions")
-        .label("Instructions")
-        .placeholder("How this agent should work", t.muted_foreground)
-        .color(t.foreground)
-        .w_full()
-        .min_h(110.0)
-        .max_h(260.0)
-        .return_inserts_newline(true)
-        .on_edit(|s: &mut Pim| &mut s.agents_page.edit.as_mut().expect("an agent is being edited").instructions);
-    let mut options = vec![SelectOption::new("default", "Default model")];
-    options.extend(s.model_options());
-    let current = edit.model.as_ref().map(|m| format!("{}|{}", m.provider, m.id)).unwrap_or_else(|| "default".into());
-    let model = Select::options("agent-model", options)
-        .current(Some(&current))
-        .open(s.menu == Some(Menu::AgentModel))
-        .control_size(ControlSize::Large)
-        .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::AgentModel))
-        .on_close(|s: &mut Pim| s.menu = None)
-        .on_choose(|s: &mut Pim, id: &str, _| {
-            if let Some(edit) = s.agents_page.edit.as_mut() {
-                edit.model = id.split_once('|').map(|(provider, id)| pim_client::model::ModelRef { provider: provider.into(), id: id.into() });
-            }
-            s.menu = None;
-        })
-        .build(k, layer)
-        .label("Model");
-    let mut card = col()
-        .key("agent-editor")
-        .w_full()
-        .px(16.0)
-        .py(16.0)
-        .gap(12.0)
-        .radius(12.0)
-        .border(1.0, t.border)
-        .child(text(if edit.id.is_some() { "Edit agent" } else { "New agent" }.to_string()).font(font(BODY, 500.0)).color(t.foreground))
-        .child(field("Name", name, t))
-        .child(field("Role", role, t))
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(meta("Instructions", t.muted_foreground))
-                .child(col().w_full().px(12.0).py(10.0).radius(12.0).fill(t.background).border(1.0, t.input).child(instructions)),
-        )
-        .child(col().w_full().gap(6.0).child(meta("Model", t.muted_foreground)).child(row().child(model)));
-    if let Some(error) = &edit.error {
-        card = card.child(text(error.clone()).key("agent-error").font(font(META, 400.0)).color(t.destructive).wrap());
-    }
-    card.child(row().gap(8.0).child(primary("agent-save", if edit.saving { "Saving…" } else { "Save" }, t, !edit.saving, |s| s.save_agent())).child(pill(
-        "agent-cancel",
-        "Cancel",
-        t,
-        |s| s.agents_page.edit = None,
-    )))
 }
 
 // ---- triggers and schedules ----

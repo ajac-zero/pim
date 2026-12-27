@@ -2,6 +2,7 @@
 //! window directly to that tab; `pim --snap out.png --scene chat` renders a scene headless. On Android, Rune's activity
 //! loads this library and calls `run`.
 
+mod agents;
 mod app;
 mod attach;
 mod background;

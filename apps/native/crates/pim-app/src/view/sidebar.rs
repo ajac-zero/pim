@@ -16,7 +16,14 @@ pub const TOP_BAR_HEIGHT: f32 = 44.0;
 
 /// A row's height: the desktop's, or a finger's when the sidebar is the compact layout's drawer.
 fn tall(touch: bool, desktop: f32) -> f32 {
-    if touch { 44.0 } else { desktop }
+    if touch { 48.0 } else { desktop }
+}
+
+/// A group of chats' heading: small capitals on the desktop, a quiet sentence-case one in the drawer.
+fn section_label(label: &str, touch: bool, desktop_gap: f32, t: &Tokens) -> El {
+    let (shown, size) = if touch { (label.to_string(), 12.5) } else { (label.to_uppercase(), 10.5) };
+    let heading = row().px(8.0).pb(if touch { 4.0 } else { desktop_gap });
+    heading.child(text(shown).font(font(size, 600.0)).color(t.muted_foreground))
 }
 
 /// The sidebar. With `drawer` it is that wide and drawn for a finger, as the compact layout slides it over the screen.
@@ -37,7 +44,7 @@ pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32, drawer: Option<f32>) -> 
         .min_h(0.0)
         .fill(t.frame)
         .child(top)
-        .child(col().w_full().px(10.0).gap(8.0).pb(6.0).child(search).child(favs));
+        .child(col().w_full().px(10.0).gap(if touch { 10.0 } else { 8.0 }).pb(6.0).child(search).child(favs));
 
     if let Some(pinned_el) = pinned {
         sb = sb.child(pinned_el);
@@ -133,10 +140,11 @@ pub fn collapsed_top_bar(s: &Pim, t: &Tokens, leading_inset: f32, viewport_w: f3
 fn unread_bell(s: &Pim, t: &Tokens) -> El {
     let unread = s.unread_chats().len();
     let bell_active = s.popover == Some(Popover::Unread);
+    let side = if t.phone { 44.0 } else { 28.0 };
     let mut bell = row()
         .key("hd-bell")
-        .size(28.0, 28.0)
-        .radius(8.0)
+        .size(side, side)
+        .radius(if t.phone { 22.0 } else { 8.0 })
         .continuous_corners()
         .center()
         .role("button")
@@ -146,14 +154,14 @@ fn unread_bell(s: &Pim, t: &Tokens) -> El {
         .focusable(true)
         .fill(if bell_active { t.frame_active } else { Color::TRANSPARENT })
         .hover_fill(t.frame_tile_hover)
-        .child(icon_el(LucideIcon::Bell, 15.5, if bell_active { t.foreground } else { t.muted_foreground }))
+        .child(icon_el(LucideIcon::Bell, if t.phone { 21.0 } else { 15.5 }, if bell_active || t.phone { t.foreground } else { t.muted_foreground }))
         .on_press(|s: &mut Pim| s.toggle_popover(Popover::Unread));
 
     if unread > 0 {
         bell = bell.child(
             row()
                 .key("hd-bell-badge")
-                .absolute(14.0, -2.0)
+                .absolute(if t.phone { 23.0 } else { 14.0 }, if t.phone { 5.0 } else { -2.0 })
                 .h(15.0)
                 .min_w(15.0)
                 .px(3.5)
@@ -168,28 +176,41 @@ fn unread_bell(s: &Pim, t: &Tokens) -> El {
 }
 
 fn top_bar(s: &Pim, t: &Tokens, leading_inset: f32, touch: bool) -> El {
-    let side = if touch { 40.0 } else { 28.0 };
-    let label = if touch { "Close menu" } else { "Hide sidebar" };
+    if touch {
+        return row()
+            .key("sidebar-top")
+            .w_full()
+            .h(56.0)
+            .pl(leading_inset + 18.0)
+            .pr(8.0)
+            .gap(10.0)
+            .center_y()
+            .child(row().key("sidebar-pim-logo").center_y().child(crate::icons::pim_logo_el(16.0)))
+            .child(text("Pim".to_string()).font(font(19.0, 700.0)).color(t.foreground))
+            .child(el().grow(1.0))
+            .child(unread_bell(s, t));
+    }
+    let label = "Hide sidebar";
     let collapse = row()
         .key("sidebar-toggle")
-        .size(side, side)
+        .size(28.0, 28.0)
         .radius(8.0)
         .continuous_corners()
         .center()
         .role("button")
         .label(label)
-        .help(if touch { label.to_string() } else { format!("{label} ({})", shortcut("\\")) })
+        .help(format!("{label} ({})", shortcut("\\")))
         .focusable(true)
         .hover_fill(t.frame_tile_hover)
         .child(icon_el(LucideIcon::PanelLeft, 15.5, t.muted_foreground))
-        .on_press(move |s: &mut Pim| if touch { s.drawer_open = false } else { s.toggle_sidebar() });
+        .on_press(|s: &mut Pim| s.toggle_sidebar());
 
-    let bell = unread_bell(s, t).size(side, side);
+    let bell = unread_bell(s, t);
 
     row()
         .key("sidebar-top")
         .w_full()
-        .h(if touch { 52.0 } else { TOP_BAR_HEIGHT })
+        .h(TOP_BAR_HEIGHT)
         .pr(10.0)
         .center_y()
         .window_drag()
@@ -204,10 +225,10 @@ fn search_pill(s: &Pim, t: &Tokens, touch: bool) -> El {
     row()
         .key("hd-search")
         .w_full()
-        .h(tall(touch, 34.0))
-        .px(10.0)
-        .gap(8.0)
-        .radius(10.0)
+        .h(if touch { 44.0 } else { 34.0 })
+        .px(if touch { 16.0 } else { 10.0 })
+        .gap(if touch { 10.0 } else { 8.0 })
+        .radius(if touch { 22.0 } else { 10.0 })
         .continuous_corners()
         .center_y()
         .role("button")
@@ -215,10 +236,10 @@ fn search_pill(s: &Pim, t: &Tokens, touch: bool) -> El {
         .help(format!("Search or jump ({})", shortcut("K")))
         .focusable(true)
         .fill(if open { t.frame_active } else { t.frame_tile })
-        .border(1.0, t.border)
+        .border(1.0, if touch { Color::TRANSPARENT } else { t.border })
         .hover_fill(t.frame_tile_hover)
-        .child(icon_el(LucideIcon::Search, 14.0, t.muted_foreground))
-        .child(text("Search or jump…".to_string()).font(font(12.5, 400.0)).color(t.muted_foreground).truncate().grow(1.0))
+        .child(icon_el(LucideIcon::Search, if touch { 17.0 } else { 14.0 }, t.muted_foreground))
+        .child(text("Search or jump…".to_string()).font(font(if touch { 15.0 } else { 12.5 }, 400.0)).color(t.muted_foreground).truncate().grow(1.0))
         .children((!s.mobile).then(|| text(shortcut("K")).font(font(11.0, 500.0)).color(t.muted_foreground.alpha(0.8))))
         .on_press(|s: &mut Pim| {
             s.close_popover();
@@ -236,21 +257,23 @@ fn favorites_row(s: &Pim, t: &Tokens, touch: bool) -> El {
         crate::outpost::Tone::Quiet => None,
     };
 
-    let tile_h = tall(touch, 34.0);
+    let tile_h = if touch { 60.0 } else { 34.0 };
+    // The drawer calls these two by what their pages are called.
+    let (schedule, computers) = if touch { ("Triggers", "Outposts") } else { ("Schedule", "Computers") };
     row()
         .key("sidebar-favorites")
         .w_full()
-        .gap(6.0)
+        .gap(if touch { 2.0 } else { 6.0 })
         .child(fav_tile("hd-files", LucideIcon::Folder, "Files", page == Some(PageKind::Files), None, t, |s| s.open_page(PageKind::Files)).h(tile_h))
         .child(fav_tile("hd-coding", LucideIcon::Code2, "Coding", page == Some(PageKind::Coding), coding_dot(s, t), t, |s| {
             s.open_page(PageKind::Coding)
         }).h(tile_h))
         .child(fav_tile("hd-apps", LucideIcon::LayoutGrid, "Apps", page == Some(PageKind::Apps), None, t, |s| s.open_page(PageKind::Apps)).h(tile_h))
-        .child(fav_tile("hd-schedule", LucideIcon::Clock, "Schedule", page == Some(PageKind::Triggers), None, t, |s| s.open_page(PageKind::Triggers)).h(tile_h))
+        .child(fav_tile("hd-schedule", LucideIcon::Clock, schedule, page == Some(PageKind::Triggers), None, t, |s| s.open_page(PageKind::Triggers)).h(tile_h))
         .child(fav_tile(
             "hd-computers",
             LucideIcon::Monitor,
-            "Computers",
+            computers,
             s.popover == Some(Popover::Outposts) || page == Some(PageKind::Outpost),
             outpost_dot,
             t,
@@ -306,7 +329,7 @@ fn subthread_row(s: &Pim, c: &CodingThread, touch: bool, t: &Tokens) -> El {
         .fill(if active { t.frame_active } else { Color::TRANSPARENT })
         .hover_fill(if active { t.frame_active } else { t.frame_tile_hover })
         .child(icon_el(LucideIcon::CornerDownRight, 12.0, t.muted_foreground.alpha(0.7)))
-        .child(text(title).font(font(12.0, 400.0)).color(t.foreground.alpha(0.8)).truncate().shrink().grow(1.0))
+        .child(text(title).font(font(if touch { 14.0 } else { 12.0 }, 400.0)).color(t.foreground.alpha(0.8)).truncate().shrink().grow(1.0))
         .child(text(harness).font(font(10.0, 500.0)).color(t.muted_foreground));
     if let Some(color) = status {
         r = r.child(dot(6.0, color).key(format!("sb-coding-dot-{}", c.id)));
@@ -323,26 +346,41 @@ fn fav_tile(
     t: &Tokens,
     on_press: impl Fn(&mut Pim) + 'static,
 ) -> El {
-    let mut tile = row()
+    let ink = if active { t.foreground } else { t.muted_foreground };
+    let mut tile = if t.phone {
+        col()
+            .items_center()
+            .justify_center()
+            .gap(6.0)
+            .radius(14.0)
+            .fill(if active { t.frame_active } else { Color::TRANSPARENT })
+            .press_fill(t.frame_tile)
+            .child(icon_el(icon, 21.0, if active { t.primary } else { t.foreground }))
+            .child(text(label.to_string()).font(font(11.5, 500.0)).color(ink))
+    } else {
+        row()
+            .h(34.0)
+            .radius(10.0)
+            .center()
+            .fill(if active { t.frame_active } else { t.frame_tile })
+            .border(1.0, if active { t.primary.alpha(0.35) } else { t.border })
+            .hover_fill(t.frame_tile_hover)
+            .child(icon_el(icon, 15.5, ink))
+    };
+    tile = tile
         .key(key.to_string())
         .w(0.0)
         .grow(1.0)
-        .h(34.0)
-        .radius(10.0)
         .continuous_corners()
-        .center()
         .role("button")
         .label(label.to_string())
         .help(label.to_string())
         .checked(active)
-        .focusable(true)
-        .fill(if active { t.frame_active } else { t.frame_tile })
-        .border(1.0, if active { t.primary.alpha(0.35) } else { t.border })
-        .hover_fill(t.frame_tile_hover)
-        .child(icon_el(icon, 15.5, if active { t.foreground } else { t.muted_foreground }));
+        .focusable(true);
 
     if let Some(c) = status_dot {
-        tile = tile.child(el().absolute(29.0, 5.0).size(6.0, 6.0).radius(3.0).fill(c));
+        let (x, y) = if t.phone { (35.0, 9.0) } else { (29.0, 5.0) };
+        tile = tile.child(el().absolute(x, y).size(6.0, 6.0).radius(3.0).fill(c));
     }
 
     tile.on_press(on_press)
@@ -372,7 +410,7 @@ fn pinned_chats_section(s: &Pim, t: &Tokens, touch: bool) -> Option<El> {
         .pt(4.0)
         .pb(4.0)
         .gap(2.0)
-        .child(row().px(8.0).pb(3.0).child(text("PINNED".to_string()).font(font(10.5, 600.0)).color(t.muted_foreground)));
+        .child(section_label("Pinned", touch, 3.0, t));
 
     for sess in pinned {
         let is_active = active_chat == Some(sess.id.as_str());
@@ -399,8 +437,12 @@ fn new_chat_row(t: &Tokens, touch: bool) -> El {
         .help(if touch { "New Chat".to_string() } else { format!("New Chat ({})", shortcut("N")) })
         .focusable(true)
         .hover_fill(t.frame_tile_hover)
-        .child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground))
-        .child(text("New Chat".to_string()).font(font(13.0, 500.0)).color(t.foreground))
+        .child(if touch {
+            row().w(24.0).center().child(icon_el(LucideIcon::SquarePen, 19.0, t.foreground))
+        } else {
+            icon_el(LucideIcon::Plus, 14.5, t.muted_foreground)
+        })
+        .child(text("New Chat".to_string()).font(font(if touch { 15.5 } else { 13.0 }, 500.0)).color(t.foreground))
         .on_press(|s: &mut Pim| s.new_chat(None))
 }
 
@@ -440,14 +482,11 @@ fn chat_list(s: &Pim, t: &Tokens, touch: bool) -> El {
     }
 
     let mut list = col().w_full().px(10.0).py(6.0).gap(10.0);
-    for (label, group) in [("TODAY", today), ("YESTERDAY", yesterday), ("THIS WEEK", week), ("OLDER", older)] {
+    for (label, group) in [("Today", today), ("Yesterday", yesterday), ("This week", week), ("Older", older)] {
         if group.is_empty() {
             continue;
         }
-        let mut sec = col()
-            .w_full()
-            .gap(2.0)
-            .child(row().px(8.0).pb(2.0).child(text(label.to_string()).font(font(10.5, 600.0)).color(t.muted_foreground)));
+        let mut sec = col().w_full().gap(2.0).child(section_label(label, touch, 2.0, t));
         for sess in group {
             let is_active = active_chat.as_deref() == Some(sess.id.as_str());
             sec = sec.child(chat_row(s, sess, is_active, false, touch, t));
@@ -511,9 +550,9 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, _pinned: bool, touch: bool, t
         .w_full()
         .h(tall(touch, 32.0))
         .pl(8.0)
-        .pr(8.0)
-        .gap(8.0)
-        .radius(8.0)
+        .pr(if touch { 12.0 } else { 8.0 })
+        .gap(if touch { 10.0 } else { 8.0 })
+        .radius(if touch { 12.0 } else { 8.0 })
         .continuous_corners()
         .center_y()
         .role("button")
@@ -523,10 +562,10 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, _pinned: bool, touch: bool, t
         .focusable(true)
         .fill(if active { t.frame_active } else { Color::TRANSPARENT })
         .hover_fill(if active { t.frame_active } else { t.frame_tile_hover })
-        .child(agent_avatar(s, agent, agent_name, 18.0, t))
+        .child(agent_avatar(s, agent, agent_name, if touch { 24.0 } else { 18.0 }, t))
         .child(
             text(title)
-                .font(font(13.0, if active { 600.0 } else { 400.0 }))
+                .font(font(if touch { 15.5 } else { 13.0 }, if active { 600.0 } else { 400.0 }))
                 .color(if active { t.foreground } else { t.foreground.alpha(0.86) })
                 .truncate()
                 .shrink()
@@ -534,7 +573,7 @@ fn chat_row(s: &Pim, sess: &Session, active: bool, _pinned: bool, touch: bool, t
         );
 
     if let Some(c) = indicator {
-        r = r.child(dot(6.0, c));
+        r = r.child(dot(if touch { 8.0 } else { 6.0 }, c));
     }
 
     r.on_press(move |s: &mut Pim| s.open_chat(&id))
@@ -559,8 +598,8 @@ fn sidebar_footer(s: &Pim, t: &Tokens, touch: bool) -> El {
         .min_w(0.0)
         .h(tall(touch, 36.0))
         .px(8.0)
-        .gap(9.0)
-        .radius(8.0)
+        .gap(if touch { 12.0 } else { 9.0 })
+        .radius(if touch { 12.0 } else { 8.0 })
         .continuous_corners()
         .center_y()
         .role("button")
@@ -570,13 +609,13 @@ fn sidebar_footer(s: &Pim, t: &Tokens, touch: bool) -> El {
         .focusable(true)
         .fill(if menu_active { t.frame_active } else { Color::TRANSPARENT })
         .hover_fill(t.frame_tile_hover)
-        .child(user_avatar(&account_initial(s), 24.0, t))
-        .child(text(username).font(font(13.0, 500.0)).color(t.foreground).truncate().shrink().grow(1.0));
+        .child(user_avatar(&account_initial(s), if touch { 32.0 } else { 24.0 }, t))
+        .child(text(username).font(font(if touch { 15.5 } else { 13.0 }, 500.0)).color(t.foreground).truncate().shrink().grow(1.0));
     if pending > 0 {
         user_btn = user_btn.child(dot(6.5, t.warning));
     }
     user_btn = user_btn
-        .child(icon_el(LucideIcon::MoreHorizontal, 15.0, t.muted_foreground))
+        .child(icon_el(LucideIcon::MoreHorizontal, if touch { 20.0 } else { 15.0 }, t.muted_foreground))
         .on_press(|s: &mut Pim| s.toggle_popover(Popover::UserMenu));
 
     let settings_active = page == Some(PageKind::Settings);
@@ -594,16 +633,16 @@ fn sidebar_footer(s: &Pim, t: &Tokens, touch: bool) -> El {
         .focusable(true)
         .fill(if settings_active { t.frame_active } else { Color::TRANSPARENT })
         .hover_fill(t.frame_tile_hover)
-        .child(icon_el(LucideIcon::Settings, 15.5, if settings_active { t.foreground } else { t.muted_foreground }))
+        .child(icon_el(LucideIcon::Settings, if touch { 21.0 } else { 15.5 }, if settings_active || touch { t.foreground } else { t.muted_foreground }))
         .on_press(|s: &mut Pim| s.open_page(PageKind::Settings));
 
     col()
         .key("sidebar-footer")
         .w_full()
         .px(10.0)
-        .pb(10.0)
+        .pb(if touch { 8.0 } else { 10.0 })
         .pt(4.0)
-        .gap(6.0)
+        .gap(if touch { 8.0 } else { 6.0 })
         .child(hairline_h(t))
         .child(row().w_full().gap(4.0).center_y().child(user_btn).child(settings_btn))
 }

@@ -7,6 +7,7 @@
 //! - Single-Focus Inline Forking: NO boxes around forks; centered active fork with curved branch connector and dimmed
 //!   (~30% opacity) adjacent sibling peeking at the side margin.
 //! - Replying to an earlier turn dims the others while the composer targets it.
+//! - On a phone only the latest reply shows its actions; a tap on any other message shows that one's.
 
 use pim_client::model::{Approval, Queued};
 use pim_client::transcript::{Block, CodeRun, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
@@ -236,7 +237,13 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
     let tree = s.active_tree();
     let style = markdown_style(t, k);
     let max_w = if compact_width { 620.0 } else { MAX_WIDTH };
-    let pad_x = if compact_width { 20.0 } else { 28.0 };
+    let pad_x = if t.phone {
+        16.0
+    } else if compact_width {
+        20.0
+    } else {
+        28.0
+    };
     let center_w = pane_w.min(max_w);
     let content_max_w = (center_w - pad_x * 2.0).max(200.0);
     let side_margin = ((pane_w - center_w) * 0.5).max(0.0);
@@ -244,7 +251,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
     let peek_w = (!compact_width && peek_avail >= PEEK_MIN_W).then(|| peek_avail.min(PEEK_MAX_W));
     let target_id = s.reply_mode.as_ref().and_then(|r| r.target_node_id.as_deref());
 
-    let mut column = col().w_full().pt(16.0).pb(20.0).gap(18.0);
+    let mut column = col().w_full().pt(16.0).pb(if t.phone { 8.0 } else { 20.0 }).gap(if t.phone { 16.0 } else { 18.0 });
 
     if chat.next_before.is_some() {
         column = column.child(centered_row(
@@ -289,10 +296,12 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
                 None,
             ));
         }
+        let latest_reply = path.iter().rev().find(|n| matches!(n.kind, NodeKind::Assistant { .. })).map(|n| n.id.clone());
         for node in path.into_iter().skip(hidden) {
+            let latest = latest_reply.as_deref() == Some(node.id.as_str());
             let dimmed_by_reply = target_id.is_some_and(|tid| tid != node.id);
             let is_reply_target = target_id == Some(node.id.as_str());
-            column = column.child(tree_node_el(s, tree, node, is_reply_target, dimmed_by_reply, center_w, pad_x, content_max_w, peek_w, t, k, &style, layer));
+            column = column.child(tree_node_el(s, tree, node, latest, is_reply_target, dimmed_by_reply, center_w, pad_x, content_max_w, peek_w, t, k, &style, layer));
         }
         if let Some(act) = &tree.trailing_activity {
             column = column.child(centered_row(center_w, pad_x, None, activity(s, act, "", content_max_w, t), None));
@@ -311,7 +320,11 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
                 .gap(8.0)
                 .center_y()
                 .justify_end()
-                .child(meta(&queued_line(queued), t.muted_foreground))
+                .child(if t.phone {
+                    meta(&queued_line(queued), t.muted_foreground).truncate().shrink()
+                } else {
+                    meta(&queued_line(queued), t.muted_foreground)
+                })
                 .child(ghost(&format!("queued-steer-{}", queued.id), "Send now", t, move |s| s.steer_queued(steer)))
                 .child(ghost(&format!("queued-cancel-{}", queued.id), "Cancel", t, move |s| s.cancel_queued(cancel))),
             None,
@@ -345,7 +358,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
         column = column.child(centered_row(center_w, pad_x, None, working(t, k), None));
     }
 
-    column = column.child(el().key("transcript-end").h(composer::CLEARANCE));
+    column = column.child(el().key("transcript-end").h(if t.phone { composer::COMPACT_CLEARANCE } else { composer::CLEARANCE }));
 
     col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(column)
 }
@@ -358,6 +371,7 @@ fn tree_node_el(
     s: &Pim,
     _tree: &ConversationTree,
     node: &TreeNode,
+    latest: bool,
     is_reply_target: bool,
     dimmed_by_reply: bool,
     center_w: f32,
@@ -369,7 +383,7 @@ fn tree_node_el(
     style: &MarkdownStyle,
     layer: &mut Vec<El>,
 ) -> El {
-    let main_el = render_node_body(s, node, is_reply_target, content_max_w, t, k, style, layer);
+    let main_el = render_node_body(s, node, latest, is_reply_target, content_max_w, t, k, style, layer);
     let main_el = if dimmed_by_reply { main_el.opacity(0.52) } else { main_el };
     let body_box = col().key(format!("turn-active-{}", node.id)).w_full().child(main_el);
     centered_row(center_w, pad_x, None, body_box, None)
@@ -379,6 +393,7 @@ fn tree_node_el(
 fn render_node_body(
     s: &Pim,
     node: &TreeNode,
+    latest: bool,
     is_reply_target: bool,
     content_max_w: f32,
     t: &Tokens,
@@ -393,6 +408,8 @@ fn render_node_body(
             let clean_body = strip_upload_links(body);
             // A long message wraps at the column, which on a phone is narrower than a bubble's widest.
             let widest = if content_max_w < 400.0 { content_max_w } else { 520.0 };
+            // A phone's bubble stops short of the far edge, so whose message it is shows at a glance.
+            let widest = if t.phone { widest.min(content_max_w * 0.86) } else { widest };
             let mut stack = col().items_end().gap(6.0).max_w(widest);
             if !sources.is_empty() {
                 let (mut img_w, mut img_h) = if sources.len() == 1 { (340.0, 260.0) } else { (254.0, 190.0) };
@@ -440,15 +457,37 @@ fn render_node_body(
                     .max_w(widest)
                     .px(16.0)
                     .py(10.5)
-                    .radius(16.0)
+                    .radius(if t.phone { 20.0 } else { 16.0 })
                     .continuous_corners()
                     .gap(6.0)
                     .fill(t.bubble)
-                    .border(1.0, t.card_border)
                     .child(text(clean_body.clone()).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
+                let bubble = if t.phone { bubble } else { bubble.border(1.0, t.card_border) };
                 stack = stack.child(bubble);
             }
             let user_time = format_message_time(s.now_ms, node.timestamp);
+            if t.phone {
+                let shown = actions_shown(s, &node.id);
+                let mut stack = stack.key(format!("user-turn-{}", node.id)).on_background_press(toggle_actions(node.id.clone()));
+                if shown {
+                    let mut bar = row().key(format!("user-actions-{}", node.id)).gap(4.0).center_y().justify_end();
+                    if !user_time.is_empty() {
+                        bar = bar.child(row().pr(8.0).child(text(user_time).font(font(12.0, 400.0)).color(t.muted_foreground)));
+                    }
+                    if !clean_body.trim().is_empty() {
+                        let copied = clean_body.clone();
+                        bar = bar.child(message_action(&format!("copy-msg-{}", node.id), LucideIcon::Copy, "Copy", true, t, move |s| {
+                            s.pending_copy = Some(copied.clone())
+                        }));
+                    }
+                    let id = node.id.clone();
+                    bar = bar.child(message_action(&format!("retry-msg-{}", node.id), LucideIcon::RotateCcw, "Retry", true, t, move |s| {
+                        s.retry_message(&id)
+                    }));
+                    stack = stack.child(bar);
+                }
+                return row().w_full().justify_end().items_end().child(stack);
+            }
             let id_retry = node.id.clone();
             let copied_user = clean_body.clone();
             let mut user_meta = row().key(format!("user-actions-{}", node.id)).pt(2.0).gap(6.0).center_y();
@@ -546,7 +585,16 @@ fn render_node_body(
             content = render_assistant_blocks(s, content, &node.id, "", blocks, error.as_deref(), *streaming, content_max_w, 420.0, t, k, style, layer);
 
             // Per-message footer under each assistant response: always-visible timestamp + hover actions (Retry, Fork, Copy) + cost.
-            if !*streaming {
+            if t.phone {
+                if !*streaming {
+                    if latest || actions_shown(s, &node.id) {
+                        content = content.child(reply_actions(s, node, whole, *cost_usd, t));
+                    }
+                    if !latest {
+                        content = content.on_background_press(toggle_actions(node.id.clone()));
+                    }
+                }
+            } else if !*streaming {
                 let _ = is_reply_target;
                 let id_retry = node.id.clone();
                 let id_fork = node.id.clone();
@@ -591,6 +639,59 @@ fn render_node_body(
             content
         }
     }
+}
+
+/// Whether a tap has shown a message's actions on a phone.
+fn actions_shown(s: &Pim, id: &str) -> bool {
+    s.expanded.contains(&format!("msg-actions-{id}"))
+}
+
+/// Shows one message's actions and puts away any other's.
+fn toggle_actions(id: String) -> impl Fn(&mut Pim) + 'static {
+    move |s: &mut Pim| {
+        let key = format!("msg-actions-{id}");
+        let shown = s.expanded.contains(&key);
+        s.expanded.retain(|k| !k.starts_with("msg-actions-"));
+        if !shown {
+            s.expanded.insert(key);
+        }
+    }
+}
+
+/// A finger-sized message action. Its glyph sits at the outer edge of the target, so a row of them lines up with the
+/// text above (`trailing`: with the right edge of the bubble above).
+fn message_action(key: &str, icon: LucideIcon, label: &str, trailing: bool, t: &Tokens, on_press: impl Fn(&mut Pim) + 'static) -> El {
+    let target = row().key(key.to_string()).size(composer::TOUCH, composer::TOUCH).center_y();
+    let target = if trailing { target.justify_end() } else { target };
+    target
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .press_scale(0.86)
+        .child(icon_el(icon, 18.0, t.muted_foreground))
+        .on_press(move |s: &mut Pim| on_press(s))
+}
+
+/// A reply's actions on a phone, with when it was said and what it cost.
+fn reply_actions(s: &Pim, node: &TreeNode, whole: &str, cost_usd: Option<f64>, t: &Tokens) -> El {
+    let mut bar = row().key(format!("actions-{}", node.id)).w_full().gap(4.0).center_y();
+    if !whole.trim().is_empty() {
+        let copied = whole.to_string();
+        bar = bar.child(message_action(&format!("copy-msg-{}", node.id), LucideIcon::Copy, "Copy", false, t, move |s| {
+            s.pending_copy = Some(copied.clone())
+        }));
+    }
+    let (retry, fork) = (node.id.clone(), node.id.clone());
+    bar = bar
+        .child(message_action(&format!("retry-msg-{}", node.id), LucideIcon::RotateCcw, "Retry", false, t, move |s| s.retry_message(&retry)))
+        .child(message_action(&format!("fork-msg-{}", node.id), LucideIcon::GitBranch, "Fork", false, t, move |s| s.fork_from_message(&fork)))
+        .child(spacer());
+    let said = [Some(format_message_time(s.now_ms, node.timestamp)).filter(|t| !t.is_empty()), cost_usd.map(format_cost)];
+    let said = said.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    if !said.is_empty() {
+        bar = bar.child(text(said).key(format!("cost-msg-{}", node.id)).font(font(12.0, 400.0)).color(t.muted_foreground));
+    }
+    bar
 }
 
 /// Something Pim or another agent told the agent: a centered muted line, which, when there is more to read than its
@@ -713,7 +814,9 @@ pub(super) fn render_assistant_blocks(
             }
             Block::Fence { kind: FenceKind::Ui, source, open, .. } => {
                 let block_id = ids.next().unwrap_or_default();
-                ui_block(s, &ui_key(node_id, &block_id), source, *open, t, k, layer)
+                // A phone's card is as wide as its column, less the card's own padding.
+                let ui_w = if t.phone { content_max_w - 30.0 } else { 640.0 };
+                ui_block(s, &ui_key(node_id, &block_id), source, *open, ui_w, t, k, layer)
             }
             Block::Fence { kind: FenceKind::Gallery, source, open, .. } => gallery(s, source, *open, n, content_max_w, t),
             Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Videos), source, open, .. } => {
@@ -799,6 +902,10 @@ fn working(t: &Tokens, k: &Kit) -> El {
 }
 
 pub fn markdown_style(t: &Tokens, k: &Kit) -> MarkdownStyle {
+    // On a phone prose matches the size a message is typed and quoted at.
+    if t.phone {
+        return MarkdownStyle::from_kit(&k.with_text_scale(t.body_size / k.ty.body.size)).link(t.link);
+    }
     MarkdownStyle::from_kit(k).link(t.link)
 }
 
@@ -1058,14 +1165,14 @@ pub(super) fn activity(s: &Pim, act: &ActivitySummary, key_prefix: &str, max_w: 
     let toggle_id = act.id.clone();
     let head = row()
         .key(format!("{key_prefix}activity-{}", act.id))
-        .h(24.0)
+        .h(if t.phone { 32.0 } else { 24.0 })
         .gap(5.0)
         .center_y()
         .role("button")
         .label(label.clone())
         .expanded(open)
         .focusable(true)
-        .child(text(label.clone()).font(font(12.5, 500.0)).color(t.muted_foreground))
+        .child(text(label.clone()).font(font(if t.phone { 13.5 } else { 12.5 }, 500.0)).color(t.muted_foreground))
         .child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 12.5, t.muted_foreground))
         .on_press(move |s: &mut Pim| s.set_activity_open(&toggle_id, !open));
     let mut column = col().w_full().gap(6.0).child(row().child(head));
@@ -1198,9 +1305,9 @@ fn gallery(s: &Pim, source: &str, open: bool, n: usize, max_w: f32, t: &Tokens) 
                 row().child(
                     row()
                         .key(format!("gallery-link-{n}-{i}"))
-                        .h(26.0)
-                        .px(10.0)
-                        .radius(13.0)
+                        .h(t.control(26.0))
+                        .px(if t.phone { 16.0 } else { 10.0 })
+                        .radius(t.control(26.0) / 2.0)
                         .center()
                         .role("link")
                         .label(format!("Open {host}"))
@@ -1252,9 +1359,9 @@ fn cards(s: &Pim, source: &str, open: bool, kind: FenceKind, n: usize, max_w: f3
                 row().child(
                     row()
                         .key(format!("card-link-{n}-{i}"))
-                        .h(28.0)
-                        .px(12.0)
-                        .radius(14.0)
+                        .h(t.control(28.0))
+                        .px(if t.phone { 16.0 } else { 12.0 })
+                        .radius(t.control(28.0) / 2.0)
                         .center()
                         .role("link")
                         .label(format!("Open {host}"))
@@ -1342,16 +1449,18 @@ pub fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
 }
 
 /// An inline ```ui block: live when in focus, plus a button to open it full-bleed in Canvas (with PiP chat).
-fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+#[allow(clippy::too_many_arguments)]
+fn ui_block(s: &Pim, key: &str, source: &str, open: bool, width: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     let owned_canvas = key.to_string();
     if s.ui.is_live(key) && s.ui.has(key) {
         let _ = layer;
-        let view = crate::pim_openui::render(s, 640.0, t, k);
+        let view = crate::pim_openui::render(s, width, t, k);
         return col()
             .key(format!("ui-{key}"))
             .w_full()
-            .padding(16.0)
-            .gap(10.0)
+            .padding(if t.phone { 14.0 } else { 16.0 })
+            .pt(if t.phone { 6.0 } else { 16.0 })
+            .gap(if t.phone { 6.0 } else { 10.0 })
             .radius(16.0)
             .continuous_corners()
             .fill(t.surface)

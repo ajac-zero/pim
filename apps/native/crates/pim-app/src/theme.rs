@@ -317,6 +317,8 @@ fn color(hex: &str) -> Color {
 #[derive(Debug, Clone, Copy)]
 pub struct Tokens {
     pub dark: bool,
+    /// The compact layout's set (see [`Tokens::phone`]): views give a finger room and drop desktop chrome.
+    pub phone: bool,
     /// Outer Arc window frame & sidebar tint.
     pub frame: Color,
     /// Sidebar favorite tile & search pill fill.
@@ -393,6 +395,7 @@ impl Tokens {
         if dark {
             Tokens {
                 dark: true,
+                phone: false,
                 frame: color("#1c1a24"),
                 frame_tile: color("#272432"),
                 frame_tile_hover: color("#322e40"),
@@ -445,6 +448,7 @@ impl Tokens {
         } else {
             Tokens {
                 dark: false,
+                phone: false,
                 frame: color("#e7e3ec"),
                 frame_tile: color("#f2f0f6"),
                 frame_tile_hover: color("#dfd9e8"),
@@ -495,6 +499,39 @@ impl Tokens {
                 ],
             }
         }
+    }
+
+    /// What the compact layout draws with: the app bar, the drawer and the system bars' room are one warm paper (or
+    /// neutral charcoal) instead of the desktop's tinted window frame, and prose is a size up for a hand-held screen.
+    pub fn phone(mut self) -> Tokens {
+        let dark = self.dark;
+        let pick = |light: &str, night: &str| color(if dark { night } else { light });
+        self.phone = true;
+        self.background = pick("#fbfaf7", "#131316");
+        self.surface = pick("#ffffff", "#1d1d23");
+        self.frame = pick("#f7f5f0", "#1a1a1f");
+        self.chrome = self.frame;
+        self.frame_tile = pick("#eeebe4", "#25252c");
+        self.frame_tile_hover = pick("#e6e2da", "#2e2e37");
+        self.frame_active = pick("#ebe7df", "#2b2b33");
+        self.secondary = pick("#eeebe4", "#2a2a31");
+        self.muted = pick("#f1efea", "#222228");
+        self.bubble = pick("#efece5", "#29292f");
+        self.foreground = pick("#1c1b19", "#f2f1f3");
+        self.bubble_foreground = self.foreground;
+        self.muted_foreground = pick("#6b6862", "#9f9da6");
+        self.input = pick("#dcd8cf", "#36363f");
+        if !dark {
+            self.shadow_color = color("#2b241c").alpha(0.10);
+        }
+        self.body_size += 1.0;
+        self.title_size = 24.0;
+        self
+    }
+
+    /// The side of a control a finger presses in the compact layout, or `desktop` elsewhere.
+    pub fn control(&self, desktop: f32) -> f32 {
+        if self.phone { 40.0 } else { desktop }
     }
 
     /// An agent's color by API color name (`teal`, `orange`, `violet`, …); unknown falls back to graphite.
@@ -588,12 +625,13 @@ mod tests {
 
     #[test]
     fn daylight_and_obsidian_body_and_bubble_text_meet_wcag_aa() {
-        for t in [Tokens::daylight(), Tokens::obsidian()] {
-            let mode = if t.dark { "obsidian" } else { "daylight" };
+        for t in [Tokens::daylight(), Tokens::obsidian(), Tokens::daylight().phone(), Tokens::obsidian().phone()] {
+            let mode = format!("{}{}", if t.dark { "obsidian" } else { "daylight" }, if t.phone { " phone" } else { "" });
             assert!(contrast(t.foreground, t.background) >= 4.5, "{mode}: body on canvas");
             assert!(contrast(t.foreground, t.surface) >= 4.5, "{mode}: body on surface");
             assert!(contrast(t.foreground, t.chrome) >= 4.5, "{mode}: body on chrome");
             assert!(contrast(t.muted_foreground, t.background) >= 4.5, "{mode}: muted on canvas");
+            assert!(!t.phone || contrast(t.muted_foreground, t.frame) >= 4.5, "{mode}: muted on the drawer");
             assert!(contrast(t.bubble_foreground, t.bubble) >= 4.5, "{mode}: user bubble");
         }
     }

@@ -35,12 +35,19 @@ pub fn active_popover(s: &Pim, t: &Tokens, compact: bool, window_w: f32) -> Opti
         Popover::Unread => ("hd-bell", Side::Right, Align::Start, unread_popover(s, t)),
         Popover::NewTabAgent => ("nt-agent-pill", Side::Top, Align::Start, agent_picker_popover(s, t)),
         Popover::Context => ("tb-context", Side::Bottom, Align::End, context_popover(s, t)),
-        Popover::SessionInfo => ("tb-info", Side::Bottom, Align::End, session_info_popover(s, t, compact)),
+        Popover::SessionInfo if compact => ("tb-info", Side::Bottom, Align::End, chat_menu_popover(s, t)),
+        Popover::SessionInfo => ("tb-info", Side::Bottom, Align::End, session_info_popover(s, t)),
         Popover::Minimap => ("tb-minimap", Side::Bottom, Align::End, minimap_popover(s, t)),
         Popover::Customize => ("hd-settings", Side::Top, Align::Start, customize_popover(s, t)),
         Popover::UserMenu => ("hd-menu", Side::Top, Align::Start, user_menu_popover(s, t, compact)),
     };
     let card = if compact { card.max_w(window_w - 24.0) } else { card };
+    // In a phone's drawer there is no room beside the button, and the new chat's chip is mid-screen: open under them.
+    let (side, align) = match pop {
+        Popover::Outposts | Popover::Unread if compact => (Side::Bottom, Align::End),
+        Popover::NewTabAgent if compact => (Side::Bottom, Align::Center),
+        _ => (side, align),
+    };
 
     let anchored = card
         .anchored_fit(anchor_key, side, align, 8.0)
@@ -429,8 +436,88 @@ fn format_tokens(n: i64) -> String {
 
 // ---- 4. Session Info ----
 
-fn session_info_popover(s: &Pim, t: &Tokens, compact: bool) -> El {
-    let action_h = if compact { 40.0 } else { 30.0 };
+/// The compact layout's chat options: what this chat runs on, and everything that can be done with it, a row each.
+fn chat_menu_popover(s: &Pim, t: &Tokens) -> El {
+    let card = frosted_surface(t, 20.0).key("popover-session-info").w(272.0);
+    let Some(chat_id) = s.active_chat_id().map(str::to_string) else { return card };
+    let session = s.session(&chat_id);
+    let model = s.effective_model().map(|m| s.model_title(&m)).unwrap_or_else(|| "Default model".into());
+    let thinking = s.effective_thinking().map(|l| format!(" · {l}")).unwrap_or_default();
+    let cost = s.session_cost.as_ref().map(|c| c.total).filter(|c| *c > 0.0).or_else(|| s.active_tree().map(|tr| tr.active_cost_usd()).filter(|c| *c > 0.0));
+    let mut about = col()
+        .w_full()
+        .px(18.0)
+        .pt(14.0)
+        .pb(12.0)
+        .gap(4.0)
+        .child(text(format!("{model}{thinking}")).font(font(14.0, 600.0)).color(t.foreground).truncate().shrink());
+    let mut used = row().key("pop-info-context").w_full().gap(4.0).center_y();
+    if let Some(reading) = context_reading(s) {
+        used = used.child(meta("Context", t.muted_foreground)).child(meta(&reading.percent(), reading.color(t)));
+    }
+    if let Some(cost) = cost {
+        used = used.child(meta(&format!("· {}", format_cost(cost)), t.muted_foreground));
+    }
+    about = about.child(used);
+    if let Some(tags) = session.map(|c| &c.tags).filter(|tags| !tags.is_empty()) {
+        let mut chips = row().w_full().pt(4.0).gap(6.0).flex_wrap();
+        for name in tags.iter().take(4) {
+            chips = chips.child(tag(&format!("#{name}"), t));
+        }
+        about = about.child(chips);
+    }
+
+    let item = |key: &str, icon: LucideIcon, label: &str| {
+        row()
+            .key(key.to_string())
+            .w_full()
+            .h(48.0)
+            .px(12.0)
+            .gap(14.0)
+            .radius(12.0)
+            .continuous_corners()
+            .center_y()
+            .role("menuitem")
+            .label(label.to_string())
+            .focusable(true)
+            .press_fill(t.secondary)
+            .child(icon_el(icon, 19.0, t.muted_foreground))
+            .child(text(label.to_string()).font(font(15.0, 500.0)).color(t.foreground))
+    };
+    let done = session.is_some_and(|c| c.done);
+    let pinned = s.is_chat_pinned(&chat_id);
+    let canvas = s.canvas_open();
+    let (pin_id, copy_id) = (chat_id.clone(), chat_id);
+    let actions = col()
+        .w_full()
+        .padding(6.0)
+        .child(item("pop-canvas-toggle", LucideIcon::PanelRight, if canvas { "Close Canvas" } else { "Open Canvas" }).on_press(|s: &mut Pim| {
+            s.toggle_canvas();
+            s.close_popover();
+        }))
+        .child(item("pop-pin-chat", LucideIcon::Pin, if pinned { "Unpin chat" } else { "Pin chat" }).on_press(move |s: &mut Pim| {
+            s.toggle_pin_chat(&pin_id);
+            s.close_popover();
+        }))
+        .child(item("done-toggle", if done { LucideIcon::RotateCcw } else { LucideIcon::Check }, if done { "Reopen chat" } else { "Mark done" }).on_press(
+            |s: &mut Pim| {
+                s.toggle_done();
+                s.close_popover();
+            },
+        ))
+        .child(item("pop-compact-chat", LucideIcon::FoldVertical, "Compact chat").on_press(|s: &mut Pim| {
+            s.close_popover();
+            s.compact_at("");
+        }))
+        .child(item("pop-copy-session-id", LucideIcon::Copy, "Copy chat ID").on_press(move |s: &mut Pim| {
+            s.pending_copy = Some(copy_id.clone());
+            s.close_popover();
+        }));
+    card.child(about).child(hairline_h(t)).child(actions)
+}
+
+fn session_info_popover(s: &Pim, t: &Tokens) -> El {
+    let action_h = 30.0;
     let mut body = col().w_full().px(14.0).py(12.0).gap(10.0);
     let active_tab_id = s.tabs.active_tab().id;
 
@@ -483,18 +570,6 @@ fn session_info_popover(s: &Pim, t: &Tokens, compact: bool) -> El {
             body = body.child(tag_row);
         }
 
-        if compact && let Some(reading) = context_reading(s) {
-            body = body.child(
-                row()
-                    .key("pop-info-context")
-                    .w_full()
-                    .center_y()
-                    .child(meta("Context used", t.muted_foreground))
-                    .child(spacer())
-                    .child(text(reading.percent()).font(t.meta_font(500.0)).color(reading.color(t))),
-            );
-        }
-
         body = body.child(hairline_h(t)).child(
             row()
                 .w_full()
@@ -514,31 +589,10 @@ fn session_info_popover(s: &Pim, t: &Tokens, compact: bool) -> El {
                     .h(action_h),
                 ),
         );
-        if compact {
-            let pinned = s.is_chat_pinned(&chat_id);
-            let pin_id = chat_id.clone();
-            body = body.child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(pill("pop-pin-chat", if pinned { "Unpin chat" } else { "Pin chat" }, t, move |s| s.toggle_pin_chat(&pin_id)).h(action_h))
-                    .child(
-                        pill("pop-compact-chat", "Compact chat", t, |s| {
-                            s.close_popover();
-                            s.compact_at("");
-                        })
-                        .h(action_h),
-                    ),
-            );
-        }
     } else {
         body = body.child(meta("No chat session active in this tab.", t.muted_foreground));
     }
 
-    // A phone has one window.
-    if s.mobile {
-        return frosted_surface(t, 16.0).key("popover-session-info").w(316.0).child(popover_header("Session Info", None, t)).child(hairline_h(t)).child(body);
-    }
     body = body.child(
         row()
             .key("pop-detach-tab")
@@ -861,8 +915,12 @@ fn user_menu_popover(s: &Pim, t: &Tokens, compact: bool) -> El {
             .focusable(true)
             .fill(if active { t.secondary } else { Color::TRANSPARENT })
             .hover_fill(t.secondary)
-            .child(icon_el(page_icon(page), 15.0, if active { t.primary } else { t.muted_foreground }))
-            .child(text(page.label().to_string()).font(t.meta_font(if active { 500.0 } else { 400.0 })).color(t.foreground))
+            .child(icon_el(page_icon(page), if compact { 19.0 } else { 15.0 }, if active { t.primary } else { t.muted_foreground }))
+            .child(
+                text(page.label().to_string())
+                    .font(if compact { font(15.0, 500.0) } else { t.meta_font(if active { 500.0 } else { 400.0 }) })
+                    .color(t.foreground),
+            )
             .child(spacer());
         if let Some(b) = badge {
             item = item.child(b);
@@ -904,14 +962,14 @@ fn user_menu_popover(s: &Pim, t: &Tokens, compact: bool) -> El {
             .label("Sign out")
             .focusable(true)
             .hover_fill(t.destructive.alpha(0.12))
-            .child(icon_el(LucideIcon::LogOut, 15.0, t.destructive))
-            .child(text("Sign out".to_string()).font(t.meta_font(500.0)).color(t.destructive))
+            .child(icon_el(LucideIcon::LogOut, if compact { 19.0 } else { 15.0 }, t.destructive))
+            .child(text("Sign out".to_string()).font(if compact { font(15.0, 500.0) } else { t.meta_font(500.0) }).color(t.destructive))
             .on_press(|s: &mut Pim| s.confirm_sign_out = true)
     };
 
     frosted_surface(t, 16.0)
         .key("popover-user-menu")
-        .w(240.0)
+        .w(if compact { 264.0 } else { 240.0 })
         .child(
             row().w_full().px(14.0).py(10.0).gap(10.0).center_y().child(user_avatar(&account_initial(s), 28.0, t)).child(
                 col()

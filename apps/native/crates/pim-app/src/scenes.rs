@@ -616,6 +616,33 @@ pub const SCENES: &[Scene] = &[
         s.composer.replace_text("Can we add a day trip to Sintra?");
         s.composer.focused = true;
     }),
+    ("phone-chat-dark", |s| {
+        open_chat(s, false);
+        phone(s, 0.0);
+        dark(s);
+    }),
+    ("phone-drawer-dark", |s| {
+        open_chat(s, false);
+        phone(s, 0.0);
+        dark(s);
+        s.drawer_open = true;
+    }),
+    ("phone-new-chat", |s| {
+        signed_in(s);
+        phone(s, 0.0);
+        s.new_chat(None);
+    }),
+    ("phone-settings", |s| {
+        signed_in(s);
+        phone(s, 0.0);
+        s.tabs.open_page(PageKind::Settings);
+    }),
+    ("phone-files", |s| {
+        signed_in(s);
+        phone(s, 0.0);
+        s.tabs.open_page(PageKind::Files);
+        s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
+    }),
 ];
 
 /// Helper used by tests that want to jump straight to a page tab.

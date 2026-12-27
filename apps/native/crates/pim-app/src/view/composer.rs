@@ -16,6 +16,8 @@ use crate::widgets::*;
 pub const PILL_MAX_WIDTH: f32 = 760.0;
 /// Room the transcript keeps clear at its end so the last message is never under the floating pill.
 pub const CLEARANCE: f32 = 108.0;
+/// The same under the compact composer, which is shorter.
+pub const COMPACT_CLEARANCE: f32 = 100.0;
 /// The smallest a finger's target is in the compact layout.
 pub const TOUCH: f32 = 40.0;
 
@@ -28,8 +30,8 @@ pub fn composer_overlay(s: &Pim, t: &Tokens, k: &Kit, compact: bool, layer: &mut
         .h_full()
         .justify_end()
         .items_center()
-        .px(if compact { 8.0 } else { 20.0 })
-        .pb(if compact { 8.0 } else { 16.0 })
+        .px(if compact { 10.0 } else { 20.0 })
+        .pb(if compact { 6.0 } else { 16.0 })
         .hover_passes_below()
         .wheel_passes_below()
         .child(composer_pill(s, t, k, compact, layer))
@@ -49,24 +51,13 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, compact: bool, layer: &mut Vec<El
         .placeholder(placeholder, t.muted_foreground)
         .color(t.foreground)
         .w_full()
-        .min_h(40.0)
-        .max_h(150.0)
+        .min_h(if compact { 28.0 } else { 40.0 })
+        .max_h(if compact { 132.0 } else { 150.0 })
         .on_edit(|s: &mut Pim| &mut s.composer)
         .on_input_key(paste_image_key)
         .on_submit(|s: &mut Pim, tx| s.send(tx));
 
-    let mut pill_el = col()
-        .key("composer")
-        .w_full()
-        .max_w(PILL_MAX_WIDTH)
-        .px(if compact { 10.0 } else { 16.0 })
-        .py(if compact { 10.0 } else { 13.0 })
-        .gap(9.0)
-        .radius(18.0)
-        .continuous_corners()
-        .fill(t.surface)
-        .border(1.0, t.card_border)
-        .shadow(4.0, 20.0, t.shadow_color);
+    let mut pill_el = prompt_surface(t, compact).key("composer");
 
     if let Some(target) = s.reply_mode.as_ref().filter(|r| r.target_node_id.is_some()) {
         pill_el = pill_el.child(
@@ -82,7 +73,8 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, compact: bool, layer: &mut Vec<El
                         .color(t.muted_foreground),
                 )
                 .child(spacer())
-                .child(icon_button("reply-close", LucideIcon::X, "Close reply", t, |s| s.exit_reply_mode())),
+                .child(icon_button("reply-close", LucideIcon::X, "Close reply", t, |s| s.exit_reply_mode()))
+                .px(if compact { 10.0 } else { 0.0 }),
         );
     }
 
@@ -97,17 +89,26 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, compact: bool, layer: &mut Vec<El
         }
         pill_el = pill_el.child(previews);
     }
-    pill_el = pill_el.child(input);
+    pill_el = pill_el.child(prompt_field(input, compact));
 
-    let mut controls = row().w_full().gap(6.0).center_y().children(attach_buttons(s, t, AttachTarget::Composer, "composer", compact));
+    let mut controls = row()
+        .w_full()
+        .gap(if compact { 2.0 } else { 6.0 })
+        .center_y()
+        .children(attach_buttons(s, t, AttachTarget::Composer, "composer", compact));
     if is_new_chat && s.agents.len() > 1 {
         controls = controls.child(agent_picker(s, k, layer));
     }
     let (pickers, open_picker) = right_icon_pickers(s, t, k, compact, layer);
     if let Some(open) = open_picker {
-        pill_el = pill_el.child(row().w_full().justify_end().child(open));
+        pill_el = pill_el.child(picker_row(open, compact));
     }
-    controls = controls.child(spacer()).child(pickers);
+    controls = if compact {
+        // The model sits with the other things that shape a message; only Send is at the far end.
+        controls.child(pickers).child(spacer())
+    } else {
+        controls.child(spacer()).child(pickers)
+    };
 
     let stop = running && !has_text;
     let (icon, fill, ink, label) = if stop {
@@ -126,7 +127,7 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, compact: bool, layer: &mut Vec<El
         .label(label.to_string())
         .help(label.to_string())
         .fill(fill)
-        .child(icon_el(icon, 16.0, ink));
+        .child(icon_el(icon, if compact { 19.0 } else { 16.0 }, ink));
     if stop {
         send = send.focusable(true).hover_brightness(1.06).on_press(|s: &mut Pim| s.abort());
     } else if has_text && !uploading {
@@ -137,11 +138,32 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, compact: bool, layer: &mut Vec<El
     pill_el.child(controls)
 }
 
+/// The card a prompt is written in: the composer's, and the new chat screen's.
+pub(crate) fn prompt_surface(t: &Tokens, compact: bool) -> El {
+    let card = col().w_full().max_w(PILL_MAX_WIDTH).continuous_corners().fill(t.surface).border(1.0, t.card_border);
+    if compact {
+        card.px(6.0).pt(9.0).pb(5.0).gap(2.0).radius(26.0).shadow(2.0, 10.0, t.shadow_color)
+    } else {
+        card.px(16.0).py(13.0).gap(9.0).radius(18.0).shadow(4.0, 20.0, t.shadow_color)
+    }
+}
+
+/// The text of a prompt, lined up with the glyphs of the buttons under it in the compact card.
+pub(crate) fn prompt_field(input: El, compact: bool) -> El {
+    if compact { col().w_full().px(10.0).child(input) } else { input }
+}
+
+/// The open model list or thinking slider, on a row of its own in the compact card.
+pub(crate) fn picker_row(open: El, compact: bool) -> El {
+    let row = row().w_full();
+    if compact { row.px(4.0).pb(6.0).child(open) } else { row.justify_end().child(open) }
+}
+
 /// The "+" that opens the file picker, and on a phone the button that opens its photo picker.
 pub(crate) fn attach_buttons(s: &Pim, t: &Tokens, target: AttachTarget, prefix: &str, compact: bool) -> Vec<El> {
     let size = if compact { TOUCH } else { 28.0 };
     let button = |key: String, icon: LucideIcon, label: &str| {
-        row()
+        let button = row()
             .key(key)
             .size(size, size)
             .radius(size / 2.0)
@@ -149,11 +171,12 @@ pub(crate) fn attach_buttons(s: &Pim, t: &Tokens, target: AttachTarget, prefix: 
             .role("button")
             .label(label.to_string())
             .help(label.to_string())
-            .focusable(true)
-            .fill(t.frame_tile)
-            .border(1.0, t.border)
-            .hover_fill(t.frame_tile_hover)
-            .child(icon_el(icon, 14.5, t.muted_foreground))
+            .focusable(true);
+        if compact {
+            button.press_fill(t.secondary).child(icon_el(icon, 20.0, t.muted_foreground))
+        } else {
+            button.fill(t.frame_tile).border(1.0, t.border).hover_fill(t.frame_tile_hover).child(icon_el(icon, 14.5, t.muted_foreground))
+        }
     };
     let mut buttons = vec![
         button(format!("{prefix}-attach"), LucideIcon::Plus, "Attach files")
@@ -268,19 +291,35 @@ pub(crate) fn pasted_image_thumb(idx: usize, pixels: &rune::Pixels, prefix: &str
 }
 
 /// Model maker icon and Slab Brain thinking-level stepped slider bar, right-aligned beside Send (matching Pim web).
-/// In the compact layout the triggers are icons alone, and the open menu or slider is returned for a row of its own.
+/// In the compact layout the two are the halves of one labelled pill, and the open menu or slider is returned for a row
+/// of its own.
 pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, compact: bool, layer: &mut Vec<El>) -> (El, Option<El>) {
-    let mut group = row().gap(6.0).center_y();
+    let mut group = if compact {
+        row().h(TOUCH).radius(TOUCH / 2.0).center_y().fill(t.frame_tile).min_w(0.0).shrink()
+    } else {
+        row().gap(6.0).center_y()
+    };
     let mut above = None;
     let model = s.effective_model();
-    // A labelled chip on the desktop, a square target on a phone.
+    let choose_model = |s: &mut Pim, id: &str| {
+        if let Some((provider, id)) = id.split_once('|') {
+            s.pending_model = Some(pim_client::model::ModelRef { provider: provider.into(), id: id.into() });
+            s.pending_thinking = None;
+            s.refresh_session_meta();
+        }
+        s.menu = None;
+    };
+    // A bordered chip on the desktop, a borderless half of the pill on a phone.
     let trigger_box = |key: &str| {
-        let chip = row().key(key.to_string()).gap(5.0).radius(8.0).continuous_corners().center_y().focusable(true).border(1.0, t.border);
-        if compact { chip.size(TOUCH, TOUCH).justify_center() } else { chip.h(28.0).px(9.0) }
+        let chip = row().key(key.to_string()).gap(5.0).center_y().focusable(true);
+        if compact {
+            chip.h(TOUCH).px(12.0).radius(TOUCH / 2.0).press_fill(t.secondary)
+        } else {
+            chip.radius(8.0).continuous_corners().border(1.0, t.border).h(28.0).px(9.0)
+        }
     };
 
     if !s.models.is_empty() {
-        let options = s.model_options();
         let current = model.as_ref().map(|m| format!("{}|{}", m.provider, m.id));
         let (prov, mid, title) = model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str(), s.model_title(m))).unwrap_or(("", "", "Model".to_string()));
         let mut trigger = trigger_box("model-trigger")
@@ -288,39 +327,33 @@ pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, compact: bool, la
             .role("button")
             .label(format!("Model: {title}"))
             .help(title.clone())
-            .fill(t.frame_tile)
-            .hover_fill(t.frame_tile_hover)
-            .child(crate::icons::model_logo_el(prov, mid, 13.5, t.foreground))
+            .child(crate::icons::model_logo_el(prov, mid, if compact { 15.0 } else { 13.5 }, t.foreground))
             .on_press(|s: &mut Pim| s.toggle_menu(Menu::Model));
-        if !compact {
-            trigger = trigger.child(text(title).font(font(12.0, 500.0)).color(t.foreground));
-        }
-        if s.menu == Some(Menu::Model) {
-            let popup = Select::options("model", options)
+        trigger = if compact {
+            // The mark already says whose model it is.
+            let short = title.strip_prefix("Claude ").unwrap_or(&title).to_string();
+            trigger.min_w(0.0).shrink().child(text(short).font(font(13.5, 500.0)).color(t.foreground).truncate().shrink())
+        } else {
+            trigger.fill(t.frame_tile).hover_fill(t.frame_tile_hover).child(text(title).font(font(12.0, 500.0)).color(t.foreground))
+        };
+        if s.menu != Some(Menu::Model) {
+            group = group.child(trigger);
+        } else if compact {
+            // The list has a row of its own; its chip stays to close it.
+            above = Some(model_list(s, current.as_deref(), t, choose_model));
+            group = group.child(trigger);
+        } else {
+            // The open menu stands where its chip was.
+            let popup = Select::options("model", s.model_options())
                 .current(current.as_deref())
                 .open(true)
-                .control_size(if compact { ControlSize::Large } else { ControlSize::Small })
+                .control_size(ControlSize::Small)
                 .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Model))
                 .on_close(|s: &mut Pim| s.menu = None)
-                .on_choose(|s: &mut Pim, id: &str, _| {
-                    if let Some((provider, id)) = id.split_once('|') {
-                        s.pending_model = Some(pim_client::model::ModelRef { provider: provider.into(), id: id.into() });
-                        s.pending_thinking = None;
-                        s.refresh_session_meta();
-                    }
-                    s.menu = None;
-                })
+                .on_choose(move |s: &mut Pim, id: &str, _| choose_model(s, id))
                 .build(k, layer)
                 .label("Model");
-            // The open menu stands where its chip was; on a phone it has a row to itself.
-            if compact {
-                above = Some(popup);
-                group = group.child(trigger);
-            } else {
-                group = group.child(popup);
-            }
-        } else {
-            group = group.child(trigger);
+            group = group.child(popup);
         }
     }
 
@@ -330,31 +363,30 @@ pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, compact: bool, la
         let level = s.effective_thinking();
         let lvl_str = level.as_deref().unwrap_or("off");
         if s.menu == Some(Menu::Thinking) {
-            let slider = thinking_slider_bar(&model.thinking_levels, level.as_deref(), compact, t);
             if compact {
-                above = Some(slider);
+                above = Some(thinking_chips(&model.thinking_levels, level.as_deref(), t));
             } else {
-                group = group.child(slider);
+                group = group.child(thinking_slider_bar(&model.thinking_levels, level.as_deref(), t));
             }
         }
-        let lvl_cap = {
-            let mut ch = lvl_str.chars();
-            match ch.next() {
-                Some(c) => format!("{}{}", c.to_uppercase(), ch.as_str()),
-                None => "Off".to_string(),
-            }
-        };
+        let lvl_cap = capitalized(lvl_str);
         let mut trigger = trigger_box("thinking-trigger")
             .role("button")
             .label(format!("Thinking level: {lvl_str}"))
             .help(format!("Thinking: {lvl_str}"))
-            .fill(if s.menu == Some(Menu::Thinking) { t.secondary } else { t.muted })
-            .hover_fill(t.secondary)
-            .child(crate::icons::thinking_brain_el(level.as_deref(), 13.0, t.muted_foreground))
+            .child(crate::icons::thinking_brain_el(level.as_deref(), if compact { 15.0 } else { 13.0 }, t.muted_foreground))
             .on_press(|s: &mut Pim| s.toggle_menu(Menu::Thinking));
-        if !compact {
-            trigger = trigger.child(text(lvl_cap).font(font(12.0, 500.0)).color(t.foreground));
-        }
+        trigger = if compact {
+            if !s.models.is_empty() {
+                group = group.child(el().w(1.0).h(18.0).fill(t.border));
+            }
+            trigger.child(text(lvl_cap).font(font(13.5, 500.0)).color(t.muted_foreground))
+        } else {
+            trigger
+                .fill(if s.menu == Some(Menu::Thinking) { t.secondary } else { t.muted })
+                .hover_fill(t.secondary)
+                .child(text(lvl_cap).font(font(12.0, 500.0)).color(t.foreground))
+        };
         group = group.child(trigger);
     }
 
@@ -362,11 +394,10 @@ pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, compact: bool, la
 }
 
 /// Discrete stepped pill slider bar for thinking level (blue active track, dot ticks, white circular thumb).
-fn thinking_slider_bar(levels: &[String], current: Option<&str>, compact: bool, t: &Tokens) -> El {
+fn thinking_slider_bar(levels: &[String], current: Option<&str>, t: &Tokens) -> El {
     let count = levels.len().max(1);
     let active_idx = current.and_then(|c| levels.iter().position(|l| l.eq_ignore_ascii_case(c))).unwrap_or(0);
-    // Each step is a target of its own, so a phone's are a finger wide.
-    let (seg_w, bar_h): (f32, f32) = if compact { (44.0, TOUCH) } else { (28.0, 22.0) };
+    let (seg_w, bar_h): (f32, f32) = (28.0, 22.0);
     let bar_w = (count as f32 * seg_w).max(84.0);
     let thumb_d = bar_h - 2.0;
     let fill_w = ((active_idx as f32 + 0.5) * seg_w + thumb_d * 0.45).clamp(bar_h, bar_w);
@@ -412,4 +443,69 @@ fn thinking_slider_bar(levels: &[String], current: Option<&str>, compact: bool, 
         .child(el().absolute(thumb_x, (bar_h - thumb_d) * 0.5).size(thumb_d, thumb_d).radius(thumb_d * 0.5).fill(Color::WHITE));
 
     row().center_y().gap(6.0).child(track)
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map(|c| format!("{}{}", c.to_uppercase(), chars.as_str())).unwrap_or_default()
+}
+
+/// The models in the compact card: a row each, the current one ticked.
+fn model_list(s: &Pim, current: Option<&str>, t: &Tokens, choose: impl Fn(&mut Pim, &str) + Copy + 'static) -> El {
+    let mut list = col().key("model-list").w_full().max_h(264.0).scroll(rune::ScrollSpec { stick_bottom: false });
+    for model in &s.models {
+        let id = format!("{}|{}", model.provider, model.id);
+        let name = s.model_providers.label(model).to_string();
+        let selected = current == Some(id.as_str());
+        let mut item = row()
+            .key(format!("model-option-{id}"))
+            .w_full()
+            .h(44.0)
+            .px(8.0)
+            .gap(10.0)
+            .radius(14.0)
+            .continuous_corners()
+            .center_y()
+            .role("menuitem")
+            .label(name.clone())
+            .checked(selected)
+            .focusable(true)
+            .fill(if selected { t.frame_tile } else { Color::TRANSPARENT })
+            .press_fill(t.secondary)
+            .child(text(name).font(font(14.5, 500.0)).color(t.foreground).truncate().shrink().grow(1.0));
+        if selected {
+            item = item.child(icon_el(LucideIcon::Check, 17.0, t.primary));
+        }
+        list = list.child(item.on_press(move |s: &mut Pim| choose(s, &id)));
+    }
+    list
+}
+
+/// The thinking levels in the compact card, named: a phone has no hover to say what a dot stands for.
+fn thinking_chips(levels: &[String], current: Option<&str>, t: &Tokens) -> El {
+    let mut chips = row().key("thinking-levels").w_full().flex_wrap().gap(6.0);
+    for level in levels {
+        let chosen = level.clone();
+        let selected = current.is_some_and(|c| c.eq_ignore_ascii_case(level));
+        chips = chips.child(
+            row()
+                .key(format!("thinking-step-{level}"))
+                .h(TOUCH)
+                .px(14.0)
+                .radius(TOUCH / 2.0)
+                .center()
+                .role("button")
+                .label(format!("Thinking: {level}"))
+                .checked(selected)
+                .focusable(true)
+                .fill(if selected { t.foreground } else { t.frame_tile })
+                .press_brightness(0.95)
+                .child(text(capitalized(level)).font(font(13.5, 500.0)).color(if selected { t.background } else { t.foreground }))
+                .on_press(move |s: &mut Pim| {
+                    s.pending_thinking = Some(chosen.clone());
+                    s.menu = None;
+                }),
+        );
+    }
+    chips
 }

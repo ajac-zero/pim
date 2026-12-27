@@ -68,7 +68,7 @@ fn the_composer_stays_clear_of_the_system_bars_and_above_the_keyboard() {
     h.frames(30);
     let [_, y, _, height] = bounds(&h, "composer");
     assert!(y + height <= 844.0 - 280.0, "the composer ends at {}", y + height);
-    for control in ["composer-attach", "composer-photo", "composer-send", "compact-menu", "hd-canvas", "tb-info"] {
+    for control in ["composer-attach", "composer-photo", "model-trigger", "thinking-trigger", "composer-send", "compact-menu", "compact-new-chat", "tb-info"] {
         let [x, _, w, height] = bounds(&h, control);
         assert!(w >= 40.0 && height >= 40.0 && x >= 0.0 && x + w <= 390.0, "{control}: {x} {w} {height}");
     }
@@ -95,6 +95,38 @@ fn a_phone_offers_nothing_only_a_computer_can_do() {
     h.click("hd-menu");
     assert!(h.has("menu-files") && !h.has("menu-outpost"));
     assert!(!h.rt.state.palette_entries().iter().any(|e| e.label.contains("Outpost") || e.label.contains("New Window")));
+}
+
+#[test]
+fn the_canvas_has_a_header_button_only_while_it_is_open() {
+    let mut h = phone(true);
+    assert!(!h.has("hd-canvas"));
+    h.click("tb-info");
+    h.click("pop-canvas-toggle");
+    assert!(h.rt.state.canvas_open() && !h.has("popover-session-info"));
+    h.click("hd-canvas");
+    assert!(!h.rt.state.canvas_open() && !h.has("hd-canvas"));
+}
+
+#[test]
+fn only_the_latest_reply_shows_its_actions_until_another_message_is_tapped() {
+    let mut h = phone(true);
+    assert!(h.has("retry-msg-4") && h.has("fork-msg-4") && h.has("copy-msg-4"));
+    assert!(!h.has("retry-msg-5") && !h.has("copy-msg-5"));
+    // A tap on the words themselves, which can also be selected.
+    h.click("user-5");
+    assert!(h.has("retry-msg-5") && h.has("copy-msg-5"));
+    h.click("user-5");
+    assert!(!h.has("retry-msg-5") && h.has("retry-msg-4"), "the latest reply keeps its own");
+}
+
+#[test]
+fn a_phone_chooses_the_thinking_level_by_name() {
+    let mut h = phone(true);
+    h.click("thinking-trigger");
+    h.click("thinking-step-medium");
+    assert_eq!(h.rt.state.effective_thinking().as_deref(), Some("medium"));
+    assert!(!h.has("thinking-levels"));
 }
 
 #[test]

@@ -28,12 +28,13 @@ use crate::widgets::*;
 const COMPACT_BELOW: f32 = 720.0;
 
 pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
-    let t = s.tokens();
+    let viewport = cx.window_size();
+    let compact = s.mobile || viewport.0 < COMPACT_BELOW;
+    let t = if compact { s.tokens().phone() } else { s.tokens() };
+    crate::icons::tint_in_srgb(compact);
     let k = t.kit();
     cx.foreground(t.foreground);
     cx.focus_ring(2.0, 2.0, t.ring);
-    let viewport = cx.window_size();
-    let compact = s.mobile || viewport.0 < COMPACT_BELOW;
     // The compact shell keeps clear of the status bar, display cutouts, the navigation bar and the soft keyboard.
     let insets = if compact {
         let (safe, keyboard) = s.preview_insets.unwrap_or_else(|| (cx.safe_area(), cx.keyboard_inset()));
@@ -74,7 +75,8 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
     if let Some(pop) = active_pop {
         pop_host = pop_host.child(pop);
     }
-    let mut root = col().key("app-root").w_full().h_full().fill(t.frame).child(body);
+    let surface = if compact { t.background } else { t.frame };
+    let mut root = col().key("app-root").w_full().h_full().fill(surface).child(body);
     if let Some(drawer) = drawer {
         root = root.child(drawer);
     }

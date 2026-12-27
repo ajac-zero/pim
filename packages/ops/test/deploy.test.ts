@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -91,6 +91,44 @@ describe("the workflows", () => {
 		for (const name of ["web", "web-build"]) expect(ci.jobs[name].steps.find((s: any) => s.uses === "./.github/actions/setup").with.filter).toBe("pim-web...");
 		const text = read(".github/workflows/ci.yml");
 		expect(text).not.toMatch(/uses: pnpm\/action-setup/);
+	});
+});
+
+describe("the web image", () => {
+	const dockerfile = read("deploy/Dockerfile.web");
+
+	it("is published for both architectures from one build on the builder's own, of which only the static files reach it", () => {
+		const publish = parse(read(".github/workflows/publish.yml")) as any;
+		expect(publish.jobs.image.steps.find((s: any) => s.uses?.startsWith("docker/build-push-action")).with.platforms).toBe("linux/amd64,linux/arm64");
+		const [, build, runtime] = dockerfile.split(/^FROM /m);
+		// With a default, so Docker's older builder, which sets no BUILDPLATFORM, can still build the file.
+		expect(build).toMatch(/^--platform=\$\{BUILDPLATFORM:-linux\} node:\S+ AS web$/m);
+		// The image itself is each target's: nothing pins it, and nothing but the built app is taken from the builder's stage.
+		expect(runtime).not.toContain("--platform");
+		expect(runtime!.match(/^COPY --from=.*$/gm)).toEqual(["COPY --from=web /app/web/dist /app/dist"]);
+		expect(runtime).toMatch(/^LABEL org\.opencontainers\.image\.version=\$PIM_VERSION org\.opencontainers\.image\.revision=\$PIM_REVISION$/m);
+	});
+
+	it("stops a build that hangs after a few minutes, saying why, and otherwise keeps the build's own result", () => {
+		const command = /^RUN (timeout .*npm run build.*)$/m.exec(dockerfile)![1]!;
+		const bin = mkdtempSync(join(tmpdir(), "pim-web-build-"));
+		const run = (npm: string, budget = "5m") => {
+			writeFileSync(join(bin, "npm"), `#!/bin/sh\n${npm}\n`);
+			chmodSync(join(bin, "npm"), 0o755);
+			expect(command).toContain(" 5m npm run build");
+			return spawnSync("sh", ["-c", command.replace(" 5m ", ` ${budget} `)], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8", timeout: 20_000 });
+		};
+		try {
+			expect(run("exit 0")).toMatchObject({ status: 0, stderr: "" });
+			expect(run("exit 3")).toMatchObject({ status: 3, stderr: "" });
+			// The hang is in a child of npm's, as the bundler's is; were it left running, it would hold the pipes open past the test's own limit.
+			const hung = run("sleep 60 & wait", "0.5s");
+			expect(hung.error).toBeUndefined();
+			expect(hung.status).toBe(124);
+			expect(hung.stderr).toContain("the web app's build did not finish within 5 minutes");
+		} finally {
+			rmSync(bin, { recursive: true, force: true });
+		}
 	});
 });
 

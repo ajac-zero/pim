@@ -6,7 +6,10 @@
 #   docker build -f deploy/Dockerfile.web -t registry.example.test/pim-web:2.0.0 .
 #
 # PIM_VERSION and PIM_REVISION are build arguments as for the backend image (the publishing workflow passes them); the build records them in release.json.
-FROM node:26-bookworm-slim AS web
+# The build runs once, on the builder's own architecture, whatever the image is for: what it makes is static files, the same on every architecture, and only those reach the image (never this
+# stage's node_modules, whose native modules are the builder's). Under emulation the bundler may never finish: an arm64 build under QEMU hung while rendering chunks until the publishing
+# job's 90 minutes ran out. BuildKit sets BUILDPLATFORM; Docker's older builder, used where buildx isn't installed, doesn't, and `linux` then means the host's own platform.
+FROM --platform=${BUILDPLATFORM:-linux} node:26-bookworm-slim AS web
 ARG PIM_VERSION=dev
 ARG PIM_REVISION=unknown
 ENV PIM_REVISION=$PIM_REVISION
@@ -38,7 +41,8 @@ COPY web ./web
 # Run through npm, not pnpm: `pnpm run` first checks that node_modules matches every workspace manifest and, when it thinks they differ (the sources were copied after the install),
 # installs the whole workspace again, which fails on the test-only Postgres binaries and is not needed here.
 WORKDIR /app/web
-RUN npm run build
+# The build takes well under a minute. One that hangs is stopped here, after a few minutes and saying why, instead of holding the publishing job until that job's own limit.
+RUN timeout --kill-after=30s 5m npm run build || { status=$?; if [ "$status" = 124 ] || [ "$status" = 137 ]; then echo "error: the web app's build did not finish within 5 minutes and was stopped (137 can also mean it ran out of memory)" >&2; fi; exit "$status"; }
 
 FROM node:26-bookworm-slim
 ARG PIM_VERSION=dev

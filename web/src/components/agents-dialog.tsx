@@ -18,7 +18,8 @@ import { cn } from "~/lib/utils";
  * chosen agent's settings beside it. It shows the agent asked for
  * (`?dialog=agents&agent=<id>`, or `agent=new` to make one), or the open
  * chat's agent, or the default agent. On narrow screens the list and an
- * agent's settings take turns: the list until one is asked for.
+ * agent's settings take turns: the list until one is asked for, and until the
+ * agents it shows have loaded, so loading and its failure are never hidden.
  */
 export function AgentsDialog({
   open,
@@ -49,6 +50,8 @@ export function AgentsDialog({
       replace: true,
     });
   };
+  // The settings narrow screens show in place of the list; making an agent doesn't wait for the others.
+  const page = asked && (making || agent) ? asked : undefined;
   // Opened from the URL, it has no trigger of its own: closing gives the focus back to what had it.
   const opener = useRef<HTMLElement | null>(null);
   // Where the list and the settings take turns, the focus follows: to Back, which wider screens hide, and back to the agent left.
@@ -56,8 +59,8 @@ export function AgentsDialog({
   const list = useRef<HTMLElement>(null);
   const left = useRef<string>(undefined);
   useEffect(() => {
-    if (asked) {
-      left.current = asked;
+    if (page) {
+      left.current = page;
       back.current?.focus();
     } else if (left.current) {
       list.current
@@ -67,7 +70,7 @@ export function AgentsDialog({
         ?.focus();
       left.current = undefined;
     }
-  }, [asked]);
+  }, [page]);
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
@@ -89,7 +92,7 @@ export function AgentsDialog({
             aria-label={t("agents")}
             className={cn(
               "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto bg-sidebar p-3 scrollbar-thin sm:w-60 sm:flex-none",
-              asked && "max-sm:hidden",
+              page && "max-sm:hidden",
             )}
           >
             <div className="flex items-center justify-between pt-1 pr-10 pb-3 pl-3 sm:pr-1">
@@ -149,7 +152,7 @@ export function AgentsDialog({
           <div
             className={cn(
               "min-h-0 flex-1 overflow-y-auto px-6 py-6 scrollbar-thin sm:px-8",
-              !asked && "max-sm:hidden",
+              !page && "max-sm:hidden",
             )}
           >
             <Button

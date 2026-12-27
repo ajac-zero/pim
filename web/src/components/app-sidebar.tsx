@@ -190,10 +190,10 @@ export function useNavigationState() {
 }
 
 /**
- * The sidebar on wider screens, focused purely on chats: Pim's mark and the
- * view filters at the top, a fixed chats list filling the middle, and at the
- * bottom your profile menu beside icons that open Agents, Connectors, the
- * Terminal, the Computer and Settings over the page.
+ * The sidebar on wider screens: Pim's mark and the view filters at the top,
+ * Agents by name, a fixed chats list filling the middle, and at the bottom
+ * your profile menu beside icons that open Connectors, the Terminal, the
+ * Computer and Settings over the page.
  */
 export function AppSidebar({
   onToggleCollapse,
@@ -262,7 +262,7 @@ function ManagementNav() {
 }
 
 /**
- * The sidebar's bottom: your profile menu, then an icon for each of Agents,
+ * The sidebar's bottom: your profile menu, then an icon for each of
  * Connectors, the Terminal, the Computer and Settings, which open as dialogs
  * over the page.
  */
@@ -277,7 +277,7 @@ function SidebarFooter() {
     guestRequests,
   } = useNavigationState();
   const link = (
-    target: "agents" | "apps" | "terminal" | "computer" | "settings",
+    target: "apps" | "terminal" | "computer" | "settings",
     icon: ReactNode,
     label: string,
   ) => (
@@ -310,7 +310,6 @@ function SidebarFooter() {
           guestRequests={guestRequests}
         />
       )}
-      {link("agents", <Contact className="size-4.5" />, t("agents"))}
       {link("apps", <Blocks className="size-4.5" />, t("connectedApps"))}
       {hasTerminal &&
         link("terminal", <Terminal className="size-4.5" />, t("terminal"))}

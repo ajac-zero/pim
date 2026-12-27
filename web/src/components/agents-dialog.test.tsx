@@ -204,3 +204,24 @@ it("gives the focus back to what opened it", async () => {
   fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
   await waitFor(() => expect(document.activeElement).toBe(opener));
 });
+
+it("shows a phone's deep link to an agent why it didn't load, then the agent on retry", async () => {
+  vi.spyOn(pim, "agents")
+    .mockRejectedValueOnce(new Error("Pim is restarting"))
+    .mockResolvedValue([
+      agent("a", "Ada", "Researcher", true),
+      agent("b", "Bo", "Coach"),
+    ]);
+  setup("/?dialog=agents&agent=b");
+  const alert = await screen.findByRole("alert");
+  // Tailwind's CSS doesn't apply here: the class is what hides a pane on phones.
+  expect(alert.closest(".max-sm\\:hidden")).toBeNull();
+  fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+  const heading = await screen.findByRole("heading", { name: "Bo" });
+  expect(heading.closest(".max-sm\\:hidden")).toBeNull();
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Agents" }),
+    ),
+  );
+});

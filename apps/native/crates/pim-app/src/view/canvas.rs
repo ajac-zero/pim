@@ -151,7 +151,7 @@ pub fn canvas_header_bar(s: &Pim, t: &Tokens, bar_h: f32) -> El {
 }
 
 /// Full-stage Canvas inside the Arc inset card. Chat floats above it as a draggable PiP popup.
-pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _cx: &mut Cx<Pim>) -> El {
+pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, compact: bool, layer: &mut Vec<El>, _cx: &mut Cx<Pim>) -> El {
     let active_file = s.canvas.file.as_ref();
     let full_w = (pane_w - 40.0).max(280.0);
     let prose_w = (pane_w - 48.0).clamp(260.0, 1080.0);
@@ -166,7 +166,7 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _c
     };
 
     let mut root = col().key("canvas").w_full().grow(1.0).min_h(0.0);
-    if s.sidebar_open {
+    if s.sidebar_open || compact {
         let tab_bar = col().w_full().child(canvas_header_bar(s, t, 48.0)).child(hairline_h(t));
         root = root.child(tab_bar);
     }
@@ -269,6 +269,14 @@ fn web_app_host(s: &Pim, file: &OpenFile, t: &Tokens) -> El {
             .child(icon_el(LucideIcon::Monitor, 24.0, t.muted_foreground))
             .child(text(title.to_string()).font(font(15.0, 600.0)).color(t.foreground))
             .child(meta("Interactive web app", t.muted_foreground));
+    }
+    // A phone has no web view here: the app opens in its browser.
+    if let Some(url) = file.web_url.clone().filter(|_| s.mobile) {
+        inner = inner.child(primary("canvas-webapp-browser", "Open in browser", t, true, |_| {}).on_press(move |s: &mut Pim, tx: &mut rune::Tx| {
+            if tx.open_url(&url).is_err() {
+                s.say("Could not open that link");
+            }
+        }));
     }
     let mut host = col().key("canvas-webapp").w_full().grow(1.0).min_h(0.0).radius(11.0).center().child(inner);
     if let Some(content) = web_content(file) {

@@ -42,6 +42,10 @@ fn card(s: &Pim, id: &'static str, status: Option<&VaultHarnessStatus>, t: &Toke
         .child(text(harness_name(id).to_string()).font(font(BODY, 500.0)).color(t.foreground))
         .child(meta(connected.map_or("Not connected", connected_line), t.muted_foreground).key(format!("harness-status-{id}")).truncate().shrink())
         .child(spacer());
+    // On a phone the buttons take a line of their own before they squeeze the status away.
+    if s.mobile {
+        head = head.flex_wrap();
+    }
     match connected {
         Some(h) => {
             if h.has_quota_api() {

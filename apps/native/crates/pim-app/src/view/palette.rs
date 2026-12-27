@@ -10,7 +10,7 @@ use crate::widgets::*;
 
 pub const WIDTH: f32 = 560.0;
 
-pub fn palette(s: &Pim, t: &Tokens) -> Option<El> {
+pub fn palette(s: &Pim, t: &Tokens, window_w: f32, compact: bool, top_inset: f32) -> Option<El> {
     let state = s.palette.as_ref()?;
     let results = s.palette_results();
     let input = text_input(&state.input, font(BODY, 400.0))
@@ -32,7 +32,7 @@ pub fn palette(s: &Pim, t: &Tokens) -> Option<El> {
             row()
                 .key(format!("palette-item-{n}"))
                 .w_full()
-                .h(36.0)
+                .h(if compact { 44.0 } else { 36.0 })
                 .px(10.0)
                 .radius(10.0)
                 .gap(10.0)
@@ -56,7 +56,7 @@ pub fn palette(s: &Pim, t: &Tokens) -> Option<El> {
     }
     let panel = frosted_surface(t, 16.0)
         .key("palette")
-        .w(WIDTH)
+        .w(WIDTH.min(window_w - 24.0))
         .max_w(WIDTH)
         .child(row().w_full().h(52.0).px(16.0).gap(10.0).center_y().child(icon_el(LucideIcon::Search, 16.0, t.muted_foreground)).child(input))
         .child(hairline_h(t))
@@ -70,7 +70,7 @@ pub fn palette(s: &Pim, t: &Tokens) -> Option<El> {
             .w_full()
             .h_full()
             .items_center()
-            .pt(96.0)
+            .pt(if compact { top_inset + 12.0 } else { 96.0 })
             .fill(rune::Color::BLACK.alpha(if t.dark { 0.45 } else { 0.25 }))
             .on_key_preview(|s: &mut Pim, ev, tx| {
                 let handled = match ev.key {

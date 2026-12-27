@@ -418,6 +418,13 @@ pub fn dark(s: &mut Pim) {
     s.prefs.appearance = Appearance::Dark;
 }
 
+/// A phone's screen, for `--size 390x844`: a status bar above, the navigation bar below, and `keyboard` points of
+/// soft keyboard over the bottom.
+fn phone(s: &mut Pim, keyboard: f32) {
+    s.mobile = true;
+    s.preview_insets = Some(([32.0, 0.0, 24.0, 0.0], keyboard));
+}
+
 type Scene = (&'static str, fn(&mut Pim));
 
 pub const SCENES: &[Scene] = &[
@@ -593,6 +600,21 @@ pub const SCENES: &[Scene] = &[
         s.pip.minimized = true;
         s.canvas_tabs = vec!["/workspace/trip.openui".into()];
         s.canvas_active = Some("/workspace/trip.openui".into());
+    }),
+    ("phone-chat", |s| {
+        open_chat(s, false);
+        phone(s, 0.0);
+    }),
+    ("phone-drawer", |s| {
+        open_chat(s, false);
+        phone(s, 0.0);
+        s.drawer_open = true;
+    }),
+    ("phone-keyboard", |s| {
+        open_chat(s, false);
+        phone(s, 280.0);
+        s.composer.replace_text("Can we add a day trip to Sintra?");
+        s.composer.focused = true;
     }),
 ];
 

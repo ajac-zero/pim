@@ -5,7 +5,7 @@
 //! - `Cmd/Ctrl+N` new chat, `Cmd/Ctrl+,` settings
 //! - `R` or `Cmd/Ctrl+Return` enter Reply Mode on the active chat tab
 //! - `Left` / `Right` switch active sibling fork when reading a branched chat
-//! - `Escape` dismiss palette, popover, Reply Mode, or full-bleed Canvas.
+//! - `Escape` (Android's Back) dismiss lightbox, palette, popover, the compact drawer, or full-bleed Canvas.
 
 use rune::{Key, KeyEvent, Tx};
 
@@ -86,6 +86,12 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                     true
                 } else if s.popover.is_some() {
                     s.close_popover();
+                    true
+                } else if s.mobile && s.menu.is_some() {
+                    s.menu = None;
+                    true
+                } else if s.drawer_open {
+                    s.drawer_open = false;
                     true
                 } else if s.canvas_open() {
                     s.close_canvas();

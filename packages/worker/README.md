@@ -13,8 +13,9 @@ an external sidecar.
 ## Pieces
 
 - `src/index.ts` — the Worker entry: the fetch handler plus the Durable Object classes.
-- `src/do/family.ts` and `src/family/store.ts` — `ConversationFamilyDO` and what it keeps beside pi's tables (see
-  "Conversation families").
+- `src/do/family.ts` and `src/family/` — `ConversationFamilyDO`, what it keeps beside pi's tables, its search export and
+  how the Worker hands it chat changes (see "Conversation families").
+- `src/do/user-index.ts`, `src/sink/` and `src/search.ts` — each owner's search index, what feeds it and the search route.
 - `src/fetch.ts` — routing: `/healthz` and `/readyz` before anything else, then the
   ingress secret (`PIM_INGRESS_SECRET`, the header the proxy sets) when one is
   configured. Live (`/live`, `/api/ws`) and Outpost (`/api/computer/connect`,
@@ -80,10 +81,10 @@ an external sidecar.
 
 `ConversationFamilyDO` (binding `FAMILY`, one object per `family:<ownerId>:<partitionId>`) runs one conversation family,
 or an owner's home, entirely in one Durable Object: pi-durable over `SqlitePiStorage` on the object's SQLite, with the
-production agent host. **Nothing routes to it yet**; the Gate, the Live service and the Runners work as described above.
+production agent host. **No chat is routed to it yet**; the Gate, the Live service and the Runners work as described above.
 
 Its methods are for this Worker's own code. Each names the scope (`ownerId`, `partitionId`, `kind`), and the ones a person
-causes also name their session or token, which the object checks again: `create`, `submit`, `interrupt`, `decide`,
+causes also name their session or token, which the object checks again: `create`, `fork`, `submit`, `interrupt`, `decide`,
 `snapshot`, and `status`, `outbox` and `trimOutbox` for operations and downstream consumers. A WebSocket upgrade on
 `/live` or `/api/ws`, forwarded with the person's credential, speaks Live's frames for the family's `chat:` topics.
 
@@ -112,19 +113,41 @@ causes also name their session or token, which the object checks again: `create`
 - It needs compatibility date 2025-05-05 or later, and PostgreSQL to admit commands and to read the agent for each model
   request. An answer already streaming goes on without it.
 
-Before anything routes to these objects:
+### Search over conversation families
 
+With `USER_INDEX` (one `UserIndexDO` per owner) and `SEARCH_QUEUE` bound, each family exports its titles, the person's
+messages and the agent's finished replies to its owner's index (`src/sink/`, `src/family/search.ts`). The export shares
+the family's one alarm with execution and never holds up a chat: what the index has not applied is kept in the family and
+sent again, so a lost queue message or an unreachable index only delays search. The outbox is never trimmed past what
+search has read, and a family whose outbox was trimmed before search existed reads its history from its own tables.
+
+- **Chat changes.** Titles, Done, the agent and deletes are read from the application, versioned by the owner's chat
+  feed. The Worker hands the feed to the families after a request that changed something, and maintenance retries what
+  failed (`src/family/changes.ts`). A deleted chat stops its run and says nothing more.
+- **`GET /api/search?q=&limit=&cursor=`** (`src/search.ts`) checks every hit against the application and the family that
+  stores it, so deleted, renamed or retried-away text is not returned even before the index hears of it. It answers
+  `{ hits, nextCursor, index: { complete, families, behind, unindexedChats, changesPending, degraded } }`: show that the
+  results may be partial when `complete` is false. Chats that no family holds are counted in `unindexedChats`; they are
+  not searched. It answers 503 when the index does not, and 501 without the bindings. The web app does not call it yet.
+- **Erasing an account** has each family delete the pictures only its records name and then its storage, then erases the
+  owner's index, before the PostgreSQL rows that list the families go. Only the Worker can do this: the Node maintenance
+  role leaves an account with families in place. Nothing else collects unreferenced pictures, as before.
+
+### Before chats are routed to these objects
+
+- The public gateway creates, submits and follows chats on the PostgreSQL path only.
 - Delegated tasks' results, triggers, coding wakes, approval timeouts and held retries are still written to PostgreSQL's
   command inbox, which nothing delivers to a family object.
-- The sidebar, `read_chat`, `ui_state`, push notifications and search read PostgreSQL's projections, which hold nothing of
-  these chats until something consumes `outbox`. Until then nothing acknowledges the outbox, and it grows.
-- Account erasure and chat deletion do not reach the object. Erasure finds pictures through PostgreSQL entries only, so it
-  must have each family delete its pictures and storage before it deletes the owner's runtime rows.
-- Fork, retry from a message, queue changes, manual compaction and context reset have no method yet, replies carry no
-  model provenance, and there is no stalled-run watchdog.
+- The sidebar, `read_chat`, `ui_state` and push notifications read PostgreSQL's projections, which hold nothing of these
+  chats.
+- Done, unread and `updated_at` as set on admission, and the guest message limit, are not applied by the object.
+- Retry from a message, queue changes, manual compaction and context reset have no method, replies carry no model
+  provenance, and there is no stalled-run watchdog.
 
 `test/family-workerd.test.ts` runs the class in Miniflare against a real PostgreSQL with stand-ins for the model, the
-external service and sandboxd.
+external service and sandboxd, then again as a deployment's database login with the real index and queue.
+`pnpm --filter @pim/worker bench` compares a turn's latency and writes on the PostgreSQL path and on a family
+(`test/family-bench.test.ts` says how and what it cannot tell).
 
 ## Running
 

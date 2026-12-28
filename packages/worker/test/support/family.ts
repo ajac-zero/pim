@@ -64,6 +64,8 @@ const textOf = (message: { content?: string | { text?: string }[] } | undefined)
 export class StandInModel {
 	/** Every request of a chat's agent, in order; the test answers them. */
 	readonly turns: Turn[] = [];
+	/** When set, it answers each such request itself, as soon as it arrives, instead of the request joining `turns`. */
+	onTurn: ((turn: Turn) => void) | undefined;
 
 	async handle(request: { json(): Promise<unknown> }): Promise<Response> {
 		const body = (await request.json()) as { tools?: unknown[]; messages: { role: string; content?: string | { text?: string }[] }[] };
@@ -72,6 +74,7 @@ export class StandInModel {
 		const turn = new Turn(textOf(body.messages[lastUser]), tool === undefined ? undefined : textOf(tool));
 		// A utility model's side job (a progress line) has no tools and is answered at once.
 		if (!body.tools?.length) turn.finish("ok");
+		else if (this.onTurn) this.onTurn(turn);
 		else this.turns.push(turn);
 		return new Response(turn.stream as never, { headers: { "content-type": "text/event-stream" } });
 	}
@@ -162,6 +165,13 @@ export class PostgresProxy {
 	/** Statements sent: simple queries and executions of prepared ones, transaction control included. */
 	statements = 0;
 	connections = 0;
+	/** Transactions committed, and statements that write rows. */
+	commits = 0;
+	writes = 0;
+	/** How long each runtime commit (the transaction that stores a commit receipt) took, from its BEGIN to PostgreSQL's answer to COMMIT. */
+	runtimeCommitMs: number[] = [];
+	/** Holds everything sent to PostgreSQL back by this long, to stand for a network away from the database. */
+	delayMs = 0;
 	/** While set, a prepared statement that names this table is sent on naming one that does not exist, so PostgreSQL refuses it. */
 	failOn: string | undefined;
 	#down = false;
@@ -198,6 +208,10 @@ export class PostgresProxy {
 		server.setNoDelay(true);
 		let buffer = Buffer.alloc(0);
 		let started = false;
+		/** The transaction open on this connection, and the one whose COMMIT PostgreSQL has yet to answer. */
+		let open: { at: number; runtime: boolean } | undefined;
+		let committing: { at: number; runtime: boolean } | undefined;
+		const forward = (data: Buffer) => void (this.delayMs > 0 ? setTimeout(() => server.writable && server.write(data), this.delayMs) : server.write(data));
 		client.on("data", (chunk) => {
 			buffer = Buffer.concat([buffer, chunk]);
 			const whole: Buffer[] = [];
@@ -212,15 +226,33 @@ export class PostgresProxy {
 				const type = started ? String.fromCharCode(message[0]!) : "";
 				started = true;
 				if (type === "Q" || type === "E") this.statements++;
+				if (type === "Q" || type === "P") {
+					// A simple query is its text; a parse names its statement first.
+					const from = type === "Q" ? 5 : message.indexOf(0, 5) + 1;
+					const text = message.toString("utf8", from, message.indexOf(0, from));
+					if (/^\s*(insert|update|delete)\b/i.test(text) || /^\s*with\b[\s\S]*\)\s*(insert|update|delete)\b/i.test(text)) this.writes++;
+					if (/^\s*begin\b/i.test(text)) open = { at: performance.now(), runtime: false };
+					else if (open && /insert into pim_runtime\.commit_receipts/i.test(text)) open.runtime = true;
+					else if (/^\s*commit\b/i.test(text)) {
+						this.commits++;
+						committing = open;
+						open = undefined;
+					}
+				}
 				// The same length, so the message stays well formed.
 				const at = type === "P" && this.failOn ? message.indexOf(this.failOn) : -1;
 				if (at >= 0) message.write("zz", at);
 				whole.push(message);
 			}
 			// Sent on together, as they arrived, so the proxy adds no stalls of its own.
-			if (whole.length > 0) server.write(Buffer.concat(whole));
+			if (whole.length > 0) forward(Buffer.concat(whole));
 		});
-		server.on("data", (chunk) => client.write(chunk));
+		server.on("data", (chunk) => {
+			// Nothing else is sent on a connection until its COMMIT is answered, so this is the answer.
+			if (committing?.runtime) this.runtimeCommitMs.push(performance.now() - committing.at);
+			committing = undefined;
+			client.write(chunk);
+		});
 		for (const socket of [client, server]) {
 			socket.on("error", () => {});
 			socket.on("close", () => {

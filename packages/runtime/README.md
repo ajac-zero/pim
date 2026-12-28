@@ -13,7 +13,11 @@ built on `Harness.open`, `inspect()`, `resume()`, `resumeTask()`, `observeCommit
 | Module | What it is for |
 |---|---|
 | `storage.ts` | `PgPiStorage`: pi's `Storage` implemented directly on PostgreSQL, one instance per partition and fenced owner. `reconcileAmbiguousCommit` answers whether a batch whose `COMMIT` acknowledgement was lost landed. |
-| `ids.ts` | The owner-wide pi id sequence, leased in blocks (`IdAllocator`). |
+| `sqlite-storage.ts` | `SqlitePiStorage`: the same `Storage` on a Durable Object's embedded SQLite, one database per partition. Nothing hosts it yet. |
+| `sqlite-outbox.ts` | `readSourceOutbox` and `trimSourceOutbox`: what each SQLite commit wrote, as it was then. |
+| `sqlite-db.ts` | `DurableSqliteStorage`, the part of `ctx.storage` the adapter uses; its tables; records too large for one row. |
+| `records.ts` | The storage rules both adapters share: batch checks, paging, document replay. |
+| `ids.ts`, `id-allocator.ts` | The owner-wide pi id sequence in PostgreSQL, and `IdAllocator`, which mints from blocks of any `IdSource`. |
 | `ownership.ts` | `Steward` and `Lease`: epoch fencing, TTL leases, heartbeat, release with a new-work check, hand-off. |
 | `runner.ts` | `Runner` and `ResidentPartition`: claim, host, deliver commands and signals, quiesce, evict, recover, drain. |
 | `quiescence.ts` | Decides from `inspect()` and `pi.live` whether a partition needs a process, and until when it may sleep. |
@@ -116,6 +120,31 @@ activation. A signal is settled when `resumeTask` returns `resumed` or `terminal
 seen to wait and wake (or end). A tool's `beforeTool` hook should read the decision from `PartitionInbox.signalByKey`, so
 it gives the same answer after a restart.
 
+## SQLite in a Durable Object
+
+`SqlitePiStorage.open({ storage: ctx.storage, ownerId, partitionId, kind, ids, media?, enqueue? })` holds one partition in
+one database, and only for the owner, partition and kind that created it. It behaves as `PgPiStorage` does for batches,
+refusals, scans and documents; `sqlite-parity.test.ts` compares the two. It differs where the database does:
+
+- **Ids.** PostgreSQL refuses an id another partition of the owner wrote. One partition's database cannot, so `ids` must be
+  the owner's one central sequence (`pgIdSource`, or a remote call to it).
+- **Fence.** `open` takes the next epoch in the database, and every commit checks it, so an earlier instance writes nothing.
+  There is no lease to expire.
+- **Commit.** Pictures go to the object store and explicit ids to the sequence first; then one `transactionSync` writes the
+  records, the receipt, the source outbox and the caller's `enqueue`. Receipts are handed to pi after `sync()`. If `sync()`
+  fails the commit is `AmbiguousCommit`, and `reconcileSqliteCommit(storage, batchId)` answers after a reopen.
+- **`enqueue(commit, sql)`** is where a caller adds its own rows to the commit's transaction. It must be synchronous.
+  Throwing `StorageRejected` refuses the batch; anything else fails the commit.
+- **Source outbox.** `readSourceOutbox(storage, { after, limit })` returns one `SourceCommit` per Seq with the records as
+  written, each changed document's whole value after that commit and each chat's public id, so a consumer never reads
+  later state. `trimSourceOutbox(storage, through)` drops them once they are durable downstream. A document that changes
+  often is stored whole at every commit until trimmed.
+- **Size.** A Durable Object refuses a row over 8 MB, so larger records are split into parts.
+- **Host.** pi uses `FinalizationRegistry`: the Worker needs compatibility date 2025-05-05 or later.
+
+The media sweeps and account erasure in `@pim/server` find pictures through PostgreSQL entries only, so a host of this
+adapter has to delete its partitions' pictures itself.
+
 ## Running it
 
 `new Runner({ db, harnessOptions, homeRoot, chatAgent, maxResident, admission, ... })`, then `start()`. Built-in command
@@ -131,6 +160,9 @@ binaries (`scripts/ensure-postgres.sh` installs them), or uses `PIM_V2_PG_URL`. 
 ```sh
 pnpm --filter @pim/runtime test
 ```
+
+The `sqlite-*.test.ts` files run `SqlitePiStorage` on `node:sqlite`, against PostgreSQL, under pi's Harness, and in workerd
+(Miniflare).
 
 `conformance.test.ts` runs pi's `registerStorageConformance` (its cases for the pinned version) and the benchmark seeds against
 `PgPiStorage`. The rest cover fencing, split brain, lease expiry mid-stream, early signals and crashes, the deactivation

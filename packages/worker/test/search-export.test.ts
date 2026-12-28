@@ -135,7 +135,12 @@ async function world(limits: Partial<ExportLimits> = {}) {
 		await family.close();
 		familyDb.close();
 	});
-	return { clock, family, familyDb, exporter: family.exporter, faults, queue, published, transport, deliver, tick, run, settle, app, change, chat, search, chatsWith, stub, wipeIndex, sink: () => sink, indexDb: () => indexDb };
+	return {
+		get exporter() {
+			return family.exporter;
+		},
+		clock, family, familyDb, faults, queue, published, transport, deliver, tick, run, settle, app, change, chat, search, chatsWith, stub, wipeIndex, sink: () => sink, indexDb: () => indexDb,
+	};
 }
 
 const logged = (w: { familyDb: NodeSqlite }) => (w.familyDb.sql.exec("SELECT count(*) AS n FROM pim_search_log").toArray()[0] as { n: number }).n;
@@ -469,5 +474,194 @@ describe("search export", () => {
 		expect(w.indexDb().sql.exec("SELECT last_generation AS n FROM sink_family").toArray()).toEqual([{ n: 2 }]);
 		expect(await w.search("goosander")).toHaveLength(1);
 		expect(w.exporter.health()).toMatchObject({ status: "ok", rebuild: null });
+	});
+});
+
+const SECRET = "sk-proj-abcdefghijklmnopqrstuvwx";
+/** A message's words that search must never hold: hidden ones, and what a retry took back. */
+const absent = async (w: Awaited<ReturnType<typeof world>>, words: string[]) => {
+	for (const word of words) {
+		expect(await w.search(word), word).toEqual([]);
+		// Nor in the index itself, whatever the guard would do with it.
+		const held = w.indexDb().sql.exec("SELECT count(*) AS n FROM sink_fts WHERE sink_fts MATCH ?", `"${word}"`).toArray()[0] as { n: number };
+		expect(held.n, word).toBe(0);
+	}
+};
+const entryOf = async (w: Awaited<ReturnType<typeof world>>, chatId: string, text: string) => (await w.family.entries(chatId)).find((entry) => JSON.stringify(entry.model ?? []).includes(text))!.id;
+const sourceHead = (w: { familyDb: NodeSqlite }) => (w.familyDb.sql.exec("SELECT next_seq - 1 AS n FROM pim_rt_partition").toArray()[0] as { n: number }).n;
+
+describe("search export recovery", () => {
+	it("reads a family whose outbox was trimmed before search opened it, holding each chat until the application describes it", async () => {
+		const w = await world({ batchChanges: 2, logBatches: 3 });
+		// Written and trimmed with no exporter, as a family that predates search.
+		await w.family.newChat(A);
+		await w.family.newChat(B);
+		await w.family.say(A, `a lapwing, key ${SECRET}`, fauxAssistantMessage([fauxThinking("dunlin"), fauxText("sanderling"), fauxToolCall("lookup", { q: "knot" })], { stopReason: "toolUse" }), "reply snipe");
+		await w.family.say(A, "[Scheduled task 7] notice godwit", "seen turnstone");
+		await w.family.say(A, "a retracted ouzel", "reply brambling");
+		await w.family.retract(A, await entryOf(w, A, "seen turnstone"));
+		await w.family.say(B, "a gone garganey", "noted");
+		await w.family.fork(A, FORK);
+		await w.family.say(FORK, "forked phalarope", "reply stint");
+		await w.family.subconversation(A, "subagent whimbrel");
+		w.family.trim();
+
+		expect(w.exporter.health()).toMatchObject({ status: "recovering", sourceCursor: 0, lastSeq: 0 });
+		expect(w.exporter.nextDeadline()).not.toBeNull();
+		await w.settle();
+		// Nothing says what these chats are, so none of their text has left the family.
+		expect(w.exporter.health()).toMatchObject({ status: "incomplete", awaitingMetadata: 3, recovery: null, sourceLag: 0 });
+		expect(w.exporter.chatsAwaitingMetadata()).toEqual([A, B, FORK]);
+		expect(w.exporter.chatsAwaitingMetadata(1, A)).toEqual([B]);
+		expect(w.published).toEqual([]);
+
+		w.change(B, { title: "Gone", deleted: true });
+		w.change(A, { title: "Saltings" });
+		expect(w.exporter.health().status).toBe("recovering");
+		w.change(FORK, { title: "Fork" });
+		// With the index away, the reading stops when the log is full.
+		w.faults.down = true;
+		for (let i = 0; i < 4; i++) {
+			await w.tick();
+			await w.deliver();
+		}
+		expect(logged(w)).toBeLessThanOrEqual(3);
+		expect(w.exporter.health().status).toBe("recovering");
+		w.faults.down = false;
+		await w.settle();
+
+		expect(w.exporter.health()).toMatchObject({ status: "ok", awaitingMetadata: 0, logBytes: 0 });
+		for (const word of ["lapwing", "snipe", "turnstone"]) expect(await w.chatsWith(word), word).toEqual([A]);
+		for (const word of ["phalarope", "stint"]) expect(await w.chatsWith(word), word).toEqual([FORK]);
+		expect((await w.search("lapwing"))[0]!.snippet).toContain("[REDACTED]");
+		const hidden = ["dunlin", "sanderling", "knot", "capercaillie", "godwit", "ouzel", "brambling", "garganey", "whimbrel", "abcdefghijklmnopqrstuvwx"];
+		await absent(w, hidden);
+		for (const word of hidden) expect(w.published.join("\n"), word).not.toContain(word);
+	});
+
+	it("resumes after every page, with writes, retries, a delete, a trim and a failure meanwhile, and never reads ok before it is whole", async () => {
+		const w = await world({ batchChanges: 1, recoveryStepsPerTick: 1 });
+		await w.chat(A, "Saltings");
+		await w.chat(B, "Doomed");
+		await w.family.say(A, "one lapwing", "two snipe");
+		await w.family.say(A, "three ouzel", "four brambling");
+		await w.family.say(B, "doomed garganey", "noted");
+		await w.settle();
+		// The exporter never reads these: a retry takes back what is already indexed, and a turn follows.
+		await w.family.retract(A, await entryOf(w, A, "two snipe"));
+		await w.family.say(A, "five siskin", "six twite");
+		w.family.trim();
+
+		/** What search must show once, and only once, the export says it is whole. */
+		const whole = async () => {
+			for (const word of ["lapwing", "snipe", "siskin", "fieldfare", "saltmarsh"]) expect(await w.chatsWith(word), word).toEqual([A]);
+			await absent(w, ["ouzel", "brambling", "twite", "redwing"]);
+			expect(await w.search("garganey")).toEqual([]);
+		};
+		const meanwhile: Record<number, () => unknown> = {
+			4: () => w.change(A, { title: "Saltmarsh" }),
+			// A retry takes back a message the recovery has not read yet: it must never be published.
+			6: async () => {
+				expect(w.exporter.health().recovery).toEqual({ phase: "messages" });
+				expect(w.published.join("\n")).not.toContain("twite");
+				await w.family.retract(A, await entryOf(w, A, "five siskin"));
+			},
+			8: () => w.family.say(A, "seven fieldfare", "eight redwing"),
+			// And one that was published while the recovery ran.
+			10: async () => w.family.retract(A, await entryOf(w, A, "seven fieldfare")),
+			// The host may trim what the exporter has passed, recovery or not.
+			11: () => w.family.trim(w.exporter.sourceCursor()),
+			12: () => w.change(B, { deleted: true }),
+			// The database fails partway through a page's writes: the whole page is taken again.
+			13: () => {
+				const exec = w.familyDb.sql.exec;
+				w.familyDb.sql.exec = (query, ...bindings) => {
+					if (!query.startsWith("INSERT INTO pim_search_log_part")) return exec(query, ...bindings);
+					w.familyDb.sql.exec = exec;
+					throw new Error("the disk did not answer");
+				};
+			},
+		};
+		let steps = 0;
+		let failures = 0;
+		const phases = new Set<string>();
+		for (; steps < 300; steps++) {
+			await meanwhile[steps]?.();
+			await w.tick().catch(() => failures++);
+			await w.deliver();
+			w.family.restartExporter();
+			const health = w.exporter.health();
+			if (health.recovery) phases.add(health.recovery.phase);
+			if (health.status === "ok" && steps > 13) break;
+			expect(health.status, `step ${steps}`).not.toBe("blocked");
+			if (health.status === "ok") await whole();
+		}
+		expect([...phases].sort()).toEqual(["conversations", "messages", "records"]);
+		expect(failures).toBe(1);
+		expect(steps).toBeLessThan(300);
+		await w.settle();
+		while (w.sink().reclaimPending()) w.sink().reclaim();
+		await whole();
+		await absent(w, ["garganey"]);
+		expect(w.exporter.health()).toMatchObject({ status: "ok", logBytes: 0, recovery: null });
+	});
+
+	it.each([
+		["a commit's changes", "DELETE FROM pim_rt_outbox WHERE seq = ?"],
+		["one of a commit's changes", `DELETE FROM pim_rt_outbox WHERE seq = ? AND change LIKE '%"type":"entry"%'`],
+		["a commit's receipt", "DELETE FROM pim_rt_receipts WHERE seq = ?"],
+	])("notices that %s is missing inside the outbox, and reads it from the family", async (_name, lose) => {
+		const w = await world();
+		await w.chat(A, "Estuary");
+		await w.family.say(A, "a dunlin", "reply knot");
+		await w.settle();
+		await w.family.say(A, "a sanderling", "reply godwit");
+		const [{ seq }] = w.familyDb.sql.exec(`SELECT seq FROM pim_rt_outbox WHERE change LIKE '%"type":"entry"%sanderling%'`).toArray() as [{ seq: number }];
+		expect(seq).toBeLessThan(sourceHead(w));
+		w.familyDb.sql.exec(lose, seq);
+
+		w.exporter.capture();
+		expect(w.exporter.health()).toMatchObject({ status: "recovering", sourceLag: 0 });
+		await w.settle();
+		expect(w.exporter.health()).toMatchObject({ status: "ok", recovery: null });
+		for (const word of ["dunlin", "knot", "sanderling", "godwit"]) expect(await w.search(word), word).toHaveLength(1);
+	});
+
+	it.each([
+		["gone", "DELETE FROM pim_rt_entries WHERE id = ?"],
+		["cut short", "UPDATE pim_rt_entries SET record = '@2' WHERE id = ?"],
+	])("stays blocked over a record that is %s, and finishes once it is restored", async (_name, damage) => {
+		const w = await world();
+		await w.family.newChat(A);
+		await w.family.say(A, "a smew", "noted");
+		await w.family.say(A, "a scaup", "noted");
+		const id = await entryOf(w, A, "scaup");
+		const row = w.familyDb.sql.exec("SELECT * FROM pim_rt_entries WHERE id = ?", id).toArray()[0] as Record<string, number | string | null>;
+		w.familyDb.sql.exec(damage, id);
+		w.family.trim();
+		w.change(A, { title: "Sluice" });
+		await w.settle();
+		expect(w.exporter.health()).toMatchObject({ status: "blocked", blocked: { reason: "truth_unreadable", seq: null } });
+		expect(w.exporter.nextDeadline()).toBeNull();
+		expect(w.published.join("\n")).not.toContain("scaup");
+
+		w.familyDb.sql.exec("INSERT OR REPLACE INTO pim_rt_entries (id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?)", row.id!, row.conversation_id!, row.head!, row.commit_seq!, row.record!);
+		w.exporter.release();
+		await w.settle();
+		expect(w.exporter.health()).toMatchObject({ status: "ok", blocked: null });
+		for (const word of ["smew", "scaup"]) expect(await w.search(word), word).toHaveLength(1);
+	});
+
+	it("publishes nothing of a new chat before its metadata, then all of it", async () => {
+		const w = await world();
+		await w.family.newChat(A);
+		await w.family.say(A, "an early wigeon", "reply pintail");
+		await w.settle();
+		expect(w.published).toEqual([]);
+		expect(w.exporter.health()).toMatchObject({ status: "incomplete", awaitingMetadata: 1 });
+		w.change(A, { title: "Pool" });
+		await w.settle();
+		for (const word of ["wigeon", "pintail", "pool"]) expect(await w.chatsWith(word), word).toEqual([A]);
+		expect(w.exporter.health().status).toBe("ok");
 	});
 });

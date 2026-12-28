@@ -6,9 +6,11 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { type FauxResponseStep, fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { createRegistry, type Cursor, defineEntry, defineExtension, defineTool, type EntryId, type EntryRecord, GenerationTask, Harness, hook } from "@earendil-works/pi-durable";
 import type { IdSource } from "@pim/runtime/id-allocator";
 import type { DurableSqliteStorage } from "@pim/runtime/sqlite-db";
+import { trimSourceOutbox } from "@pim/runtime/sqlite-outbox";
 import { SqlitePiStorage } from "@pim/runtime/sqlite-storage";
 import { DIRECT_REPLY } from "@pim/shared/transcript";
 import { Type } from "typebox";
@@ -43,7 +45,9 @@ export async function openFamily(storage: DurableSqliteStorage, options: FamilyO
 	const pi = await SqlitePiStorage.open({ storage, ownerId: options.ownerId, partitionId: options.familyId, kind: "family", ids: options.ids, sourcePolicy: "progress-markers" });
 	const harness = await Harness.open(pi, { models, registry, settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 } } }, ctx);
 	harness.resume();
-	const exporter = FamilySearchExporter.open(storage, { ownerId: options.ownerId, familyId: options.familyId, ...(options.limits ? { limits: options.limits } : {}), ...(options.now ? { now: options.now } : {}) });
+	// Opened when first asked for, so a test can write history that search has never seen.
+	let exporter: FamilySearchExporter | undefined;
+	const open = () => FamilySearchExporter.open(storage, { ownerId: options.ownerId, familyId: options.familyId, ...(options.limits ? { limits: options.limits } : {}), ...(options.now ? { now: options.now } : {}) });
 
 	const conversation = async (chatId: string) => {
 		const row = storage.sql.exec("SELECT id FROM pim_rt_conversations WHERE public_chat_id = ?", chatId).toArray()[0] as { id: number } | undefined;
@@ -56,8 +60,25 @@ export async function openFamily(storage: DurableSqliteStorage, options: FamilyO
 	return {
 		pi,
 		harness,
-		exporter,
+		get exporter() {
+			return (exporter ??= open());
+		},
+		/** As after a restart: the next use opens another over the same database. */
+		restartExporter(): void {
+			exporter = undefined;
+		},
 		entries,
+		/** Trims the source outbox through `through`, by default all of it. */
+		trim(through = Number.MAX_SAFE_INTEGER): void {
+			while (!trimSourceOutbox(storage, through).done);
+		},
+		/** A sub-conversation a task of this chat owns, as pi's own tools make them, saying `text`. */
+		async subconversation(chatId: string, text: string): Promise<void> {
+			const owner = { conversationId: (await conversation(chatId)).id, taskId: await pi.mintId() };
+			const id = await pi.mintId();
+			const entry = { id: await pi.mintId(), conversationId: id, kind: "pi.user", model: [{ role: "user", content: text, timestamp: Date.now() }] };
+			await commitWrites(pi, [{ type: "conversation", value: { id, owner } } as never, { type: "entry", value: entry } as never], ctx);
+		},
 		async newChat(chatId: string): Promise<void> {
 			pi.reservePublicChatId(chatId);
 			await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "faux", modelId: "m" } } }, ctx);

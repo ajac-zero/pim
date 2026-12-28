@@ -8,15 +8,23 @@
  * are written in one transaction, a batch never changes, and it is kept until the index has applied it and every batch
  * before it. The exporter never trims the source outbox: whoever does must keep what is after `sourceCursor()`.
  *
+ * No text of a chat is published until the application has said what the chat is, since only it knows whether the chat was
+ * deleted. When the outbox no longer holds what comes after the cursor (trimmed, or a commit missing or cut short), the
+ * exporter recovers from the family's own tables: it checks that no conversation or entry pi wrote is gone, then goes
+ * through every chat's entries a page at a time, publishing what is not yet published and taking back what a retry left
+ * out. Commits made meanwhile are read from the outbox as usual. Until that ends, and while a chat waits for its
+ * metadata, `health` does not say `ok`.
+ *
  * It holds no timer and reads nothing but this database. The host calls `tick` from the object's alarm, which it shares
  * with execution: `nextDeadline` says when search next has work.
  */
+import type { EntryRecord } from "@earendil-works/pi-durable";
 import { type Change, type FamilyBatch, chatRevision, isId, parseFamilyBatch, parseFamilyId, parseOwnerId, sha256 } from "@pim/live/sink/contract";
 import { type DurableSqliteStorage, partitionRow, rows, type SqlValue } from "@pim/runtime/sqlite-db";
-import { readSourcePage, type SourceChange, type SourceCommit } from "@pim/runtime/sqlite-outbox";
+import type { SourceChange, SourceCommit } from "@pim/runtime/sqlite-outbox";
 import type { UserIndexStub } from "../do/user-index.ts";
-import { type MessageRef, readEntry, visibleMessages } from "./family-truth.ts";
-import { type ChatSource, messageTime, searchChat, searchMessage } from "./mapping.ts";
+import { checkRecords, conversationsAfter, entriesAfter, isInternalConversation, type MessageRef, readCommit, readEntry, TruthUnreadable, visibleMessages } from "./family-truth.ts";
+import { type ChatSource, messageTime, searchChat, searchMessage, type SearchMessage } from "./mapping.ts";
 import type { DeliveryReport, FamilySearchSource, SearchQueueMessage } from "./transport.ts";
 
 /** What the application says of one chat. The host passes only what an authenticated request or its own store says. */
@@ -46,9 +54,12 @@ export type ExportLimits = {
 	readonly maxBackoffMs: number;
 	/** A batch larger than this, as JSON, is published as a reference. A queue message holds 128 KB. */
 	readonly inlineBytes: number;
-	/** Commits read and rebuild calls made in one `tick`. */
+	/** Commits read, recovery pages and rebuild calls made in one `tick`. */
 	readonly commitsPerTick: number;
+	readonly recoveryStepsPerTick: number;
 	readonly rebuildStepsPerTick: number;
+	/** About how many bytes of stored entries one recovery page reads. */
+	readonly recoveryReadBytes: number;
 	/** A rebuild older than this is started again, which lets the index delete what the old one staged. */
 	readonly rebuildLifetimeMs: number;
 };
@@ -63,7 +74,9 @@ export const EXPORT_LIMITS: ExportLimits = {
 	maxBackoffMs: 15 * 60_000,
 	inlineBytes: 96_000,
 	commitsPerTick: 200,
+	recoveryStepsPerTick: 20,
 	rebuildStepsPerTick: 20,
+	recoveryReadBytes: 4 * 1024 * 1024,
 	rebuildLifetimeMs: 30 * 60_000,
 };
 
@@ -83,7 +96,11 @@ export type ExportTransport = {
 };
 
 export type ExportHealth = {
-	readonly status: "ok" | "lagging" | "rebuilding" | "blocked";
+	/**
+	 * `recovering`: messages are still to be read from the family's tables, after the outbox lost history or a chat's
+	 * metadata came later than its messages. `incomplete`: a chat's text waits for the application's metadata.
+	 */
+	readonly status: "ok" | "lagging" | "incomplete" | "recovering" | "rebuilding" | "blocked";
 	/** Commits of the source outbox not yet read. */
 	readonly sourceLag: number;
 	readonly sourceCursor: number;
@@ -92,7 +109,11 @@ export type ExportHealth = {
 	readonly logBytes: number;
 	readonly oldestPendingMs: number;
 	readonly attempts: number;
-	/** `rejected`'s reason and the batch it was for, or why the source cannot be read. Codes only. */
+	/** How far a recovery is: checking records, listing conversations, then reading chats' messages. */
+	readonly recovery: { readonly phase: Recovery["phase"] | "messages" } | null;
+	/** Chats the source has shown that the application has said nothing of (`chatsAwaitingMetadata`). */
+	readonly awaitingMetadata: number;
+	/** `rejected`'s reason and the batch it was for, or `truth_unreadable`. Codes only. */
 	readonly blocked: { readonly reason: string; readonly seq: number | null } | null;
 	readonly rebuild: { readonly phase: Rebuild["phase"]; readonly ageMs: number } | null;
 	readonly lastAckAt: number | null;
@@ -102,6 +123,9 @@ export type ExportHealth = {
 type Rebuild =
 	| { readonly phase: "begin" }
 	| { readonly phase: "chats" | "messages" | "tail"; readonly id: string; readonly snapshotSeq: number; readonly startedAt: number; readonly after: readonly [string, number]; readonly next: number };
+
+/** The pages a recovery has still to take before it reads the chats' messages. */
+type Recovery = { readonly phase: "records" | "conversations"; readonly after: number };
 
 type State = {
 	owner_id: string;
@@ -124,6 +148,9 @@ type State = {
 	rebuild_failures: number;
 	last_ack_at: number | null;
 	last_error: string | null;
+	recovery: string | null;
+	/** Set when the family's own tables cannot be read whole: nothing more is read from them until `release`. */
+	truth_fault: string | null;
 };
 
 type ChatRow = {
@@ -140,6 +167,11 @@ type ChatRow = {
 	updated_at: number | null;
 	emitted: string | null;
 	dirty: number;
+	/** Messages still to be read from the entries: 0 none, 1 what retries left out, 2 the messages. */
+	backfill: number;
+	backfill_after: number;
+	/** The source commit through which they are read; later ones come through the outbox. */
+	backfill_until: number;
 };
 
 const SCHEMA = [
@@ -148,12 +180,16 @@ const SCHEMA = [
 		last_seq INTEGER NOT NULL DEFAULT 0, acked_seq INTEGER NOT NULL DEFAULT 0, sent_through INTEGER NOT NULL DEFAULT 0,
 		attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER, hold_until INTEGER NOT NULL DEFAULT 0, blocked_reason TEXT, blocked_seq INTEGER,
 		lost INTEGER NOT NULL DEFAULT 0, rebuild TEXT, rebuild_hold INTEGER NOT NULL DEFAULT 0, rebuild_failures INTEGER NOT NULL DEFAULT 0,
-		last_ack_at INTEGER, last_error TEXT)`,
+		last_ack_at INTEGER, last_error TEXT, recovery TEXT, truth_fault TEXT)`,
 	`CREATE TABLE IF NOT EXISTS pim_search_chat (
 		chat_id TEXT PRIMARY KEY, conversation_id INTEGER, internal INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
-		agent_id TEXT, title TEXT, archived INTEGER, updated_at INTEGER, emitted TEXT, dirty INTEGER NOT NULL DEFAULT 0)`,
+		agent_id TEXT, title TEXT, archived INTEGER, updated_at INTEGER, emitted TEXT, dirty INTEGER NOT NULL DEFAULT 0,
+		backfill INTEGER NOT NULL DEFAULT 0, backfill_after INTEGER NOT NULL DEFAULT 0, backfill_until INTEGER NOT NULL DEFAULT 0)`,
 	"CREATE INDEX IF NOT EXISTS pim_search_chat_dirty ON pim_search_chat (chat_id) WHERE dirty = 1",
-	// Which messages were exported, by id. Their text is read from pi's entries, which never change.
+	"CREATE INDEX IF NOT EXISTS pim_search_chat_backfill ON pim_search_chat (chat_id) WHERE backfill > 0",
+	"CREATE INDEX IF NOT EXISTS pim_search_chat_awaiting ON pim_search_chat (chat_id) WHERE version = 0 AND internal = 0 AND deleted = 0 AND conversation_id IS NOT NULL",
+	// Which messages were published (`deleted` 0), taken back since (1) or left out before they ever were (2). Their text is
+	// read from pi's entries, which never change.
 	"CREATE TABLE IF NOT EXISTS pim_search_message (chat_id TEXT NOT NULL, message_id INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat_id, message_id)) WITHOUT ROWID",
 	"CREATE TABLE IF NOT EXISTS pim_search_log (seq INTEGER PRIMARY KEY, digest TEXT NOT NULL, bytes INTEGER NOT NULL, created_at INTEGER NOT NULL)",
 	"CREATE TABLE IF NOT EXISTS pim_search_log_part (seq INTEGER NOT NULL, part INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (seq, part)) WITHOUT ROWID",
@@ -161,6 +197,10 @@ const SCHEMA = [
 
 /** UTF-16 units of one part of a batch: at most 1.5 MB of UTF-8, under a Durable Object's row limit. */
 const PART = 500_000;
+/** The chats `pim_search_chat_awaiting` lists. */
+const AWAITING = "version = 0 AND internal = 0 AND deleted = 0 AND conversation_id IS NOT NULL";
+/** Claimed ids checked in one recovery page. */
+const RECORDS_PAGE = 500;
 const utf8 = new TextEncoder();
 const textBytes = (change: Change) => utf8.encode(change.type === "chat.upsert" ? change.title : change.type === "message.upsert" ? change.text : "").length;
 
@@ -206,29 +246,57 @@ export class FamilySearchExporter implements FamilySearchSource {
 
 	/** Reads commits into batches, one transaction each, until the source is read, the log is full or the tick's share is used. */
 	capture(): void {
-		for (let read = 0; read < this.#limits.commitsPerTick; ) {
-			if (!this.#sourceReadable()) return;
-			const page = readSourcePage(this.#db, { after: this.sourceCursor(), limit: Math.min(50, this.#limits.commitsPerTick - read) });
-			for (const commit of page.commits) {
-				if (this.#full()) return;
-				this.#db.transactionSync(() => this.#take(commit));
-				read++;
+		this.#readingTruth(() => {
+			for (let read = 0; read < this.#limits.commitsPerTick; ) {
+				const partition = partitionRow(this.#db);
+				const { cursor, truth_fault } = this.#state();
+				if (partition === undefined || truth_fault !== null) return;
+				const head = partition.next_seq - 1;
+				if (gapAt(cursor, partition)) {
+					this.#recoverThrough(head);
+					continue;
+				}
+				if (cursor >= head || this.#full()) return;
+				const commit = readCommit(this.#db, cursor + 1);
+				// A commit inside the outbox is gone or cut short: what it changed is read from the tables instead.
+				if (commit === undefined) this.#recoverThrough(head);
+				else {
+					this.#db.transactionSync(() => this.#take(commit));
+					read++;
+				}
 			}
-		}
+		});
 	}
 
-	/** Whether there are commits to read and room for what they export. */
-	#sourceReadable(): boolean {
+	/** Whether there are commits to read and room for what they export, or a gap to recover from. */
+	#sourceWaiting(): boolean {
 		const partition = partitionRow(this.#db);
-		const { cursor } = this.#state();
-		return partition !== undefined && partition.next_seq - 1 > cursor && cursor >= partition.trimmed_seq && !this.#full();
+		const { cursor, truth_fault } = this.#state();
+		if (partition === undefined || truth_fault !== null) return false;
+		return gapAt(cursor, partition) || (partition.next_seq - 1 > cursor && !this.#full());
+	}
+
+	/** Gives up reading the outbox through `head`, and starts reading what it held from the family's tables. */
+	#recoverThrough(head: number): void {
+		const recovery: Recovery = { phase: "records", after: 0 };
+		this.#exec("UPDATE pim_search_state SET cursor = ?, recovery = ?", head, JSON.stringify(recovery));
+	}
+
+	/** Records that the tables cannot be read whole, instead of failing every alarm. */
+	#readingTruth(run: () => void): void {
+		try {
+			run();
+		} catch (error) {
+			if (!(error instanceof TruthUnreadable)) throw error;
+			this.#exec("UPDATE pim_search_state SET truth_fault = 'truth_unreadable'");
+		}
 	}
 
 	#take(commit: SourceCommit): void {
 		if (commit.ownerId !== this.ownerId || commit.partitionId !== this.familyId) throw new Error("A commit of another family");
 		const changes: Change[] = [];
 		for (const change of commit.changes) {
-			if (change.type === "conversation") this.#see(change, change.record.owner !== undefined || change.id === 1, changes);
+			if (change.type === "conversation") this.#see(change, changes);
 			else if (change.type === "entry") this.#takeEntry(change, changes);
 		}
 		this.#append(changes);
@@ -236,36 +304,127 @@ export class FamilySearchExporter implements FamilySearchSource {
 	}
 
 	/** The source shows a conversation. What the application already said of its chat can now be told. */
-	#see(at: { publicChatId: string; conversationId: number }, internal: boolean, changes: Change[]): ChatRow {
+	#see(at: { publicChatId: string; conversationId: number }, changes: Change[]): ChatRow {
 		const before = this.#chat(at.publicChatId);
 		if (before !== undefined && before.conversation_id !== null) return before;
 		this.#exec(
 			"INSERT INTO pim_search_chat (chat_id, conversation_id, internal) VALUES (?, ?, ?) ON CONFLICT (chat_id) DO UPDATE SET conversation_id = excluded.conversation_id, internal = excluded.internal",
 			at.publicChatId,
 			at.conversationId,
-			Number(internal),
+			Number(isInternalConversation(this.#db, at.conversationId)),
 		);
 		if (before !== undefined) this.#announce(at.publicChatId, changes);
 		return this.#chat(at.publicChatId)!;
 	}
 
 	#takeEntry(change: Extract<SourceChange, { type: "entry" }>, changes: Change[]): void {
-		const chatId = change.publicChatId;
-		const chat = this.#see(change, change.conversationId === 1, changes);
+		const chat = this.#see(change, changes);
 		if (chat.internal || chat.deleted) return;
 		const entry = change.record;
+		this.#takeBack(chat.chat_id, entry, changes);
+		// Held until the application says what the chat is; its metadata then has these read from the entries.
+		if (chat.version === 0) return;
+		const message = searchMessage(entry);
+		if (message !== undefined) this.#upsert(chat.chat_id, entry, message, changes);
+	}
+
+	/** A retry leaves messages out of the transcript. Only this chat's own are its rows. */
+	#takeBack(chatId: string, entry: EntryRecord, changes: Change[]): void {
 		for (const edit of entry.edits ?? []) {
-			// A retry leaves messages out of the transcript. Only this chat's own are its rows.
 			if (edit.action !== "omit") continue;
 			const target = Number(edit.target);
-			if (!this.#one("SELECT 1 AS found FROM pim_search_message WHERE chat_id = ? AND message_id = ? AND deleted = 0", chatId, target)) continue;
-			this.#exec("UPDATE pim_search_message SET deleted = 1 WHERE chat_id = ? AND message_id = ?", chatId, target);
-			changes.push({ type: "message.delete", chatId, messageId: String(target) });
+			const row = this.#one<{ deleted: number }>("SELECT deleted FROM pim_search_message WHERE chat_id = ? AND message_id = ?", chatId, target);
+			if (row === undefined) this.#exec("INSERT INTO pim_search_message (chat_id, message_id, deleted) VALUES (?, ?, 2)", chatId, target);
+			else if (row.deleted === 0) {
+				this.#exec("UPDATE pim_search_message SET deleted = 1 WHERE chat_id = ? AND message_id = ?", chatId, target);
+				changes.push({ type: "message.delete", chatId, messageId: String(target) });
+			}
 		}
-		const message = searchMessage(entry);
-		if (message === undefined) return;
+	}
+
+	#upsert(chatId: string, entry: EntryRecord, message: SearchMessage, changes: Change[]): void {
 		this.#exec("INSERT OR IGNORE INTO pim_search_message (chat_id, message_id) VALUES (?, ?)", chatId, Number(entry.id));
 		changes.push({ type: "message.upsert", chatId, messageId: String(entry.id), ...message, updatedAt: messageTime(entry) });
+	}
+
+	// ---- recovery from the family's tables ----
+
+	/** Has a chat's messages committed through the cursor read from its entries. */
+	#readAgain(chatId: string): void {
+		this.#exec("UPDATE pim_search_chat SET backfill = 1, backfill_after = 0, backfill_until = (SELECT cursor FROM pim_search_state) WHERE chat_id = ?", chatId);
+	}
+
+	/** Takes bounded pages, each with the progress it made in one transaction, so a stop anywhere loses nothing. */
+	#recover(): void {
+		this.#readingTruth(() => {
+			for (let step = 0; step < this.#limits.recoveryStepsPerTick; step++) {
+				if (this.#state().truth_fault !== null || this.#full()) return;
+				if (!this.#db.transactionSync(() => this.#recoverPage())) return;
+			}
+		});
+	}
+
+	/** Returns false when there is nothing left to read. */
+	#recoverPage(): boolean {
+		const { recovery } = this.#state();
+		if (recovery === null) {
+			const chat = this.#one<ChatRow>("SELECT * FROM pim_search_chat WHERE backfill > 0 ORDER BY chat_id LIMIT 1");
+			if (chat !== undefined) this.#readEntries(chat);
+			return chat !== undefined;
+		}
+		const { phase, after } = JSON.parse(recovery) as Recovery;
+		let next: Recovery | null;
+		if (phase === "records") {
+			const last = checkRecords(this.#db, after, RECORDS_PAGE);
+			next = last === undefined ? { phase: "conversations", after: 0 } : { phase, after: last };
+		} else {
+			const page = conversationsAfter(this.#db, after, this.#limits.batchChanges);
+			const changes: Change[] = [];
+			for (const { id, chatId } of page) {
+				const chat = this.#see({ publicChatId: chatId, conversationId: id }, changes);
+				if (!chat.internal && !chat.deleted && chat.version > 0) this.#readAgain(chatId);
+			}
+			this.#append(changes);
+			next = page.length < this.#limits.batchChanges ? null : { phase, after: page.at(-1)!.id };
+		}
+		this.#exec("UPDATE pim_search_state SET recovery = ?", next === null ? null : JSON.stringify(next));
+		return true;
+	}
+
+	/**
+	 * One page of a chat's entries: first everything retries left out is taken back, then the messages not yet published
+	 * are. Entries never change, so a page read twice comes to the same.
+	 */
+	#readEntries(chat: ChatRow): void {
+		const page = entriesAfter(this.#db, chat.conversation_id!, chat.backfill_after, chat.backfill_until, this.#limits.batchChanges);
+		const changes: Change[] = [];
+		let read = 0;
+		let published = 0;
+		let taken = 0;
+		let after = chat.backfill_after;
+		for (const { id, bytes } of page) {
+			if (taken > 0 && (read + bytes > this.#limits.recoveryReadBytes || published > this.#limits.batchBytes)) break;
+			const entry = readEntry(this.#db, chat.conversation_id!, id)!;
+			read += bytes;
+			if (chat.backfill === 1) this.#takeBack(chat.chat_id, entry, changes);
+			else if (!this.#one("SELECT 1 AS found FROM pim_search_message WHERE chat_id = ? AND message_id = ?", chat.chat_id, id)) {
+				const message = searchMessage(entry);
+				if (message !== undefined) {
+					this.#upsert(chat.chat_id, entry, message, changes);
+					published += utf8.encode(message.text).length;
+				}
+			}
+			after = id;
+			taken++;
+		}
+		this.#append(changes);
+		const done = taken === page.length && page.length < this.#limits.batchChanges;
+		this.#exec("UPDATE pim_search_chat SET backfill = ?, backfill_after = ? WHERE chat_id = ?", done ? (chat.backfill === 1 ? 2 : 0) : chat.backfill, done ? 0 : after, chat.chat_id);
+	}
+
+	/** Chats whose text waits for `acceptChatMetadata`. A chat the application no longer has is answered with `deleted`. */
+	chatsAwaitingMetadata(limit = 100, after = ""): string[] {
+		return this.#all<{ chat_id: string }>(`SELECT chat_id FROM pim_search_chat WHERE ${AWAITING} AND chat_id > ? ORDER BY chat_id LIMIT ?`, after, limit).map((row) => row.chat_id);
 	}
 
 	/** Adds what the index does not yet know of a chat the source has shown. */
@@ -305,7 +464,13 @@ export class FamilySearchExporter implements FamilySearchSource {
 				Number(fields.archived),
 				input.updatedAt,
 			);
-			if (input.deleted) this.#exec("DELETE FROM pim_search_message WHERE chat_id = ?", input.chatId);
+			if (input.deleted) {
+				this.#exec("DELETE FROM pim_search_message WHERE chat_id = ?", input.chatId);
+				this.#exec("UPDATE pim_search_chat SET backfill = 0 WHERE chat_id = ?", input.chatId);
+			} else if ((before?.version ?? 0) === 0 && before !== undefined && before.conversation_id !== null && !before.internal) {
+				// What was committed of it until now was held back.
+				this.#readAgain(input.chatId);
+			}
 			if (!changed) return { status: "unchanged" };
 			// A delete is small and goes at once. Other changes wait for room, and only the latest of them is sent.
 			if (input.deleted || !this.#full()) {
@@ -480,6 +645,7 @@ export class FamilySearchExporter implements FamilySearchSource {
 		this.#ticking ??= (async () => {
 			this.capture();
 			this.#announceWaiting();
+			this.#recover();
 			await this.#rebuildStep(transport.index);
 			await this.#publish(transport.send);
 			return this.nextDeadline();
@@ -497,8 +663,9 @@ export class FamilySearchExporter implements FamilySearchSource {
 		const state = this.#state();
 		const now = this.#now();
 		const times: number[] = [];
-		if (this.#sourceReadable() || (!this.#full() && this.#one("SELECT 1 AS found FROM pim_search_chat WHERE dirty = 1 LIMIT 1"))) times.push(now);
-		if (state.rebuild !== null || state.lost) times.push(Math.max(now, state.rebuild_hold));
+		if (this.#sourceWaiting() || (!this.#full() && this.#one("SELECT 1 AS found FROM pim_search_chat WHERE dirty = 1 LIMIT 1"))) times.push(now);
+		if (state.truth_fault === null && !this.#full() && (state.recovery !== null || this.#backfilling())) times.push(now);
+		if (state.truth_fault === null && (state.rebuild !== null || state.lost)) times.push(Math.max(now, state.rebuild_hold));
 		const top = this.#top(state);
 		if (!state.lost && top > state.acked_seq) {
 			const waiting = Math.max(state.sent_through, state.acked_seq) >= top;
@@ -507,17 +674,24 @@ export class FamilySearchExporter implements FamilySearchSource {
 		return times.length === 0 ? null : Math.ceil(Math.min(...times));
 	}
 
+	#backfilling(): boolean {
+		return this.#one("SELECT 1 AS found FROM pim_search_chat WHERE backfill > 0 LIMIT 1") !== undefined;
+	}
+
 	health(): ExportHealth {
 		const state = this.#state();
 		const partition = partitionRow(this.#db);
 		const head = (partition?.next_seq ?? 1) - 1;
 		const log = this.#one<{ bytes: number; oldest: number | null }>("SELECT ifnull(sum(bytes), 0) AS bytes, min(CASE WHEN seq > ? THEN created_at END) AS oldest FROM pim_search_log", state.acked_seq)!;
 		const rebuild = parseRebuild(state.rebuild);
-		const trimmed = partition !== undefined && state.cursor < partition.trimmed_seq;
-		const blocked = state.blocked_reason !== null ? { reason: state.blocked_reason, seq: state.blocked_seq } : trimmed ? { reason: "source_trimmed", seq: null } : null;
+		const reason = state.truth_fault ?? state.blocked_reason;
+		const blocked = reason === null ? null : { reason, seq: state.truth_fault === null ? state.blocked_seq : null };
+		const recovery = state.recovery !== null ? { phase: (JSON.parse(state.recovery) as Recovery).phase } : this.#backfilling() ? { phase: "messages" as const } : null;
+		const gap = partition !== undefined && gapAt(state.cursor, partition);
+		const awaiting = this.#one<{ n: number }>(`SELECT count(*) AS n FROM pim_search_chat WHERE ${AWAITING}`)!.n;
 		const behind = state.acked_seq < state.last_seq || state.cursor < head;
 		return {
-			status: blocked ? "blocked" : rebuild || state.lost ? "rebuilding" : behind ? "lagging" : "ok",
+			status: blocked ? "blocked" : rebuild || state.lost ? "rebuilding" : recovery || gap ? "recovering" : awaiting > 0 ? "incomplete" : behind ? "lagging" : "ok",
 			sourceLag: head - state.cursor,
 			sourceCursor: state.cursor,
 			lastSeq: state.last_seq,
@@ -525,6 +699,8 @@ export class FamilySearchExporter implements FamilySearchSource {
 			logBytes: log.bytes,
 			oldestPendingMs: log.oldest === null ? 0 : this.#now() - log.oldest,
 			attempts: state.attempts,
+			recovery,
+			awaitingMetadata: awaiting,
 			blocked,
 			rebuild: rebuild === null ? null : { phase: rebuild.phase, ageMs: rebuild.phase === "begin" ? 0 : this.#now() - rebuild.startedAt },
 			lastAckAt: state.last_ack_at,
@@ -532,9 +708,9 @@ export class FamilySearchExporter implements FamilySearchSource {
 		};
 	}
 
-	/** Sends a rejected batch again, after what rejected it has been fixed. No batch is ever skipped. */
+	/** Tries again, after what rejected a batch or made the tables unreadable has been fixed. Nothing is ever skipped. */
 	release(): void {
-		this.#exec("UPDATE pim_search_state SET blocked_reason = NULL, blocked_seq = NULL, sent_through = acked_seq, attempts = 0, hold_until = 0");
+		this.#exec("UPDATE pim_search_state SET blocked_reason = NULL, blocked_seq = NULL, truth_fault = NULL, sent_through = acked_seq, attempts = 0, hold_until = 0");
 	}
 
 	// ---- rebuild ----
@@ -546,7 +722,7 @@ export class FamilySearchExporter implements FamilySearchSource {
 
 	async #rebuildStep(index: ExportTransport["index"]): Promise<void> {
 		if (this.#state().lost) this.#exec(`UPDATE pim_search_state SET rebuild = ifnull(rebuild, '{"phase":"begin"}')`);
-		if (this.#now() < this.#state().rebuild_hold) return;
+		if (this.#now() < this.#state().rebuild_hold || this.#state().truth_fault !== null) return;
 		try {
 			for (let step = 0; step < this.#limits.rebuildStepsPerTick; step++) {
 				let rebuild = parseRebuild(this.#state().rebuild);
@@ -558,7 +734,8 @@ export class FamilySearchExporter implements FamilySearchSource {
 				if (refused === "unknown_rebuild") this.#saveRebuild({ phase: "begin" });
 				else return await this.#giveUp(index, refused);
 			}
-		} catch {
+		} catch (error) {
+			if (error instanceof TruthUnreadable) return this.#exec("UPDATE pim_search_state SET truth_fault = 'truth_unreadable'");
 			const failures = this.#state().rebuild_failures + 1;
 			this.#exec("UPDATE pim_search_state SET rebuild_failures = ?, rebuild_hold = ?, last_error = 'rebuild_unreachable'", failures, this.#now() + this.#backoff(failures));
 		}
@@ -627,7 +804,7 @@ export class FamilySearchExporter implements FamilySearchSource {
 				? this.#all<ChatRow & { message_id?: number }>("SELECT * FROM pim_search_chat WHERE chat_id > ? AND conversation_id IS NOT NULL AND internal = 0 AND version > 0 ORDER BY chat_id LIMIT ?", after[0], limit)
 				: this.#all<ChatRow & { message_id?: number; message_deleted?: number }>(
 						`SELECT m.chat_id, m.message_id, m.deleted AS message_deleted, c.conversation_id FROM pim_search_message m JOIN pim_search_chat c ON c.chat_id = m.chat_id
-						 WHERE (m.chat_id, m.message_id) > (?, ?) AND c.internal = 0 AND c.deleted = 0 ORDER BY m.chat_id, m.message_id LIMIT ?`,
+						 WHERE (m.chat_id, m.message_id) > (?, ?) AND m.deleted < 2 AND c.internal = 0 AND c.deleted = 0 ORDER BY m.chat_id, m.message_id LIMIT ?`,
 						after[0],
 						after[1],
 						limit,
@@ -685,6 +862,9 @@ export class FamilySearchExporter implements FamilySearchSource {
 		this.#db.sql.exec(query, ...bindings).toArray();
 	}
 }
+
+/** The outbox no longer holds what comes after the cursor. */
+const gapAt = (cursor: number, partition: { trimmed_seq: number }): boolean => cursor < partition.trimmed_seq;
 
 const parseRebuild = (value: string | null): Rebuild | null => (value === null ? null : (JSON.parse(value) as Rebuild));
 

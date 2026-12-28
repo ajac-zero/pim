@@ -50,6 +50,8 @@ export type Command =
 	| { readonly do: "fork"; readonly chatId: string; readonly from: string }
 	| { readonly do: "retract"; readonly chatId: string; readonly after: string }
 	| { readonly do: "rebuild" }
+	| { readonly do: "forgetSearch" }
+	| { readonly do: "awaiting" }
 	| { readonly do: "health" };
 
 const familyName = (ownerId: string, familyId: string) => `family:${ownerId}:${familyId}`;
@@ -92,7 +94,7 @@ export class FamilyDO extends DurableObject<Env> {
 				},
 				seed: async (max) => void this.#sql("UPDATE test_ids SET high = max(high, ?)", max),
 			},
-			limits: { ackTimeoutMs: 300, maxBackoffMs: 1_000, batchChanges: 4, inlineBytes: 2_000 },
+			limits: { ackTimeoutMs: 300, maxBackoffMs: 1_000, batchChanges: 4, inlineBytes: 2_000, recoveryStepsPerTick: 1 },
 		});
 		return this.#opened;
 	}
@@ -133,6 +135,12 @@ export class FamilyDO extends DurableObject<Env> {
 			}
 			case "rebuild":
 				return family.exporter.requestRebuild();
+			case "forgetSearch":
+				// As a family that predates search: no exporter tables, and an outbox trimmed by others.
+				for (const table of ["state", "chat", "message", "log", "log_part"]) this.#sql(`DROP TABLE IF EXISTS pim_search_${table}`);
+				return family.trim();
+			case "awaiting":
+				return family.exporter.chatsAwaitingMetadata();
 			case "health":
 				return family.exporter.health();
 		}

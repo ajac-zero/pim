@@ -14,6 +14,9 @@ import type { Call, Command } from "./support/search-export-entry.ts";
 const packageRoot = resolve(import.meta.dirname, "..");
 const FAMILY = "0f0f0f0f-0000-4000-8000-000000000001";
 const OTHER_FAMILY = "0f0f0f0f-0000-4000-8000-000000000002";
+const OLD_FAMILY = "0f0f0f0f-0000-4000-8000-000000000003";
+const C = "dddddddd-0000-4000-8000-000000000004";
+const D = "eeeeeeee-0000-4000-8000-000000000005";
 const A = "aaaaaaaa-0000-4000-8000-000000000001";
 const FORK = "cccccccc-0000-4000-8000-000000000003";
 const B = "bbbbbbbb-0000-4000-8000-000000000002";
@@ -76,7 +79,7 @@ const settled = (familyId = FAMILY) =>
 		},
 		{ timeout: 30_000, interval: 100 },
 	);
-const search = async (query: string, ownerId = "o_ana") => (await call({ call: "search", ownerId, familyId: FAMILY, query, app })).hits as { chatId: string; role?: string; title: string; snippet?: string }[];
+const search = async (query: string, ownerId = "o_ana", familyId = FAMILY) => (await call({ call: "search", ownerId, familyId, query, app })).hits as { chatId: string; role?: string; title: string; snippet?: string }[];
 const chatsWith = async (query: string) => (await search(query)).map((hit) => hit.chatId).sort();
 
 describe("the search export in workerd", () => {
@@ -126,6 +129,39 @@ describe("the search export in workerd", () => {
 		await settled();
 		expect(await chatsWith("ruff")).toEqual([A]);
 		expect(await chatsWith("stint")).toEqual([A]);
+	});
+
+	it("recovers a family trimmed before search opened it, across restarts, and publishes nothing before its metadata", { timeout: 90_000 }, async () => {
+		const now = async (command: Command) => (await call({ call: "now", ownerId: "o_ana", familyId: OLD_FAMILY, command })).result;
+		await now({ do: "newChat", chatId: C });
+		await now({ do: "newChat", chatId: D });
+		for (const word of ["shoveler", "garganey", "pochard"]) await now({ do: "say", chatId: C, text: `an old ${word}`, replies: [{ tool: `toolarg-${word}` }, `seen ${word}`] });
+		await now({ do: "say", chatId: C, text: "a retracted ouzel", replies: ["reply brambling"] });
+		await now({ do: "retract", chatId: C, after: "seen pochard" });
+		await now({ do: "say", chatId: D, text: "a deleted corncrake", replies: ["noted"] });
+		await now({ do: "forgetSearch" });
+		await mf.dispose();
+		mf = await start();
+
+		await vi.waitFor(async () => expect(await health(OLD_FAMILY)).toMatchObject({ status: "incomplete", awaitingMetadata: 2 }), { timeout: 30_000, interval: 100 });
+		expect(await now({ do: "awaiting" })).toEqual([C, D]);
+		// Counted since the restart: nothing left the family.
+		expect((await call({ call: "counts" })).published).toBe(0);
+		const describe = (chatId: string, deleted: boolean) => {
+			if (!deleted) app[chatId] = { agentId: null, title: "Old notes", archived: false };
+			return call({ call: "accept", ownerId: "o_ana", familyId: OLD_FAMILY, metadata: { ownerId: "o_ana", chatId, version: 1, deleted, agentId: null, title: "Old notes", archived: false, updatedAt: 1 } });
+		};
+		await describe(D, true);
+		await describe(C, false);
+		// Stopped with the chat's entries still to read.
+		await mf.dispose();
+		mf = await start();
+		await settled(OLD_FAMILY);
+
+		// The person's message and the reply, each shown only as this family's storage holds it now.
+		const found = async (word: string) => (await search(word, "o_ana", OLD_FAMILY)).map((hit) => hit.chatId);
+		for (const word of ["shoveler", "garganey", "pochard"]) expect(await found(word), word).toEqual([C, C]);
+		for (const word of ["toolarg-shoveler", "ouzel", "brambling", "corncrake", "capercaillie"]) expect(await found(word), word).toEqual([]);
 	});
 
 	it("rebuilds from the family and keeps a deleted chat deleted", { timeout: 90_000 }, async () => {

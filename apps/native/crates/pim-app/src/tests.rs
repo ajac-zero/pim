@@ -22,6 +22,7 @@ mod attach;
 mod codemode;
 mod coding;
 mod context;
+mod done;
 mod followup;
 mod history;
 mod mcp;
@@ -43,13 +44,30 @@ struct Fake {
     overrides: Mutex<Vec<(&'static str, String, u16, Value)>>,
     /// Paths answered with raw bytes (a picture), newest first.
     bytes: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Another address this Pim is reached by, as when a test serves its Live socket.
+    alias: Mutex<Option<String>>,
     /// Requests for paths with this prefix wait until it is cleared.
     held: (Mutex<Option<String>>, Condvar),
+    /// The next request for a path with this prefix is answered as things stand when asked, and sent only once told to.
+    stalled: Mutex<Option<(String, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl Fake {
     fn new() -> Arc<Fake> {
-        Arc::new(Fake { log: Mutex::default(), overrides: Mutex::default(), bytes: Mutex::default(), held: Default::default() })
+        Arc::new(Fake {
+            log: Mutex::default(),
+            overrides: Mutex::default(),
+            bytes: Mutex::default(),
+            alias: Mutex::default(),
+            held: Default::default(),
+            stalled: Mutex::default(),
+        })
+    }
+
+    fn stall_next(&self, prefix: &str) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel();
+        *self.stalled.lock().unwrap() = Some((prefix.to_string(), released));
+        release
     }
 
     fn answer(&self, method: &'static str, prefix: &str, status: u16, body: Value) {
@@ -85,7 +103,25 @@ impl Fake {
 
 impl Transport for Fake {
     fn execute(&self, request: &HttpRequest) -> pim_client::Result<HttpResponse> {
+        let mut request = request.clone();
+        if let Some(alias) = &*self.alias.lock().unwrap() {
+            request.url = request.url.replacen(alias.as_str(), SERVER, 1);
+        }
         self.log.lock().unwrap().push(request.clone());
+        let stalled = {
+            let mut stalled = self.stalled.lock().unwrap();
+            if stalled.as_ref().is_some_and(|(prefix, _)| request.url.replace(SERVER, "").starts_with(prefix.as_str())) { stalled.take() } else { None }
+        };
+        let answer = self.answer_to(&request);
+        if let Some((_, released)) = stalled {
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        }
+        answer
+    }
+}
+
+impl Fake {
+    fn answer_to(&self, request: &HttpRequest) -> pim_client::Result<HttpResponse> {
         let is_pim = request.url.starts_with(SERVER);
         let path = request.url.replace(SERVER, "");
         let method = request.method.as_str();

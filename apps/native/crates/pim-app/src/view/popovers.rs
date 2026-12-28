@@ -492,7 +492,6 @@ fn chat_menu_popover(s: &Pim, t: &Tokens) -> El {
             .child(icon_el(icon, 19.0, t.muted_foreground))
             .child(text(label.to_string()).font(font(15.0, 500.0)).color(t.foreground))
     };
-    let done = session.is_some_and(|c| c.done);
     let pinned = s.is_chat_pinned(&chat_id);
     let canvas = s.canvas_open();
     let (pin_id, copy_id) = (chat_id.clone(), chat_id);
@@ -507,12 +506,13 @@ fn chat_menu_popover(s: &Pim, t: &Tokens) -> El {
             s.toggle_pin_chat(&pin_id);
             s.close_popover();
         }))
-        .child(item("done-toggle", if done { LucideIcon::RotateCcw } else { LucideIcon::Check }, if done { "Reopen chat" } else { "Mark done" }).on_press(
-            |s: &mut Pim| {
+        .children(session.map(|c| {
+            let (icon, label) = if c.done { (LucideIcon::RotateCcw, "Reopen chat") } else { (LucideIcon::Check, "Mark done") };
+            item("done-toggle", icon, label).on_press(|s: &mut Pim| {
                 s.toggle_done();
                 s.close_popover();
-            },
-        ))
+            })
+        }))
         .child(item("pop-compact-chat", LucideIcon::FoldVertical, "Compact chat").on_press(|s: &mut Pim| {
             s.close_popover();
             s.compact_at("");
@@ -535,7 +535,6 @@ fn session_info_popover(s: &Pim, t: &Tokens) -> El {
         let thinking = s.effective_thinking().map(|l| format!(" · {l}")).unwrap_or_default();
         let total_cost =
             s.session_cost.as_ref().map(|c| c.total).filter(|c| *c > 0.0).or_else(|| s.active_tree().map(|tr| tr.active_cost_usd()).filter(|c| *c > 0.0));
-        let done = session.is_some_and(|c| c.done);
 
         let copy_id = chat_id.clone();
         body = body
@@ -582,13 +581,13 @@ fn session_info_popover(s: &Pim, t: &Tokens) -> El {
             row()
                 .w_full()
                 .gap(8.0)
-                .child(
-                    pill("done-toggle", if done { "Reopen" } else { "Mark done" }, t, |s| {
+                .children(session.map(|c| {
+                    pill("done-toggle", if c.done { "Reopen" } else { "Mark done" }, t, |s| {
                         s.toggle_done();
                         s.close_popover();
                     })
-                    .h(action_h),
-                )
+                    .h(action_h)
+                }))
                 .child(
                     pill("pop-canvas-toggle", if s.canvas_open() { "Close Canvas" } else { "Open Canvas" }, t, |s| {
                         s.toggle_canvas();

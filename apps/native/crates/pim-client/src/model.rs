@@ -90,6 +90,9 @@ pub struct Session {
     pub compacting: bool,
     /// The chat an agent started this one from, for a task.
     pub started_by: Option<String>,
+    /// Kept over a reread of the list rather than listed by it, so a row Pim sends for the chat replaces it even when
+    /// it is no newer.
+    pub kept: bool,
 }
 
 impl Session {
@@ -116,6 +119,7 @@ impl Session {
             context_model: get("contextModel").and_then(|m| serde_json::from_value(m.clone()).ok()),
             compacting: get("compacting").and_then(Value::as_bool).unwrap_or(false),
             started_by: get("startedBy").and_then(|s| s.get("session")).and_then(Value::as_str).map(str::to_string),
+            kept: false,
         }
     }
 

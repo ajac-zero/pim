@@ -16,7 +16,7 @@ pub fn loaded<T>(data: T) -> Loadable<T> {
 }
 
 /// How long a search waits after the last key before it asks Pim, in seconds.
-const SEARCH_DELAY: f64 = 0.3;
+pub const SEARCH_DELAY: f64 = 0.3;
 
 // ---- the pages' state ----
 
@@ -703,13 +703,14 @@ impl Pim {
         let a = self.memory_tick(now, tx);
         let b = self.files_tick(now, tx);
         let d = self.mcp_tick(now, tx);
+        let e = self.done_tick(now, tx);
         let c = if self.is_view_loading() {
             self.spin_phase = ((now * 1.15) % 1.0) as f32;
             true
         } else {
             false
         };
-        a | b | d
+        a | b | d | e
     }
 
     // ---- menus ----

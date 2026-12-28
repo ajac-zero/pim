@@ -2,7 +2,7 @@
 //! over HTTP, keeps recent chats in a cache and tells the UI what changed. It owns every socket, timer and request,
 //! so the UI thread never waits on the network. All its decisions are made by [`LiveCore`] and the `view` types.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use tungstenite::{Message as WsMessage, WebSocket};
 use crate::api::Client;
 use crate::error::Error;
 use crate::live::*;
-use crate::model::{ChatPage, SidebarPage};
+use crate::model::{ChatPage, Session, SidebarPage};
 use crate::view::*;
 
 /// How many messages the first page of a chat holds, and how many chats the sidebar loads.
@@ -54,6 +54,14 @@ pub enum Event {
     /// The socket itself opened or closed.
     Connection(bool),
     Sidebar(Arc<SidebarState>),
+    /// The sidebar was read again from the start: Done pages read before are gone, and one still on its way is dropped.
+    SidebarReloaded,
+    /// A page asked for with [`Engine::load_done`] was added to the sidebar, told before this; where the next one
+    /// starts, or why it could not be read.
+    DonePage {
+        token: u64,
+        next_after: Result<Option<String>, String>,
+    },
     /// The open chat changed (loaded, streamed to, or its messages were retried away).
     Chat(Arc<ChatView>),
     /// A notification, an approval, a setting, a file: told once, so a UI that missed it reads what it shows again.
@@ -74,14 +82,21 @@ enum Msg {
     Stop,
     Probe,
     Forget(String),
+    Hold(Vec<String>),
     Snapshot { topic: String, ask: u64, reason: SnapshotReason, result: Box<Result<Loaded, Error>> },
-    SidebarOlder(SidebarPage),
+    SidebarOlder { epoch: u64, page: SidebarPage },
+    LoadDone { token: u64, query: String, after: Option<String> },
+    DonePage { token: u64, epoch: u64, result: Box<Result<SidebarPage, Error>> },
     Older { chat: String, before: String, result: Box<Result<ChatPage, Error>> },
     Socket(Box<Result<Ws, Error>>),
 }
 
 enum Loaded {
-    Sidebar(Box<SidebarPage>),
+    /// The first page, and Pim's word on each open chat that is not on it: whether it is Done, or `None` when it is gone.
+    Sidebar {
+        page: Box<SidebarPage>,
+        said: HashMap<String, Option<bool>>,
+    },
     Chat(Box<ChatPage>),
 }
 
@@ -122,6 +137,17 @@ impl Engine {
     /// Loads the page of messages before the first one of the open chat.
     pub fn load_earlier(&self) {
         let _ = self.tx.send(Msg::LoadEarlier);
+    }
+
+    /// Reads a page of the Done chats into the sidebar's list, and answers with [`Event::DonePage`] naming `token`.
+    pub fn load_done(&self, token: u64, query: &str, after: Option<&str>) {
+        let _ = self.tx.send(Msg::LoadDone { token, query: query.to_string(), after: after.map(str::to_string) });
+    }
+
+    /// The chats open in tabs. A list read again keeps the row of each one that is not on its first page, once Pim has
+    /// said it is still there and whether it is Done.
+    pub fn hold(&self, chats: Vec<String>) {
+        let _ = self.tx.send(Msg::Hold(chats));
     }
 
     /// Asks the server for something that is not a topic, such as watching a file. Dropped when the socket is not open.
@@ -170,7 +196,11 @@ struct Inner {
     timers: Vec<(Instant, Timer)>,
     sidebar: SidebarState,
     sidebar_loaded: bool,
+    /// Counts the sidebar's snapshots: a page asked for under an older one may hold what has since changed.
+    epoch: u64,
     chat: Option<ChatView>,
+    /// The chats open in tabs.
+    tabs: Vec<String>,
     /// The chats with a page of older messages on its way: one at a time each.
     paging: HashSet<String>,
     cache: ChatCache,
@@ -203,7 +233,9 @@ impl Inner {
             timers: Vec::new(),
             sidebar: SidebarState::default(),
             sidebar_loaded: false,
+            epoch: 0,
             chat: None,
+            tabs: Vec::new(),
             paging: HashSet::new(),
             cache: ChatCache::new(CHAT_CACHE_SIZE),
             deleted: HashSet::new(),
@@ -372,18 +404,38 @@ impl Inner {
                 self.cache.forget(&id);
                 self.deleted.insert(id);
             }
+            Msg::Hold(chats) => self.tabs = chats,
             Msg::Stop => {
                 let out = self.core.stop();
                 self.perform(out);
                 self.done = true;
             }
             Msg::Snapshot { topic, ask, reason, result } => self.snapshot_arrived(&topic, ask, reason, *result),
-            Msg::SidebarOlder(page) => {
-                if self.sidebar_loaded {
+            Msg::SidebarOlder { epoch, page } => {
+                if epoch == self.epoch {
                     self.sidebar.merge_older(&page, &self.deleted);
                     self.emit(Event::Sidebar(Arc::new(self.sidebar.clone())));
                 }
             }
+            Msg::LoadDone { token, query, after } => {
+                let (client, tx, epoch) = (self.client.clone(), self.tx.clone(), self.epoch);
+                std::thread::spawn(move || {
+                    let result = client.done_page(SIDEBAR_PAGE, &query, after.as_deref());
+                    let _ = tx.send(Msg::DonePage { token, epoch, result: Box::new(result) });
+                });
+            }
+            Msg::DonePage { token, epoch, result } => match *result {
+                Ok(page) => {
+                    // One asked for before the list was read again is dropped: the UI, told of the reload, asks afresh.
+                    if epoch == self.epoch && self.sidebar_loaded {
+                        self.sidebar.merge_rows(&page.sessions, &self.deleted);
+                        self.emit(Event::Sidebar(Arc::new(self.sidebar.clone())));
+                        self.emit(Event::DonePage { token, next_after: Ok(page.next_after) });
+                    }
+                }
+                Err(e) if e.is_unauthorized() => self.failed(e),
+                Err(e) => self.emit(Event::DonePage { token, next_after: Err(e.message()) }),
+            },
             Msg::Older { chat, before, result } => self.older_arrived(&chat, &before, *result),
             Msg::Socket(result) => match *result {
                 Ok(mut socket) => {
@@ -551,27 +603,7 @@ impl Inner {
         std::thread::spawn(move || {
             let result = match topic.strip_prefix("chat:") {
                 Some(id) => client.chat_page(id, CHAT_PAGE, None).map(|page| Loaded::Chat(Box::new(page))),
-                None => client.sidebar_page(SIDEBAR_PAGE, None).map(|page| {
-                    // Older pages load behind the first: following from the first page's cursor replays everything
-                    // after it, so they can only be merged into what is on screen, never move where the subscription starts.
-                    let (client, tx, mut after) = (client.clone(), tx.clone(), page.next_after.clone());
-                    std::thread::spawn(move || {
-                        let mut count = SIDEBAR_PAGE as usize;
-                        while let Some(cursor) = after.take().filter(|_| count < SIDEBAR_MAX) {
-                            match client.sidebar_page(SIDEBAR_PAGE, Some(&cursor)) {
-                                Ok(next) => {
-                                    count += next.sessions.len();
-                                    after = next.next_after.clone();
-                                    if tx.send(Msg::SidebarOlder(next)).is_err() {
-                                        return;
-                                    }
-                                }
-                                Err(_) => return,
-                            }
-                        }
-                    });
-                    Loaded::Sidebar(Box::new(page))
-                }),
+                None => client.sidebar_page(SIDEBAR_PAGE, None).map(|page| Loaded::Sidebar { page: Box::new(page), said: HashMap::new() }),
             };
             let _ = tx.send(Msg::Snapshot { topic, ask, reason, result: Box::new(result) });
         });
@@ -579,14 +611,50 @@ impl Inner {
 
     fn snapshot_arrived(&mut self, topic: &str, ask: u64, reason: SnapshotReason, result: Result<Loaded, Error>) {
         let outcome = match result {
-            Ok(Loaded::Sidebar(page)) => {
+            Ok(Loaded::Sidebar { page, mut said }) => {
+                // A chat open in a tab, or followed, from far back in the list is not on the first page. What was known of
+                // it may have changed while nothing was heard, so Pim is asked before the new list replaces the old.
+                let open: BTreeSet<&str> = self.tabs.iter().map(String::as_str).chain(self.chat.as_ref().map(|c| c.id.as_str())).collect();
+                let held: Vec<Session> =
+                    open.into_iter().filter(|id| page.sessions.iter().all(|r| r.chat_id != *id)).filter_map(|id| self.sidebar.session(id)).cloned().collect();
+                let unasked: Vec<String> = held.iter().filter(|s| !said.contains_key(&s.id)).map(|s| s.id.clone()).collect();
+                if !unasked.is_empty() {
+                    let (client, tx, topic) = (self.client.clone(), self.tx.clone(), topic.to_string());
+                    std::thread::spawn(move || {
+                        let asked = unasked.into_iter().try_for_each(|id| -> Result<(), Error> {
+                            said.insert(id.clone(), client.chat_done(&id)?);
+                            Ok(())
+                        });
+                        // A failure other than a refused token retries the whole snapshot.
+                        let result =
+                            asked.map(|()| Loaded::Sidebar { page, said }).map_err(|e| if e.is_unauthorized() { e } else { Error::Network(e.message()) });
+                        let _ = tx.send(Msg::Snapshot { topic, ask, reason, result: Box::new(result) });
+                    });
+                    return;
+                }
                 self.sidebar = SidebarState::from_page(&page);
                 self.sidebar_loaded = true;
+                self.epoch += 1;
                 self.deleted.clear();
+                for mut row in held {
+                    match said.get(&row.id).copied().flatten() {
+                        Some(done) => {
+                            (row.done, row.busy, row.unread, row.kept) = (done, false, false, true);
+                            self.sidebar.sessions.push(row);
+                        }
+                        None => {
+                            self.cache.forget(&row.id);
+                            self.deleted.insert(row.id);
+                        }
+                    }
+                }
+                self.sidebar.sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+                self.load_sidebar_rest(page.next_after.clone());
                 if let Some(chat) = self.chat.as_mut() {
                     chat.busy = self.sidebar.session(&chat.id).is_some_and(|s| s.busy);
                 }
                 self.emit(Event::Sidebar(Arc::new(self.sidebar.clone())));
+                self.emit(Event::SidebarReloaded);
                 SnapshotResult::Loaded { live_cursor: page.live_cursor }
             }
             Ok(Loaded::Chat(page)) => {
@@ -608,6 +676,27 @@ impl Inner {
         };
         let out = self.core.snapshot_loaded(topic, ask, reason, outcome);
         self.perform(out);
+    }
+
+    /// Reads the pages behind the first. Following from the first page's cursor replays everything after it, so they can
+    /// only be merged into what is on screen, never move where the subscription starts.
+    fn load_sidebar_rest(&self, mut after: Option<String>) {
+        let (client, tx, epoch) = (self.client.clone(), self.tx.clone(), self.epoch);
+        std::thread::spawn(move || {
+            let mut count = SIDEBAR_PAGE as usize;
+            while let Some(cursor) = after.take().filter(|_| count < SIDEBAR_MAX) {
+                match client.sidebar_page(SIDEBAR_PAGE, Some(&cursor)) {
+                    Ok(page) => {
+                        count += page.sessions.len();
+                        after = page.next_after.clone();
+                        if tx.send(Msg::SidebarOlder { epoch, page }).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
     }
 
     fn install_chat(&mut self, mut view: ChatView) {

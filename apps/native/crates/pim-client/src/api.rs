@@ -220,6 +220,29 @@ impl Client {
         self.call(Method::Get, &path, None)
     }
 
+    /// A page of the Done chats, newest first, whose title has `query` in it; `after` as in [`Client::sidebar_page`].
+    /// A Pim from before this filter answers with every chat, so the caller still reads each row's `done`.
+    pub fn done_page(&self, limit: u32, query: &str, after: Option<&str>) -> Result<SidebarPage> {
+        let mut path = format!("/api/snapshot/sidebar?limit={limit}&done=1");
+        if !query.is_empty() {
+            path.push_str(&format!("&q={}", encode(query)));
+        }
+        if let Some(after) = after {
+            path.push_str(&format!("&after={}", encode(after)));
+        }
+        self.call(Method::Get, &path, None)
+    }
+
+    /// Whether a chat is Done, or `None` when it is gone.
+    pub fn chat_done(&self, chat: &str) -> Result<Option<bool>> {
+        match self.call::<Value>(Method::Get, &format!("/api/sessions/{}", encode(chat)), None) {
+            // `archived` is what a Pim from before Done says.
+            Ok(body) => Ok(Some(body.get("done").or_else(|| body.get("archived")).and_then(Value::as_bool).unwrap_or(false))),
+            Err(Error::Status { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// A page of a chat's messages (newest `limit`), with the cursor to follow it live from; `before` loads older ones.
     pub fn chat_page(&self, chat: &str, limit: u32, before: Option<&str>) -> Result<ChatPage> {
         let mut path = format!("/api/snapshot/chat/{}?limit={limit}", encode(chat));

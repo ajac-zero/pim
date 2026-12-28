@@ -21,6 +21,7 @@ use rune::{AppHandle, NativeView, ScrollPos, ScrollSource, TextEdit, Tx};
 
 use crate::agents::AgentsPage;
 use crate::attach::{AttachTarget, Attachment, FilePicker, UploadState};
+use crate::done::DoneView;
 use crate::hub::{CodingPage, FilesUi, MemoryPage, TriggersPage};
 use crate::mcp::McpPage;
 use crate::menubar::MenuBarSink;
@@ -427,6 +428,8 @@ pub struct Pim {
     pub transcript_top: bool,
     /// Max sidebar chat rows rendered per frame (expands via Show more).
     pub sidebar_limit: usize,
+    /// The sidebar's Done view (`done.rs`).
+    pub done_view: DoneView,
     /// A phone or tablet: touch targets, the platform's pickers, and nothing a computer alone can do.
     pub mobile: bool,
     /// The compact layout's sidebar drawer is out.
@@ -565,6 +568,7 @@ impl Pim {
             spin_phase: 0.0,
             transcript_top: false,
             sidebar_limit: 36,
+            done_view: DoneView::default(),
             mobile: cfg!(mobile),
             drawer_open: false,
             preview_insets: None,
@@ -929,6 +933,7 @@ impl Pim {
         self.coding_ui = CodingPage::default();
         self.files_ui = FilesUi::default();
         self.agents_page = AgentsPage::default();
+        self.done_view = DoneView::default();
         self.images = ImageCache::default();
         self.palette = None;
         self.canvas.file = None;
@@ -964,6 +969,9 @@ impl Pim {
                     // Coding notices sent while the socket was down are gone.
                     if reconnected {
                         self.load_coding();
+                        if self.done_view.error.is_some() {
+                            self.load_done();
+                        }
                         // A request made while the connection was down may have failed.
                         self.meta_asked = None;
                     }
@@ -972,6 +980,12 @@ impl Pim {
                     self.alert_new_replies(&s);
                     self.sidebar = s;
                 }
+                Event::SidebarReloaded => {
+                    if self.done_view.open {
+                        self.restart_done();
+                    }
+                }
+                Event::DonePage { token, next_after } => self.done_page_arrived(token, next_after),
                 Event::Chat(c) => {
                     // A page tab leaves the chat followed and held, so what arrives meanwhile is taken in: coming back
                     // asks for nothing again.
@@ -1132,6 +1146,13 @@ impl Pim {
         self.menu = None;
         self.pending_model = None;
         self.pending_thinking = None;
+        if let Some(conn) = &self.conn {
+            let chats = self.tabs.tabs.iter().filter_map(|t| match &t.kind {
+                TabKind::Chat { chat_id } => Some(chat_id.clone()),
+                _ => None,
+            });
+            conn.engine.hold(chats.collect());
+        }
         match self.tabs.active_tab().kind.clone() {
             TabKind::NewTab => {
                 self.chat = None;
@@ -1707,8 +1728,8 @@ impl Pim {
     }
 
     pub fn toggle_done(&mut self) {
-        let Some(id) = self.active_chat_id().map(str::to_string) else { return };
-        let done = self.session(&id).is_some_and(|s| s.done);
+        // A chat the list has no row for is not known to be Done or not, or even to exist still.
+        let Some((id, done)) = self.active_chat_id().and_then(|id| self.session(id)).map(|s| (s.id.clone(), s.done)) else { return };
         self.run(move |c| if done { c.reopen(&id) } else { c.mark_done(&id) }, |_, _, _| {});
     }
 

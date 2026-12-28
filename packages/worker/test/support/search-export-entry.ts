@@ -142,7 +142,8 @@ export class FamilyDO extends DurableObject<Env> {
 			case "awaiting":
 				return family.exporter.chatsAwaitingMetadata();
 			case "health":
-				return family.exporter.health();
+				// With the commands the alarm has yet to run: a family can be healthy before it has done any of them.
+				return { ...family.exporter.health(), queued: this.#sql<{ n: number }>("SELECT count(*) AS n FROM test_commands")[0]!.n };
 		}
 	}
 

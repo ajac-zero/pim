@@ -74,7 +74,7 @@ const settled = (familyId = FAMILY) =>
 	vi.waitFor(
 		async () => {
 			const state = await health(familyId);
-			expect(state).toMatchObject({ status: "ok", logBytes: 0, sourceLag: 0, rebuild: null });
+			expect(state).toMatchObject({ status: "ok", logBytes: 0, sourceLag: 0, rebuild: null, queued: 0 });
 			return state;
 		},
 		{ timeout: 30_000, interval: 100 },

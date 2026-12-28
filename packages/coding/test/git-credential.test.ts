@@ -35,24 +35,33 @@ it.each(["http", "https"])("fetches and pulls through an %s broker and proxy, re
 	let renewals = 0;
 	let expired = false;
 	const requests: string[] = [];
+	const requestLog: string[] = [];
+	const startedAt = Date.now();
 	const handler: RequestListener = async (req, res) => {
 		const requestUrl = new URL(req.url!, "http://broker.test");
 		const requestPath = requestUrl.pathname + requestUrl.search;
 		requests.push(requestPath);
 		const auth = req.headers.authorization;
 		if (expired || (auth !== `Bearer ${token}` && auth !== `Basic ${Buffer.from("pim:" + token).toString("base64")}`)) {
+			requestLog.push(`${Date.now() - startedAt}ms ${req.method} ${requestPath} -> 401 (auth=${auth ? auth.split(" ")[0] : "none"}, renewals=${renewals})`);
+			req.resume();
 			res.writeHead(401, { "www-authenticate": 'Basic realm="Pim git broker"' }).end();
 			return;
 		}
 		if (requestPath === "/demo.git/credential") {
+			req.resume();
 			token = `pimgit_renewed${++renewals}.grant`;
+			requestLog.push(`${Date.now() - startedAt}ms ${req.method} ${requestPath} -> 200 (renewals=${renewals})`);
 			res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token }));
 			return;
 		}
 		if (requestPath.includes("receive-pack")) {
+			requestLog.push(`${Date.now() - startedAt}ms ${req.method} ${requestPath} -> 403`);
+			req.resume();
 			res.writeHead(403).end();
 			return;
 		}
+		requestLog.push(`${Date.now() - startedAt}ms ${req.method} ${requestPath} -> 200`);
 		// Real Git's smart HTTP backend, behind the same credential challenge as the broker.
 		const url = requestUrl;
 		const backend = spawn("git", ["http-backend"], { env: {
@@ -84,7 +93,7 @@ it.each(["http", "https"])("fetches and pulls through an %s broker and proxy, re
 	if (protocol === "https") {
 		const cert = join(root, "cert.pem");
 		const key = join(root, "key.pem");
-		await exec("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=broker.test",
+		await exec("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=broker.test",
 			"-addext", "subjectAltName=DNS:broker.test", "-keyout", key, "-out", cert, "-days", "1"]);
 		tlsServer = createHttpsServer({ key: await readFile(key), cert: await readFile(cert) }, handler);
 		await new Promise<void>(resolve => tlsServer!.listen(0, "127.0.0.1", resolve));
@@ -93,14 +102,26 @@ it.each(["http", "https"])("fetches and pulls through an %s broker and proxy, re
 			expect(req.headers.authorization).toBeUndefined();
 			tunnels.add(socket);
 			const target = connect((tlsServer!.address() as { port: number }).port, "127.0.0.1", () => {
+				if (socket.destroyed) {
+					target.destroy();
+					return;
+				}
 				socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
 				if (head.length) target.write(head);
 				socket.pipe(target);
 				target.pipe(socket);
 			});
 			tunnels.add(target);
-			socket.on("error", () => target.destroy());
-			target.on("error", () => socket.destroy());
+			const closeBoth = () => {
+				tunnels.delete(socket);
+				tunnels.delete(target);
+				if (!socket.destroyed) socket.destroy();
+				if (!target.destroyed) target.destroy();
+			};
+			socket.on("error", closeBoth);
+			target.on("error", closeBoth);
+			socket.on("close", () => { tunnels.delete(socket); });
+			target.on("close", () => { tunnels.delete(target); });
 		});
 	}
 	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -113,20 +134,28 @@ it.each(["http", "https"])("fetches and pulls through an %s broker and proxy, re
 		await writeFile(join(home, "credential.json"), JSON.stringify({ url, token }), { mode: 0o600 });
 		await git(root, "config", "--global", `credential.${url}.useHttpPath`, "true");
 		await git(root, "config", "--global", `credential.${url}.helper`, `!node ${join(home, "helper.mjs")}`);
-		await git(root, "clone", url, "checkout");
+		const runGit = async (cwd: string, ...args: string[]) => {
+			try {
+				return await git(cwd, ...args);
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				throw new Error(`${detail}\n[git-credential diagnostic] protocol=${protocol} renewals=${renewals} elapsed=${Date.now() - startedAt}ms log:\n${requestLog.join("\n")}`);
+			}
+		};
+		await runGit(root, "clone", url, "checkout");
 		const checkout = join(root, "checkout");
 		await git(source, "checkout", "-b", "topic");
 		await writeFile(join(source, "b.txt"), "new branch");
 		await git(source, "add", ".");
 		await git(source, "commit", "-m", "Topic");
 		await git(source, "push", bare, "topic");
-		const fetched = await git(checkout, "fetch", "origin", "topic");
+		const fetched = await runGit(checkout, "fetch", "origin", "topic");
 		expect(fetched.stderr).not.toContain("pimgit_");
 		await git(source, "checkout", "main");
 		await writeFile(join(source, "a.txt"), "second");
 		await git(source, "commit", "-am", "Update");
 		await git(source, "push", bare, "main");
-		await git(checkout, "pull", "--ff-only", "origin", "main");
+		await runGit(checkout, "pull", "--ff-only", "origin", "main");
 		expect(await readFile(join(checkout, "a.txt"), "utf8")).toBe("second");
 		expect(renewals).toBeGreaterThanOrEqual(3);
 		expect(JSON.stringify(env)).not.toContain("pimgit_");

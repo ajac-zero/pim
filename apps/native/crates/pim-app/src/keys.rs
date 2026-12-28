@@ -5,7 +5,8 @@
 //! - `Cmd/Ctrl+N` new chat, `Cmd/Ctrl+,` settings
 //! - `R` or `Cmd/Ctrl+Return` enter Reply Mode on the active chat tab
 //! - `Left` / `Right` switch active sibling fork when reading a branched chat
-//! - `Escape` (Android's Back) dismiss lightbox, palette, popover, the compact drawer, or full-bleed Canvas.
+//! - `Escape` (Android's Back) dismiss lightbox, palette, popover, the compact drawer, full-bleed
+//!   Canvas, or a phone's open agent form.
 
 use rune::{Key, KeyEvent, Tx};
 
@@ -95,6 +96,9 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                     true
                 } else if s.canvas_open() {
                     s.close_canvas();
+                    true
+                } else if s.mobile && s.active_page() == Some(PageKind::Agents) && s.agents_page.edit.is_some() {
+                    s.close_agent_editor();
                     true
                 } else {
                     false

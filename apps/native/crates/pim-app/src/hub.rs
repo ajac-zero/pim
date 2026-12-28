@@ -1,5 +1,5 @@
-//! What the pages beyond chats know and do: approvals, notifications, agents, triggers, memory, coding threads and the
-//! file tools. Views only read this; every request runs off the UI thread through [`Pim::run_with`].
+//! What the pages beyond chats know and do: approvals, notifications, triggers, memory, coding threads and the file
+//! tools (agents are in `agents.rs`). Views only read this; every request runs off the UI thread through [`Pim::run_with`].
 
 use std::collections::HashMap;
 
@@ -19,40 +19,6 @@ pub fn loaded<T>(data: T) -> Loadable<T> {
 const SEARCH_DELAY: f64 = 0.3;
 
 // ---- the pages' state ----
-
-/// The agent being edited, or made.
-pub struct AgentEdit {
-    /// `None` for a new agent.
-    pub id: Option<String>,
-    pub name: TextEdit,
-    pub role: TextEdit,
-    pub instructions: TextEdit,
-    /// `None` follows the default model.
-    pub model: Option<ModelRef>,
-    pub saving: bool,
-    pub error: Option<String>,
-}
-
-impl AgentEdit {
-    pub fn new(agent: Option<&Agent>) -> AgentEdit {
-        let mut instructions = TextEdit::new(agent.map(|a| a.instructions.as_str()).unwrap_or(""));
-        instructions.set_single_line(false);
-        AgentEdit {
-            id: agent.map(|a| a.id.clone()),
-            name: line(agent.map(|a| a.name.as_str()).unwrap_or("")),
-            role: line(agent.map(|a| a.role.as_str()).unwrap_or("")),
-            instructions,
-            model: agent.and_then(|a| a.model.clone()),
-            saving: false,
-            error: None,
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct AgentsPage {
-    pub edit: Option<AgentEdit>,
-}
 
 #[derive(Default)]
 pub struct TriggersPage {
@@ -318,53 +284,6 @@ impl Pim {
         if let Some(chat) = session {
             self.open_chat(&chat);
         }
-    }
-
-    // ---- agents ----
-
-    pub fn edit_agent(&mut self, id: Option<&str>) {
-        let agent = id.and_then(|id| self.agents.iter().find(|a| a.id == id));
-        self.agents_page.edit = Some(AgentEdit::new(agent));
-        self.menu = None;
-    }
-
-    pub fn save_agent(&mut self) {
-        let Some(edit) = self.agents_page.edit.as_mut().filter(|e| !e.saving) else { return };
-        let name = edit.name.text.trim().to_string();
-        if name.is_empty() {
-            edit.error = Some("An agent needs a name.".into());
-            return;
-        }
-        edit.saving = true;
-        edit.error = None;
-        let (id, role, instructions, model) = (edit.id.clone(), edit.role.text.trim().to_string(), edit.instructions.text.clone(), edit.model.clone());
-        let unchanged_model = id.as_ref().and_then(|id| self.agents.iter().find(|a| a.id == *id)).map(|a| a.model == model).unwrap_or(model.is_none());
-        self.run_with(
-            move |c| {
-                let agent = match &id {
-                    Some(id) => c.update_agent(id, &name, &role, &instructions)?,
-                    None => c.create_agent(&name, &role, "", &instructions)?,
-                };
-                if !unchanged_model {
-                    c.set_agent_model(&agent.id, model.as_ref())?;
-                }
-                Ok(agent.id)
-            },
-            |s, _, _| {
-                s.agents_page.edit = None;
-                s.say("Saved");
-                s.refresh_agents_and_models();
-            },
-            |s, e, _| {
-                if e.is_unauthorized() {
-                    return s.fail(e);
-                }
-                if let Some(edit) = s.agents_page.edit.as_mut() {
-                    edit.saving = false;
-                    edit.error = Some(e.message());
-                }
-            },
-        );
     }
 
     // ---- triggers ----

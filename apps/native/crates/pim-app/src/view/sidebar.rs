@@ -34,6 +34,7 @@ pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32, drawer: Option<f32>) -> 
     let favs = favorites_row(s, t, touch);
     let pinned = pinned_chats_section(s, t, touch);
     let new_chat = new_chat_row(t, touch);
+    let agents = agents_row(s, t, touch);
     let chats = chat_list(s, t, touch);
     let footer = sidebar_footer(s, t, touch);
 
@@ -51,7 +52,7 @@ pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32, drawer: Option<f32>) -> 
     }
 
     sb.child(col().w_full().px(10.0).py(4.0).child(hairline_h(t)))
-        .child(col().w_full().px(10.0).py(2.0).child(new_chat))
+        .child(col().w_full().px(10.0).py(2.0).child(new_chat).child(agents))
         .child(chats)
         .child(footer)
 }
@@ -444,6 +445,32 @@ fn new_chat_row(t: &Tokens, touch: bool) -> El {
         })
         .child(text("New Chat".to_string()).font(font(if touch { 15.5 } else { 13.0 }, 500.0)).color(t.foreground))
         .on_press(|s: &mut Pim| s.new_chat(None))
+}
+
+fn agents_row(s: &Pim, t: &Tokens, touch: bool) -> El {
+    let active = s.active_page() == Some(PageKind::Agents);
+    row()
+        .key("sidebar-agents")
+        .w_full()
+        .h(tall(touch, 32.0))
+        .px(8.0)
+        .gap(8.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center_y()
+        .role("button")
+        .label("Agents")
+        .checked(active)
+        .focusable(true)
+        .fill(if active { t.frame_active } else { Color::TRANSPARENT })
+        .hover_fill(if active { t.frame_active } else { t.frame_tile_hover })
+        .child(if touch {
+            row().w(24.0).center().child(icon_el(LucideIcon::Bot, 19.0, t.foreground))
+        } else {
+            icon_el(LucideIcon::Bot, 14.5, t.muted_foreground)
+        })
+        .child(text("Agents".to_string()).font(font(if touch { 15.5 } else { 13.0 }, 500.0)).color(t.foreground))
+        .on_press(|s: &mut Pim| s.open_page(PageKind::Agents))
 }
 
 fn chat_list(s: &Pim, t: &Tokens, touch: bool) -> El {

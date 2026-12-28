@@ -18,8 +18,9 @@ use pim_client::view::{ChatView, SidebarState};
 use pim_client::{Client, Engine, Error, Event};
 use rune::{AppHandle, NativeView, TextEdit, Tx};
 
+use crate::agents::AgentsPage;
 use crate::attach::{AttachTarget, Attachment, FilePicker, UploadState};
-use crate::hub::{AgentsPage, CodingPage, FilesUi, MemoryPage, TriggersPage};
+use crate::hub::{CodingPage, FilesUi, MemoryPage, TriggersPage};
 use crate::menubar::MenuBarSink;
 use crate::vault::VaultUi;
 use pim_client::vault::VaultSummary;
@@ -749,14 +750,8 @@ impl Pim {
         self.run(|c| c.account(), |s, account, _| s.account = Some(account));
     }
 
-    pub fn refresh_agents_and_models(&self) {
-        self.run(
-            |c| c.agents(),
-            |s, agents, _| {
-                s.agents = agents;
-                s.request_agent_icons();
-            },
-        );
+    pub fn refresh_agents_and_models(&mut self) {
+        self.load_agents();
         self.run(
             |c| c.models(),
             |s, models, _| {

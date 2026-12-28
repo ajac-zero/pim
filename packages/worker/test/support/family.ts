@@ -100,6 +100,35 @@ export async function proxySocket(url: string): Promise<Response> {
 	return new Response(null, { status: 101, webSocket: client });
 }
 
+/**
+ * The built Worker with one thing added for the test: the family object can be told to lose the confirmation of its next submission's commit. The write reaches
+ * SQLite and the real `sync()` runs, then `sync()` rejects, so the object cannot know it landed. Workerd itself gives no way to fail a `sync()`.
+ */
+export const LOSSY_ENTRY = `
+import * as built from "./index.js";
+export * from "./index.js";
+export default built.default;
+export class ConversationFamilyDO extends built.ConversationFamilyDO {
+	constructor(ctx, env) {
+		super(ctx, env);
+		const storage = ctx.storage;
+		const sync = storage.sync.bind(storage);
+		storage.sync = async () => {
+			await sync();
+			// Two, because the commit's own confirmation and the announcement of its events both wait on sync.
+			if (this.lose && this.submissions() > this.lose.after && this.lose.left-- > 0) throw new Error("injected: sync failed");
+		};
+	}
+	submissions() {
+		return this.ctx.storage.sql.exec("SELECT count(*) AS n FROM pim_rt_submissions").one().n;
+	}
+	loseNextSubmissionConfirm() {
+		this.lose = { after: this.submissions(), left: 2 };
+		return { ok: true };
+	}
+}
+`;
+
 export class PostgresProxy {
 	/** Statements sent: simple queries and executions of prepared ones, transaction control included. */
 	statements = 0;

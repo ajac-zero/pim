@@ -84,8 +84,7 @@ production agent host. **Nothing routes to it yet**; the Gate, the Live service 
 
 Its methods are for this Worker's own code. Each names the scope (`ownerId`, `partitionId`, `kind`), and the ones a person
 causes also name their session or token, which the object checks again: `create`, `submit`, `interrupt`, `decide`,
-`snapshot`, and `status`, `outbox` and `trimOutbox` (bounded pages, with streamed steps as `progress` markers) for
-operations and downstream consumers. A WebSocket upgrade on
+`snapshot`, and `status`, `outbox` and `trimOutbox` for operations and downstream consumers. A WebSocket upgrade on
 `/live` or `/api/ws`, forwarded with the person's credential, speaks Live's frames for the family's `chat:` topics.
 
 - The application makes the chat first; `create` gives it a runtime conversation and lists it in
@@ -98,6 +97,15 @@ operations and downstream consumers. A WebSocket upgrade on
 - Live events are written in the same transaction as the commit they show, about four times a second while an answer
   streams, and the last 500 of each chat are kept. An older cursor gets `snapshot_required`. A chat's events add a `meta`
   event (`{ busy }`), which the sidebar topic carries for other chats.
+- Streamed steps use `sourcePolicy: "progress-markers"`: a marker copies no text and only says that what is shown is out
+  of date. The object then reads `pi.live` as it is, and drops what it read if a commit landed meanwhile or the chat
+  already shows something as new. Markers are not kept, so after a restart it reads each chat at work again.
+- The source outbox keeps every commit until a consumer acknowledges it with `trimOutbox(scope, through, { limit })`.
+  Read it with `outbox(scope, { after })`, going on while `more`. The call trims one page, and the alarm trims one page a
+  wake until it has trimmed through, so the consumer does not call again. A read from before what was trimmed answers
+  `outbox_trimmed`.
+- If `sync()` fails, the batches' ids are kept, and the next open says of each whether it landed. A message command looks
+  its submission up by request id before it submits anything.
 - It needs compatibility date 2025-05-05 or later, and PostgreSQL to admit commands and to read the agent for each model
   request. An answer already streaming goes on without it.
 
@@ -106,7 +114,7 @@ Before anything routes to these objects:
 - Delegated tasks' results, triggers, coding wakes, approval timeouts and held retries are still written to PostgreSQL's
   command inbox, which nothing delivers to a family object.
 - The sidebar, `read_chat`, `ui_state`, push notifications and search read PostgreSQL's projections, which hold nothing of
-  these chats until something consumes `outbox`. Until then the outbox is not trimmed and grows.
+  these chats until something consumes `outbox`. Until then nothing acknowledges the outbox, and it grows.
 - Account erasure and chat deletion do not reach the object. Erasure finds pictures through PostgreSQL entries only, so it
   must have each family delete its pictures and storage before it deletes the owner's runtime rows.
 - Fork, retry from a message, queue changes, manual compaction and context reset have no method yet, replies carry no

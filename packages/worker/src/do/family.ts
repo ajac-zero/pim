@@ -12,9 +12,9 @@ import { entryMedia } from "@pim/runtime/entry-media";
 import { ExternalOperations } from "@pim/runtime/external";
 import { pgIdSource } from "@pim/runtime/ids";
 import { assessInspection, liveDueTimes } from "@pim/runtime/quiescence";
-import type { DurableSqliteStorage } from "@pim/runtime/sqlite-db";
+import { type DurableSqliteStorage, partitionRow } from "@pim/runtime/sqlite-db";
 import { readSourcePage, type SourceCommit, type SourcePage, type SourceProgress, type SourceTrim, trimSourceOutbox } from "@pim/runtime/sqlite-outbox";
-import { SqlitePiStorage } from "@pim/runtime/sqlite-storage";
+import { reconcileSqliteCommit, SqlitePiStorage } from "@pim/runtime/sqlite-storage";
 import { createAgentHost } from "@pim/server/agent-host";
 import { LiveAuthorizer } from "@pim/server/identity";
 import { createWorkerCodemodeSandbox } from "../codemode.ts";
@@ -90,8 +90,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	readonly #sockets = new Map<WorkerWebSocket, { attached: AttachedLiveConnection; checkedAt: number }>();
 	/** Topics with events no socket has been told of, with the newest commit of each. */
 	readonly #dirty = new Map<string, number>();
-	/** Live documents that streamed more since their value was last read, by document. */
-	readonly #streamed = new Map<number, { marker: SourceProgress; seq: number; storage: SqlitePiStorage }>();
+	/** Live documents that streamed more since their value was last read, by document. Only invalidations: they die with the isolate. */
+	readonly #streamed = new Map<number, { marker: SourceProgress; storage: SqlitePiStorage }>();
 	/** Decisions whose call had not parked when they were applied: pi remembers them in memory only, so they stay unsettled. */
 	readonly #requested = new Set<string>();
 	#hub: LiveHub | undefined;
@@ -165,27 +165,60 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	}
 
 	/** For operations and the integration: what is still owed. */
-	status(scope: FamilyScope): Promise<FamilyReply<{ open: boolean; pendingCommands: number; unpublishedChats: number; alarm: number | null }>> {
+	status(scope: FamilyScope): Promise<FamilyReply<{ open: boolean; pendingCommands: number; unpublishedChats: number; trimPending: boolean; alarm: number | null }>> {
 		return this.#reply(async () => {
 			this.#matches(scope);
-			return { open: this.#held !== undefined, pendingCommands: this.#store.pendingCommands().length, unpublishedChats: this.#store.unpublished().length, alarm: await this.ctx.storage.getAlarm() };
+			return { open: this.#held !== undefined, pendingCommands: this.#store.pendingCommands().length, unpublishedChats: this.#store.unpublished().length, trimPending: this.#trimPending(), alarm: await this.ctx.storage.getAlarm() };
 		});
 	}
 
-	/** One page of the commits a downstream consumer has not taken yet (`readSourcePage`), for the indexers and projections that will follow this partition. */
+	/**
+	 * One page of the commits a downstream consumer has not taken yet (`readSourcePage`), for the indexers and projections that will follow this partition. Go on from the
+	 * last commit's Seq while `more`; a short page is not the end. Without `after` it starts at the oldest commit still held.
+	 */
 	outbox(scope: FamilyScope, options: { after?: number; limit?: number; maxBytes?: number } = {}): Promise<FamilyReply<SourcePage>> {
 		return this.#reply(async () => {
-			this.#matches(scope);
-			return readSourcePage(this.#sql, options);
+			this.#bound(scope);
+			const trimmed = partitionRow(this.#sql)?.trimmed_seq ?? 0;
+			const after = options.after ?? trimmed;
+			if (after < trimmed) throw new ConflictError(`The outbox is trimmed through Seq ${trimmed}`, "outbox_trimmed");
+			return readSourcePage(this.#sql, { ...options, after });
 		});
 	}
 
-	/** Drop one page of commits through `through`, once they are durable downstream; call again until `done`. */
-	trimOutbox(scope: FamilyScope, through: number): Promise<FamilyReply<SourceTrim>> {
+	/**
+	 * Acknowledge that every commit through `through` is durable downstream; nothing else is ever dropped. One page is trimmed now and, while `done` is false, the alarm
+	 * trims one page of `limit` commits per wake: the consumer does not have to call again.
+	 */
+	trimOutbox(scope: FamilyScope, through: number, page: { limit?: number } = {}): Promise<FamilyReply<SourceTrim>> {
 		return this.#reply(async () => {
-			this.#matches(scope);
-			return trimSourceOutbox(this.#sql, through);
+			this.#bound(scope);
+			const latest = this.#latestSeq();
+			const limit = page.limit ?? 100;
+			if (!Number.isSafeInteger(through) || through < 0 || through > latest) throw new BadRequestError(`Only commits that were written can be acknowledged: 0 to ${latest}`);
+			if (!Number.isSafeInteger(limit) || limit < 1) throw new BadRequestError("limit must be a positive integer");
+			// Armed before the acknowledgement is stored, so a trim in progress is never left without a wake.
+			await this.ctx.storage.setAlarm(Date.now());
+			this.#store.acknowledge(through, limit);
+			return this.#trim();
 		});
+	}
+
+	/** The Seq of the newest commit. */
+	#latestSeq(): number {
+		return (partitionRow(this.#sql)?.next_seq ?? 1) - 1;
+	}
+
+	/** One bounded page of what was acknowledged. */
+	#trim(): SourceTrim {
+		const { through, limit } = this.#store.acknowledged();
+		// Nothing is acknowledged before there are commits, and so before pi's tables exist.
+		return through === 0 ? { trimmedThrough: 0, done: true } : trimSourceOutbox(this.#sql, through, { limit });
+	}
+
+	#trimPending(): boolean {
+		const { through } = this.#store.acknowledged();
+		return through > 0 && through > (partitionRow(this.#sql)?.trimmed_seq ?? 0);
 	}
 
 	// ---- scope ----
@@ -207,6 +240,11 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		if ((name !== undefined && name !== familyNameFor(scope)) || (bound && (bound.ownerId !== scope.ownerId || bound.partitionId !== scope.partitionId || bound.kind !== scope.kind))) {
 			throw new RefusedError("This object serves another conversation family", "wrong_scope");
 		}
+	}
+
+	#bound(scope: FamilyScope): void {
+		this.#matches(scope);
+		if (!this.#store.scope()) throw new NotFoundError("No chat of this family has been created");
 	}
 
 	async #authorize(scope: FamilyScope, caller: FamilyCaller, action: string): Promise<void> {
@@ -314,10 +352,17 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	/** As the PostgreSQL Runner gives a conversation a person's message (`inputCommand` in `@pim/runtime/runner`). */
 	async #message(held: Held, conversation: Conversation, command: FamilyMessage): Promise<void> {
-		const { scope, host, harness } = held;
+		const { harness } = held;
 		const live = await harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT);
 		// A run held after its model request failed for good goes on with a new message.
 		const parked = live?.generation?.retry?.at === 0 ? live.run?.taskId : undefined;
+		// A command applied before, whose outcome was never recorded here, is looked up and not submitted again.
+		if (!(await held.storage.submissionByRequest(conversation.id, command.commandId, BACKGROUND_CONTEXT))) await this.#submit(held, conversation, command);
+		if (parked !== undefined) await harness.resumeTask(parked, BACKGROUND_CONTEXT);
+	}
+
+	async #submit(held: Held, conversation: Conversation, command: FamilyMessage): Promise<void> {
+		const { scope, host } = held;
 		await this.#refreshAgent(held, conversation, command.publicChatId);
 		let content = command.content;
 		const extra = await host.beforeUserMessage(scope.ownerId, command.publicChatId).catch((error) => void report(error));
@@ -329,7 +374,6 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			throw error;
 		}
 		if (extra?.before.length) await extra.taken?.().catch(report);
-		if (parked !== undefined) await harness.resumeTask(parked, BACKGROUND_CONTEXT);
 	}
 
 	/** The chat's model, effort and tools are read again before each message, as the PostgreSQL Runner does. */
@@ -418,7 +462,9 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	/** The Harness, opened when there is work and kept until the object is idle. Call it only inside `#serial`. */
 	async #open(): Promise<Held> {
-		if (this.#held) return this.#held;
+		if (this.#held && !this.#held.storage.ambiguousBatches) return this.#held;
+		await this.#close();
+		this.#store.setWakeAt(0);
 		const scope = this.#store.scope()!;
 		const { ownerId, partitionId, kind } = scope;
 		const db = this.#db();
@@ -466,6 +512,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			sourcePolicy: "progress-markers",
 			enqueue: (commit) => this.#committed(commit, storage),
 		});
+		// The open confirmed durable what the database holds, so each receipt answers for good.
+		this.#reconcile();
 		const options = await host.harnessOptions({ ownerId, partitionId });
 		harness = await Harness.open(
 			storage,
@@ -481,7 +529,10 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				},
 			},
 			BACKGROUND_CONTEXT,
-		);
+		).catch((error: unknown) => {
+			this.#keepUnconfirmed(storage);
+			throw error;
+		});
 		const held: Held = { scope, db, host, storage, harness };
 		this.#held = held;
 		try {
@@ -489,6 +540,9 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			// What an earlier instance left in flight outside the databases is reconciled, never repeated.
 			await new ExternalOperations(db).markInterrupted(ownerId, partitionId);
 			await this.#applySignals(held);
+			// Markers died with whatever held them: what a chat at work shows is read again.
+			for (const chat of this.#store.busyChats()) await this.#showLive(chat, () => held.harness.snapshot(LiveDoc, chat.conversationId as ConversationId, BACKGROUND_CONTEXT));
+			this.#announce();
 		} catch (error) {
 			await this.#close();
 			throw error;
@@ -504,12 +558,45 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		await held.harness.close(BACKGROUND_CONTEXT).catch(report);
 		await held.host.closeCodemode().catch(report);
 		await held.host.shutdownTelemetry().catch(report);
+		// Last: closing stores what was still in memory, and that can fail too.
+		this.#keepUnconfirmed(held.storage);
+	}
+
+	/** Remember the batches a failed `sync()` left in doubt, for the next open to reconcile. */
+	#keepUnconfirmed(storage: SqlitePiStorage): void {
+		try {
+			this.#store.keepUnconfirmed(storage.ambiguousBatches ?? []);
+		} catch (error) {
+			// The database no longer takes writes: the object is reset, and what its records then say is the truth.
+			report(error);
+		}
+	}
+
+	/**
+	 * Say of each batch in doubt, by its id, whether it landed. Nothing is sent again because of the answer: a command looks at the durable records before it acts.
+	 * What a landed batch wrote may never have been announced, so every chat is announced again.
+	 */
+	#reconcile(): void {
+		let landed = false;
+		for (const { batchId, seq } of this.#store.unconfirmed()) {
+			const { committed } = reconcileSqliteCommit(this.#sql, batchId);
+			console.log("family reconciled", JSON.stringify({ batchId, seq, committed }));
+			landed ||= committed;
+			this.#store.reconciled(batchId);
+		}
+		if (!landed) return;
+		for (const { topic, seq } of this.#store.newest()) this.#dirty.set(topic, seq);
+		this.#announce();
 	}
 
 	// ---- the alarm ----
 
 	async alarm(): Promise<void> {
 		if (!this.#store.scope()) return;
+		// One page of what was acknowledged: local, so it needs neither PostgreSQL nor the Harness.
+		const trimming = !this.#trim().done;
+		const wakeAt = this.#store.wakeAt();
+		if (!this.#held && (wakeAt === null || wakeAt > Date.now())) return this.#sleepUntil(trimming ? Date.now() : wakeAt);
 		await this.ctx.storage.setAlarm(Date.now() + RECOVERY_MS);
 		let held: Held | undefined;
 		try {
@@ -544,8 +631,13 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		const owed = this.#store.pendingCommands().length > 0 || this.#store.unsettledSignals().some(({ approvalId }) => !this.#requested.has(approvalId));
 		if (assessment?.tasksNeedOwner || owed) return this.ctx.storage.setAlarm(Date.now());
 		await this.#close();
-		if (assessment?.nextDueAt !== undefined) await this.ctx.storage.setAlarm(assessment.nextDueAt);
-		else await this.ctx.storage.deleteAlarm();
+		const dueAt = assessment?.nextDueAt ?? null;
+		this.#store.setWakeAt(dueAt);
+		await this.#sleepUntil(this.#trimPending() ? Date.now() : dueAt);
+	}
+
+	#sleepUntil(at: number | null): Promise<void> {
+		return at === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(at);
 	}
 
 	/** What the Harness still needs a process for, as the PostgreSQL Runner judges it: a call parked on a person's approval needs none. */
@@ -561,18 +653,17 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	/** Runs inside a commit's transaction: write what clients read, then tell them once it is durable. */
 	#committed(commit: SourceCommit, storage: SqlitePiStorage): void {
 		for (const topic of this.#store.record(commit)) this.#dirty.set(topic, commit.seq);
-		for (const marker of commit.progress ?? []) this.#streamed.set(marker.id, { marker, seq: commit.seq, storage });
+		for (const marker of commit.progress ?? []) this.#streamed.set(marker.id, { marker, storage });
 		queueMicrotask(() => this.#announce());
 	}
 
 	#announce(): void {
 		this.#announcing = this.#announcing
 			.then(async () => {
-				for (const [id, { marker, seq, storage }] of this.#streamed) {
+				for (const [id, { marker, storage }] of this.#streamed) {
 					this.#streamed.delete(id);
-					const live = await storage.document(id as DocumentId, "current", BACKGROUND_CONTEXT);
-					const topic = live && this.#store.progress(seq, marker, live.value);
-					if (topic) this.#dirty.set(topic, Math.max(seq, this.#dirty.get(topic) ?? 0));
+					// One that can no longer be read, its storage closed, is let go: the next open reads the chat again.
+					await this.#showLive(marker, async () => (await storage.document(id as DocumentId, "current", BACKGROUND_CONTEXT))?.value).catch(report);
 				}
 				if (this.#dirty.size === 0) return;
 				const topics = [...this.#dirty];
@@ -584,6 +675,11 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				for (const [topic, seq] of topics) await this.#pulse.publish(topic, { ownerId: ownerId as never, cursor: this.#store.cursorText(seq) });
 			})
 			.catch(report);
+	}
+
+	async #showLive(chat: { conversationId: number; publicChatId: string }, read: () => Promise<unknown>): Promise<void> {
+		const written = await this.#store.progress(chat, () => this.#latestSeq(), read);
+		if (written) this.#dirty.set(written.topic, Math.max(written.seq, this.#dirty.get(written.topic) ?? 0));
 	}
 
 	#liveHub(): LiveHub {

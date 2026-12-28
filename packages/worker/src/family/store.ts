@@ -2,13 +2,15 @@
  * What a conversation family's Durable Object keeps beside pi's tables in the same SQLite database: the scope it is bound to, the
  * commands it has admitted, the transcript as clients read it, and the bounded log of live events. `record` runs inside each commit's
  * transaction, so no projector and no PostgreSQL read stands between a commit and a client. A commit that only streamed more of an
- * answer carries no value (`progress-markers`); `progress` then takes the answer as it is now. The log is Live's `EventLog`, and its
- * cursors are the usual `partition:version:commitSeq`.
+ * answer carries no value (`progress-markers`): the marker only says that what is shown is out of date, and `progress` reads the
+ * answer as it is now. The log is Live's `EventLog`; its cursors are the usual `partition:version:commitSeq`, rising with each event
+ * of a chat.
  */
 import type { PartitionId } from "@pim/contracts/identity";
 import { type ProjectionCursor, serializeCursor } from "@pim/contracts/live-seam";
 import { chatTopic, type LiveEvent } from "@pim/live/contracts";
 import type { EventLog, Resolved } from "@pim/live/server/log-store";
+import type { UnconfirmedBatch } from "@pim/runtime/errors";
 import { type DurableSqliteStorage, rows, type SqlValue } from "@pim/runtime/sqlite-db";
 import type { SourceChange, SourceCommit, SourceProgress } from "@pim/runtime/sqlite-outbox";
 import { partialId } from "@pim/server/runtime-source";
@@ -31,6 +33,8 @@ export type FamilySnapshot = {
 const PROJECTION_VERSION = 1;
 /** Live events kept per chat. A cursor older than these gets `snapshot_required`. */
 const RETAINED = 500;
+/** How often a live value is read again because a commit landed during the read, before the marker is let go. */
+const READS = 3;
 /** JSON longer than this is kept in several rows: a Durable Object limits the size of one. */
 const PART = 500_000;
 
@@ -45,6 +49,11 @@ const SCHEMA = [
 	"CREATE INDEX IF NOT EXISTS pim_host_live_by_commit ON pim_host_live (topic, commit_seq)",
 	// A person's decision, kept until the parked call it wakes has been seen to wake.
 	"CREATE TABLE IF NOT EXISTS pim_host_signals (approval_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, settled INTEGER NOT NULL DEFAULT 0)",
+	// `wake_at` is when the Harness next has to be open (null: not until something is asked). `acked` is how far a consumer has taken the source outbox.
+	"CREATE TABLE IF NOT EXISTS pim_host_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), wake_at INTEGER, acked INTEGER NOT NULL DEFAULT 0, trim_limit INTEGER NOT NULL DEFAULT 100)",
+	"INSERT INTO pim_host_state (singleton, wake_at) VALUES (1, 0) ON CONFLICT DO NOTHING",
+	// Commit batches whose durability was never confirmed, until each is reconciled by its id.
+	"CREATE TABLE IF NOT EXISTS pim_host_unconfirmed (batch_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
 ];
 
 type Emitted = { kind: string; data: unknown; replaceable?: string };
@@ -94,6 +103,7 @@ export class FamilyStore implements EventLog {
 
 	accept(commandId: string, fingerprint: string, body: string): void {
 		this.#db.sql.exec("INSERT INTO pim_host_commands (command_id, fingerprint, body) VALUES (?, ?, ?)", commandId, fingerprint, body);
+		this.setWakeAt(0);
 	}
 
 	pendingCommands(): StoredCommand[] {
@@ -104,7 +114,44 @@ export class FamilyStore implements EventLog {
 		this.#db.sql.exec("UPDATE pim_host_commands SET state = ?, result = ? WHERE seq = ?", state, JSON.stringify(result ?? null), seq);
 	}
 
+	// ---- what is owed ----
+
+	wakeAt(): number | null {
+		return this.#rows<{ wake_at: number | null }>("SELECT wake_at FROM pim_host_state")[0]!.wake_at;
+	}
+
+	setWakeAt(at: number | null): void {
+		this.#db.sql.exec("UPDATE pim_host_state SET wake_at = ?", at);
+	}
+
+	/** How far the outbox is acknowledged, and the commits one trim drops. */
+	acknowledged(): { through: number; limit: number } {
+		const row = this.#rows<{ acked: number; trim_limit: number }>("SELECT acked, trim_limit FROM pim_host_state")[0]!;
+		return { through: row.acked, limit: row.trim_limit };
+	}
+
+	/** An acknowledgement only moves forward. */
+	acknowledge(through: number, limit: number): void {
+		this.#db.sql.exec("UPDATE pim_host_state SET acked = max(acked, ?), trim_limit = ?", through, limit);
+	}
+
+	keepUnconfirmed(batches: readonly UnconfirmedBatch[]): void {
+		for (const { batchId, seq } of batches) this.#db.sql.exec("INSERT INTO pim_host_unconfirmed (batch_id, seq) VALUES (?, ?) ON CONFLICT DO NOTHING", batchId, seq);
+	}
+
+	unconfirmed(): UnconfirmedBatch[] {
+		return this.#rows<{ batch_id: string; seq: number }>("SELECT batch_id, seq FROM pim_host_unconfirmed ORDER BY seq").map((row) => ({ batchId: row.batch_id, seq: row.seq }));
+	}
+
+	reconciled(batchId: string): void {
+		this.#db.sql.exec("DELETE FROM pim_host_unconfirmed WHERE batch_id = ?", batchId);
+	}
+
 	// ---- chats and decisions ----
+
+	busyChats(): { conversationId: number; publicChatId: string }[] {
+		return this.#rows<{ conversation_id: number; public_chat_id: string }>("SELECT conversation_id, public_chat_id FROM pim_host_chats WHERE busy = 1 ORDER BY conversation_id").map((row) => ({ conversationId: row.conversation_id, publicChatId: row.public_chat_id }));
+	}
 
 	conversationOf(publicChatId: string): number | undefined {
 		return this.#rows<{ conversation_id: number }>("SELECT conversation_id FROM pim_host_chats WHERE public_chat_id = ?", publicChatId)[0]?.conversation_id;
@@ -155,16 +202,38 @@ export class FamilyStore implements EventLog {
 		return [...events.keys()];
 	}
 
-	/** Take a chat's live document as it is now, after commit `commitSeq` streamed more into it. Returns the topic when it has a new event. */
-	progress(commitSeq: number, { conversationId, publicChatId }: SourceProgress, live: unknown): string | undefined {
-		return this.#db.transactionSync(() => {
-			const events: Emitted[] = [];
-			this.#recordLive(conversationId, live, (event) => events.push(event));
-			if (events.length === 0) return undefined;
-			const topic = chatTopic(publicChatId);
-			this.#appendLive(topic, commitSeq, events);
-			return topic;
-		});
+	/**
+	 * A chat's answer moved on without its value being copied: show the live document as `read` finds it now. What was read is used
+	 * only if no commit landed meanwhile (`latest`, the newest commit's Seq, is unchanged), so an older value is never written over
+	 * a newer one, and only if the chat has no event as new as it, so its cursors keep rising. Returns where a new event landed.
+	 */
+	async progress({ conversationId, publicChatId }: Pick<SourceProgress, "conversationId" | "publicChatId">, latest: () => number, read: () => Promise<unknown>): Promise<{ topic: string; seq: number } | undefined> {
+		const topic = chatTopic(publicChatId);
+		for (let attempt = 0; attempt < READS; attempt++) {
+			const at = latest();
+			const live = await read();
+			if (latest() !== at) continue;
+			if (live === undefined) return undefined;
+			return this.#db.transactionSync(() => {
+				if ((this.#newest(topic) ?? 0) >= at) return undefined;
+				const events: Emitted[] = [];
+				this.#recordLive(conversationId, live, (event) => events.push(event));
+				if (events.length === 0) return undefined;
+				this.#appendLive(topic, at, events);
+				return { topic, seq: at };
+			});
+		}
+		return undefined;
+	}
+
+	/** The commit of a chat's newest event. */
+	#newest(topic: string): number | undefined {
+		return this.#rows<{ commit_seq: number }>("SELECT commit_seq FROM pim_host_live WHERE topic = ? ORDER BY seq DESC LIMIT 1", topic)[0]?.commit_seq;
+	}
+
+	/** Every chat with events, at its newest commit: what to say again when it is not known what was said. */
+	newest(): { topic: string; seq: number }[] {
+		return this.#rows<{ topic: string; seq: number }>("SELECT topic, max(commit_seq) AS seq FROM pim_host_live GROUP BY topic");
 	}
 
 	#recordEntry(change: Extract<SourceChange, { type: "entry" }>, emit: (event: Emitted) => void): void {
@@ -265,13 +334,13 @@ export class FamilyStore implements EventLog {
 		const messages = shown.map((row) => read(row.entry_id, false));
 		if (options.before === undefined && this.#message(conversationId, partialId(conversationId)) !== undefined) messages.push(read(partialId(conversationId), true));
 		const chat = this.#chat(conversationId);
-		const newest = this.#rows<{ commit_seq: number }>("SELECT commit_seq FROM pim_host_live WHERE topic = ? ORDER BY seq DESC LIMIT 1", chatTopic(publicChatId))[0];
+		const newest = this.#newest(chatTopic(publicChatId));
 		return {
 			messages,
 			nextBefore: found.length > limit ? String(shown[0]!.entry_id) : null,
 			queue: JSON.parse(chat.queue) as unknown[],
 			busy: Boolean(chat.busy),
-			liveCursor: newest ? this.cursorText(newest.commit_seq) : null,
+			liveCursor: newest === undefined ? null : this.cursorText(newest),
 		};
 	}
 

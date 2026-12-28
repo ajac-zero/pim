@@ -9,6 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
 import { App } from "@pim/app/app";
 import { createChat } from "@pim/app/conversations";
 import { Db } from "@pim/app/db";
@@ -21,7 +22,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { MockSandboxd } from "../../server/test/support/mock-sandboxd.ts";
 import type { FamilyCaller, FamilyReply, FamilyScope, FamilySnapshot } from "../src/do/family.ts";
 import { buildWorker, compatibilityDate } from "./support/build.ts";
-import { PostgresProxy, proxySocket, StandInModel, StandInService } from "./support/family.ts";
+import { LOSSY_ENTRY, PostgresProxy, proxySocket, StandInModel, StandInService } from "./support/family.ts";
 
 const adminUrl = process.env.PIM_WORKERD_E2E_DATABASE_URL ?? process.env.PIM_V2_PG_URL;
 if (!adminUrl && process.env.PIM_WORKERD_E2E_REQUIRED) throw new Error("a PostgreSQL URL is required here (PIM_WORKERD_E2E_REQUIRED is set)");
@@ -54,6 +55,8 @@ let bundle = "";
 let mf: Miniflare;
 const people: Record<string, Person> = {};
 const measured: Record<string, number> = {};
+/** What the Worker wrote to its console. */
+let logged = "";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(what: string, check: () => T | undefined | false | Promise<T | undefined | false>, timeoutMs = 40_000): Promise<T> {
@@ -72,11 +75,17 @@ async function start(): Promise<void> {
 	const sandboxdUrl = `ws://127.0.0.1:${sandboxd.port}`;
 	mf = new Miniflare({
 		durableObjectsPersist: persist,
+		handleRuntimeStdio: (stdout: Readable, stderr: Readable) => {
+			for (const stream of [stdout, stderr]) stream.on("data", (chunk: Buffer) => void (logged += chunk.toString()));
+		},
 		workers: [
 			{ name: "driver", modules: true, script: DRIVER, compatibilityDate, durableObjects: { FAMILY: { className: "ConversationFamilyDO", scriptName: "pim" } } },
 			{
 				name: "pim",
-				modules: [{ type: "ESModule", path: `${dir}/index.js`, contents: bundle }],
+				modules: [
+					{ type: "ESModule", path: `${dir}/entry.js`, contents: LOSSY_ENTRY },
+					{ type: "ESModule", path: `${dir}/index.js`, contents: bundle },
+				],
 				modulesRoot: dir,
 				compatibilityDate,
 				compatibilityFlags: ["nodejs_compat"],
@@ -432,7 +441,10 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 		const outbox = await value(rpc<Outbox>(first.scope, "outbox", { limit: 1_000 }));
 		expect(outbox.commits.map((commit) => commit.seq)).toEqual(outbox.commits.map((_, index) => index + 1));
 		// Streamed steps are marked there, not copied with the answer so far.
-		expect(outbox.commits.some((commit) => commit.progress !== undefined && commit.changes.length === 0)).toBe(true);
+		const marked = outbox.commits.filter((commit) => commit.progress !== undefined);
+		expect(marked.length).toBeGreaterThan(0);
+		expect(marked.every((commit) => commit.changes.length === 0)).toBe(true);
+		expect(JSON.stringify(marked)).not.toContain("still");
 		device.stop();
 
 		// A chat whose directory write fails is accepted, and the alarm finishes it with no one asking.
@@ -494,6 +506,53 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 			expect(JSON.stringify(kept)).not.toContain(data);
 			expect(JSON.stringify(kept)).toContain(sha256);
 		}
+	});
+
+	it("reconciles a commit it could not confirm, by its id, and does not submit its message again", async () => {
+		const ada = people.ada!;
+		await idle(first);
+		await value(rpc(first.scope, "loseNextSubmissionConfirm"));
+		const asked = model.turns.length;
+		const commandId = randomUUID();
+		expect(await value(say(first, ada, "was it kept", commandId))).toMatchObject({ state: "accepted" });
+		(await turnFor("was it kept", asked)).finish("kept once");
+		await answered(first, ada, "kept once");
+		await idle(first);
+		expect(logged).toMatch(/family reconciled \{"batchId":"[0-9a-f-]{36}","seq":\d+,"committed":true\}/);
+		expect(model.turns.length).toBe(asked + 1);
+		expect((await snapshot(first, ada)).messages.filter((message) => message.role === "user" && JSON.stringify(message.parts).includes("was it kept"))).toHaveLength(1);
+		expect(await value(say(first, ada, "was it kept", commandId))).toMatchObject({ duplicate: true, state: "done" });
+	});
+
+	it("keeps the outbox until it is acknowledged, then trims it a page per wake with no one asking, across a restart", async () => {
+		const ada = people.ada!;
+		await idle(first);
+		// Everything since the first commit is still there, through every restart above.
+		const held = await value(rpc<Outbox>(first.scope, "outbox", { limit: 1_000 }));
+		expect(held.commits[0]!.seq).toBe(1);
+		expect(held.more).toBe(false);
+		const latest = held.commits.at(-1)!.seq;
+		const page = await value(rpc<Outbox>(first.scope, "outbox", { limit: 2 }));
+		expect(page).toMatchObject({ more: true, commits: [{ seq: 1 }, { seq: 2 }] });
+		expect(await rpc(first.scope, "trimOutbox", latest + 1)).toMatchObject({ ok: false, status: 400 });
+
+		const through = latest - 3;
+		const before = proxy.statements;
+		expect(await value(rpc(first.scope, "trimOutbox", through, { limit: 1 }))).toEqual({ trimmedThrough: 1, done: false });
+		await start();
+		// The restart landed in the middle of the trim: the acknowledgement and the alarm are what finish it.
+		expect(await value(rpc(first.scope, "status"))).toMatchObject({ open: false, trimPending: true });
+		await until("the alarm to finish the trim", async () => !(await value(rpc<{ trimPending: boolean }>(first.scope, "status"))).trimPending);
+		await idle(first);
+		expect(proxy.statements).toBe(before);
+		measured.trimmedCommits = through;
+		expect((await value(rpc<Outbox>(first.scope, "outbox", {}))).commits.map((commit) => commit.seq)).toEqual([through + 1, through + 2, through + 3]);
+		expect(await rpc(first.scope, "outbox", { after: 1 })).toMatchObject({ ok: false, code: "outbox_trimmed" });
+		// The transcript and the chat go on as before.
+		const asked = model.turns.length;
+		await value(say(first, ada, "after the trim"));
+		(await turnFor("after the trim", asked)).finish("unharmed");
+		await answered(first, ada, "unharmed");
 	});
 
 	it("serves no one but the owner, and drops a socket whose sign-in ended", async () => {

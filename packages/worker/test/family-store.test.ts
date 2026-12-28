@@ -51,6 +51,38 @@ describe("FamilyStore", () => {
 		expect(store.page(CHAT, { limit: 2, before: "12" })).toMatchObject({ nextBefore: null, messages: [{ id: "10" }, { id: "11" }] });
 	});
 
+	it("never writes a live value older than what a chat already shows, however the read and the commits interleave", async () => {
+		const { store, commit, said, seq } = family();
+		const chat = { conversationId: 2, publicChatId: CHAT };
+		const writing = (text: string) => ({ run: { taskId: 9 }, generation: { message: { role: "assistant", content: [{ type: "text", text }], timestamp: 0 } } });
+		const texts = () => store.page(CHAT).messages.map((message) => `${message.partial ? "…" : ""}${(message.parts[0] as { text: string }).text}`);
+		said(10, "question");
+		// A commit that only streamed: it has no changes, and its value is read afterwards.
+		commit();
+		await store.progress(chat, seq, async () => writing("half"));
+		expect(texts()).toEqual(["question", "…half"]);
+		// The answer commits while the next value is being read, so what that read found is out of date.
+		commit();
+		let reads = 0;
+		await store.progress(chat, seq, async () => {
+			if (reads++ > 0) return {};
+			commit({ type: "entry", id: 11, conversationId: 2, publicChatId: CHAT, record: { id: 11, conversationId: 2, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "whole answer" }], timestamp: 0 }] } });
+			return writing("half an");
+		});
+		expect(reads).toBe(2);
+		expect(texts()).toEqual(["question", "whole answer"]);
+		// Commits that never stop landing: the marker is let go after a few reads.
+		reads = 0;
+		expect(await store.progress(chat, seq, async () => (reads++, commit(), writing("late")))).toBeUndefined();
+		expect(reads).toBe(3);
+		// A chat with an event as new as the read keeps it, so cursors only rise.
+		said(12, "next question");
+		expect(await store.progress(chat, seq, async () => writing("behind"))).toBeUndefined();
+		const events = await store.read("o_ada", `chat:${CHAT}`, 0, 50);
+		const cursors = events.map((event) => Number(event.cursor.commitSeq));
+		expect(cursors).toEqual([...new Set(cursors)].sort((a, b) => a - b));
+	});
+
 	it("keeps a message too large for one row whole, whatever falls on the split", async () => {
 		const { store, said } = family();
 		// Surrogate pairs at both parities, so one of the two is cut through unless the split steps back.

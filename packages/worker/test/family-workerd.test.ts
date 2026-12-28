@@ -16,6 +16,7 @@ import { Db } from "@pim/app/db";
 import { S3ObjectStore } from "@pim/app/objects";
 import { migrateAll } from "@pim/server/migrate";
 import { LiveClient, type LiveSocket, type LiveUpdate } from "@pim/shared/live-client";
+import { replyOfMessage, replyOfProjected, type TranscriptMessage } from "@pim/shared/transcript";
 import { Miniflare, Response } from "miniflare";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -491,6 +492,44 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 		await answered(first, ada, "plain");
 	});
 
+	it("marks only the finished reply as the agent's words to the person, as the Runner does", async () => {
+		const ada = people.ada!;
+		const chat = await newChat(ada);
+		await create(chat, ada);
+		const device = follow(chat, ada);
+		await device.connected();
+		const seen = () => [...device.view.messages.values()] as unknown as (TranscriptMessage & { partial: boolean })[];
+		const asked = model.turns.length;
+		await value(say(chat, ada, "look it up"));
+		const first = await turnFor("look it up", asked);
+		first.think("private-thought");
+		first.write("private-narration");
+		first.call("codemode", { code: 'text("private-" + "output");' });
+		const second = await until("the tool's result to reach the model", () => model.turns.slice(asked + 1).find((turn) => turn.toolResult !== undefined));
+		second.write("public-");
+		await until("the answer as it streams", () => seen().find((message) => message.partial && JSON.stringify(message.parts).includes("public-")));
+		expect(seen().filter((message) => message.partial && message.directReply !== undefined)).toEqual([]);
+		second.finish("reply");
+		await answered(chat, ada, "public-reply");
+		await idle(chat);
+		await until("the run to be shown over", () => !device.view.busy);
+
+		// What a person is told, from the snapshot, the live events and the entries an export reads: the reply and nothing else.
+		const page = (await snapshot(chat, ada)).messages as unknown as TranscriptMessage[];
+		for (const shown of [page, seen()]) {
+			// The rest is there to be told apart.
+			for (const text of ["private-thought", "private-narration", "private-output"]) expect(JSON.stringify(shown)).toContain(text);
+			expect(shown.flatMap((message) => replyOfProjected(message) ?? [])).toEqual(["public-reply"]);
+			expect(shown.find((message) => replyOfProjected(message) !== undefined)?.directReply).toBe(true);
+			expect(shown.filter((message) => message.role !== "assistant" && message.directReply !== undefined)).toEqual([]);
+		}
+		const { commits } = await value(rpc<{ commits: { changes: { type: string; record: { model?: Parameters<typeof replyOfMessage>[0][] } }[] }[] }>(chat.scope, "outbox", { limit: 1_000 }));
+		const entries = commits.flatMap((commit) => commit.changes).filter((change) => change.type === "entry");
+		expect(entries.flatMap((entry) => replyOfMessage(entry.record.model?.[0]) ?? [])).toEqual(["public-reply"]);
+		expect(entries.filter((entry) => entry.record.model?.[0]?.role !== "assistant" && entry.record.model?.[0]?.directReply !== undefined)).toEqual([]);
+		device.stop();
+	});
+
 	it("keeps a picture in the object store, not in the object's database", async () => {
 		const ada = people.ada!;
 		const bytes = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("not much of a picture")]);
@@ -548,6 +587,8 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 		measured.trimmedCommits = through;
 		expect((await value(rpc<Outbox>(first.scope, "outbox", {}))).commits.map((commit) => commit.seq)).toEqual([through + 1, through + 2, through + 3]);
 		expect(await rpc(first.scope, "outbox", { after: 1 })).toMatchObject({ ok: false, code: "outbox_trimmed" });
+		// Every alarm the object armed, through all of the above, was for later than the moment it was armed in.
+		expect(logged).not.toContain("alarm not in the future");
 		// The transcript and the chat go on as before.
 		const asked = model.turns.length;
 		await value(say(first, ada, "after the trim"));

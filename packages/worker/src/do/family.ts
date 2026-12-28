@@ -198,7 +198,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			if (!Number.isSafeInteger(through) || through < 0 || through > latest) throw new BadRequestError(`Only commits that were written can be acknowledged: 0 to ${latest}`);
 			if (!Number.isSafeInteger(limit) || limit < 1) throw new BadRequestError("limit must be a positive integer");
 			// Armed before the acknowledgement is stored, so a trim in progress is never left without a wake.
-			await this.ctx.storage.setAlarm(Date.now());
+			await this.#wake();
 			this.#store.acknowledge(through, limit);
 			return this.#trim();
 		});
@@ -296,9 +296,9 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			if (!stored) {
 				await count?.();
 				// Armed before the command is stored, so nothing stored is left without a wake.
-				await this.ctx.storage.setAlarm(Date.now());
+				await this.#wake();
 				this.#store.accept(commandId, fingerprint, JSON.stringify(command));
-			} else if (stored.state === "accepted") await this.ctx.storage.setAlarm(Date.now());
+			} else if (stored.state === "accepted") await this.#wake();
 			// What cannot be applied now, such as while PostgreSQL is unreachable, stays accepted for the alarm.
 			await this.#applyPending().catch(report);
 			stored = this.#store.command(commandId)!;
@@ -596,8 +596,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		// One page of what was acknowledged: local, so it needs neither PostgreSQL nor the Harness.
 		const trimming = !this.#trim().done;
 		const wakeAt = this.#store.wakeAt();
-		if (!this.#held && (wakeAt === null || wakeAt > Date.now())) return this.#sleepUntil(trimming ? Date.now() : wakeAt);
-		await this.ctx.storage.setAlarm(Date.now() + RECOVERY_MS);
+		if (!this.#held && (wakeAt === null || wakeAt > Date.now())) return this.#sleepUntil(trimming ? 0 : wakeAt);
+		await this.#wake(Date.now() + RECOVERY_MS);
 		let held: Held | undefined;
 		try {
 			held = await this.#serial(async () => {
@@ -624,20 +624,28 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	/** Set the next wake, or none: an idle object lets go of its Harness and sleeps until a command or a due time. */
 	async #rearm(driven: Held | undefined): Promise<void> {
-		if (this.#failures > 0) return this.ctx.storage.setAlarm(Date.now() + Math.min(60_000, 500 * 2 ** this.#failures));
+		if (this.#failures > 0) return this.#wake(Date.now() + Math.min(60_000, 500 * 2 ** this.#failures));
 		// The Harness was let go of while it was driven: open it again to recover.
-		if (driven && this.#held !== driven) return this.ctx.storage.setAlarm(Date.now() + 500);
+		if (driven && this.#held !== driven) return this.#wake(Date.now() + 500);
 		const assessment = this.#held && (await this.#assess(this.#held));
 		const owed = this.#store.pendingCommands().length > 0 || this.#store.unsettledSignals().some(({ approvalId }) => !this.#requested.has(approvalId));
-		if (assessment?.tasksNeedOwner || owed) return this.ctx.storage.setAlarm(Date.now());
+		if (assessment?.tasksNeedOwner || owed) return this.#wake();
 		await this.#close();
 		const dueAt = assessment?.nextDueAt ?? null;
 		this.#store.setWakeAt(dueAt);
-		await this.#sleepUntil(this.#trimPending() ? Date.now() : dueAt);
+		await this.#sleepUntil(this.#trimPending() ? 0 : dueAt);
+	}
+
+	/**
+	 * Arm the alarm for `at`, or as soon as may be, always strictly after now. Rearmed for the millisecond that is running, an alarm can be left in storage and
+	 * never fire when workerd restarts.
+	 */
+	#wake(at = 0): Promise<void> {
+		return this.ctx.storage.setAlarm(Math.max(at, Date.now() + 1));
 	}
 
 	#sleepUntil(at: number | null): Promise<void> {
-		return at === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(at);
+		return at === null ? this.ctx.storage.deleteAlarm() : this.#wake(at);
 	}
 
 	/** What the Harness still needs a process for, as the PostgreSQL Runner judges it: a call parked on a person's approval needs none. */

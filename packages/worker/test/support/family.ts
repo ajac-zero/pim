@@ -36,6 +36,10 @@ export class Turn {
 		this.#chunk({ role: "assistant", content });
 	}
 
+	think(thought: string): void {
+		this.#chunk({ role: "assistant", reasoning_content: thought });
+	}
+
 	call(name: string, args: unknown): void {
 		this.#chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name, arguments: JSON.stringify(args) } }] });
 		this.#end("tool_calls");
@@ -101,8 +105,9 @@ export async function proxySocket(url: string): Promise<Response> {
 }
 
 /**
- * The built Worker with one thing added for the test: the family object can be told to lose the confirmation of its next submission's commit. The write reaches
- * SQLite and the real `sync()` runs, then `sync()` rejects, so the object cannot know it landed. Workerd itself gives no way to fail a `sync()`.
+ * The built Worker with two things added for the test. The family object can be told to lose the confirmation of its next submission's commit: the write reaches
+ * SQLite and the real `sync()` runs, then `sync()` rejects, so the object cannot know it landed (workerd itself gives no way to fail a `sync()`). And it says so
+ * when it arms an alarm that is not strictly in the future.
  */
 export const LOSSY_ENTRY = `
 import * as built from "./index.js";
@@ -113,6 +118,11 @@ export class ConversationFamilyDO extends built.ConversationFamilyDO {
 		super(ctx, env);
 		const storage = ctx.storage;
 		const sync = storage.sync.bind(storage);
+		const setAlarm = storage.setAlarm.bind(storage);
+		storage.setAlarm = (at, options) => {
+			if (at <= Date.now()) console.log("alarm not in the future");
+			return setAlarm(at, options);
+		};
 		storage.sync = async () => {
 			await sync();
 			// Two, because the commit's own confirmation and the announcement of its events both wait on sync.

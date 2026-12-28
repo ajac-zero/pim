@@ -106,6 +106,9 @@ causes also name their session or token, which the object checks again: `create`
   `outbox_trimmed`.
 - If `sync()` fails, the batches' ids are kept, and the next open says of each whether it landed. A message command looks
   its submission up by request id before it submits anything.
+- Answers carry `directReply` as under the Runner. It is on every answer, so take what the person was told from
+  `replyOfMessage` or `replyOfProjected` (`@pim/shared/transcript`), which leave out text beside a tool call, thinking,
+  tool results and failed answers.
 - It needs compatibility date 2025-05-05 or later, and PostgreSQL to admit commands and to read the agent for each model
   request. An answer already streaming goes on without it.
 

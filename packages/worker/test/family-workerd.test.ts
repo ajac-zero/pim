@@ -847,6 +847,10 @@ async function forkOf(person: Person, chat: Chat, at: string): Promise<Chat> {
 		await found(ada, "cormorant", (result) => result.hits.length === 1);
 		expect((await gate(ada, "POST", `/api/sessions/${chat.id}/done`)).status).toBeLessThan(300);
 		await found(ada, "cormorant", (result) => result.hits[0]?.archived === true);
+		// A change no request made, as an agent's own rename is: maintenance hands it over, with no search to prompt it.
+		await app.db.owner(ada.caller.ownerId, (tx) => tx.query("UPDATE pim_app.conversations SET title = 'Cormorant ledger' WHERE public_chat_id = $1", [chat.id]));
+		await mf.dispatchFetch("http://localhost/maintenance");
+		await until("maintenance to hand the change over", async () => (await indexed(ada.caller.ownerId, "ledger")).length === 1);
 
 		await exported(chat);
 		await fault("queueLost", true);
@@ -876,6 +880,22 @@ async function forkOf(person: Person, chat: Chat, at: string): Promise<Chat> {
 		expect(device.said()).not.toContain("two, three");
 		expect((await search(ada, "oystercatcher")).hits).toEqual([]);
 		device.stop();
+	});
+
+	it("does not run a message it had accepted for a chat deleted before it could apply it", { timeout: 90_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await newChat(ada);
+		await create(chat, ada);
+		await idle(chat);
+		const asked = model.turns.length;
+		// Opening the object fails at this table, so the message is admitted and stays to be applied.
+		proxy.failOn = "pim_runtime.external_operations";
+		expect(await value(say(chat, ada, "wake the puffins"))).toMatchObject({ state: "accepted" });
+		expect((await gate(ada, "DELETE", `/api/sessions/${chat.id}`)).status).toBe(200);
+		proxy.failOn = undefined;
+		await until("the command to be settled", async () => (await value(rpc<{ pendingCommands: number }>(chat.scope, "status"))).pendingCommands === 0);
+		await wait(1_000);
+		expect(model.turns.slice(asked)).toEqual([]);
 	});
 
 	it("backfills chats whose outbox was trimmed before anything exported them, and leaves out the deleted", { timeout: 180_000 }, async () => {

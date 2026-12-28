@@ -447,6 +447,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		const conversation = conversationId === undefined ? undefined : await held.harness.conversation(conversationId as ConversationId, BACKGROUND_CONTEXT);
 		if (!conversation) throw new NotFoundError("That chat has no conversation here: create it first");
 		if (command.type === "interrupt") return this.#interrupt(held, conversation, command.publicChatId);
+		// Checked again where it is applied: the chat may have been deleted since the message was accepted.
+		await this.#appChat(held.scope, command.publicChatId);
 		return this.#message(held, conversation, command);
 	}
 

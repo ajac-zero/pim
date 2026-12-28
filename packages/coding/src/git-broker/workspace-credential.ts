@@ -28,7 +28,7 @@ async function post(base, path, token, payload) {
   ? (process.env.https_proxy ?? process.env.HTTPS_PROXY)
   : (process.env.http_proxy ?? process.env.HTTP_PROXY);
  const proxy = proxyValue ? new URL(proxyValue) : null;
- const signal = AbortSignal.timeout(30000);
+ const signal = AbortSignal.timeout(15000);
  let agent;
  if (proxy && target.protocol === "https:") {
   const socket = await new Promise((resolve, reject) => {
@@ -49,8 +49,8 @@ async function post(base, path, token, payload) {
  try {
   return await new Promise((resolve, reject) => {
    const transport = proxy && target.protocol === "http:" ? proxy : target;
-   const headers = { Host: target.host, Authorization: "Bearer " + token, "Content-Length": data === null ? "0" : String(Buffer.byteLength(data)) };
-   if (data !== null) headers["Content-Type"] = "application/json";
+   const headers = { Host: target.host, Authorization: "Bearer " + token };
+   if (data !== null) Object.assign(headers, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) });
    const request = (transport.protocol === "https:" ? https : http).request(transport, {
     method: "POST", path: proxy && target.protocol === "http:" ? target.href : target.pathname,
     headers, agent, signal

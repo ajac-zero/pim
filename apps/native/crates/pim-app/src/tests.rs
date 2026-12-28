@@ -2,7 +2,7 @@
 //! The whole Native Pim v2 app, driven like a person would: Rune's headless runtime runs the real view, key handling
 //! and frame loop, and a fake Pim answers the requests it makes. Nothing here opens a window or a network connection.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use pim_client::api::{HttpRequest, HttpResponse, Transport};
@@ -24,6 +24,7 @@ mod coding;
 mod context;
 mod done;
 mod followup;
+mod history;
 mod mcp;
 mod notice;
 mod outpost;
@@ -45,24 +46,37 @@ struct Fake {
     bytes: Mutex<Vec<(String, Vec<u8>)>>,
     /// Another address this Pim is reached by, as when a test serves its Live socket.
     alias: Mutex<Option<String>>,
-    /// The next request for a path with this prefix is answered only once told to.
-    held: Mutex<Option<(String, std::sync::mpsc::Receiver<()>)>>,
+    /// Requests for paths with this prefix wait until it is cleared.
+    held: (Mutex<Option<String>>, Condvar),
+    /// The next request for a path with this prefix is answered as things stand when asked, and sent only once told to.
+    stalled: Mutex<Option<(String, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl Fake {
     fn new() -> Arc<Fake> {
-        Arc::new(Fake { log: Mutex::default(), overrides: Mutex::default(), bytes: Mutex::default(), alias: Mutex::default(), held: Mutex::default() })
+        Arc::new(Fake {
+            log: Mutex::default(),
+            overrides: Mutex::default(),
+            bytes: Mutex::default(),
+            alias: Mutex::default(),
+            held: Default::default(),
+            stalled: Mutex::default(),
+        })
     }
 
-    /// Holds back the answer to the next request for `prefix` until something is sent.
-    fn hold(&self, prefix: &str) -> std::sync::mpsc::Sender<()> {
-        let (release, held) = std::sync::mpsc::channel();
-        *self.held.lock().unwrap() = Some((prefix.to_string(), held));
+    fn stall_next(&self, prefix: &str) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel();
+        *self.stalled.lock().unwrap() = Some((prefix.to_string(), released));
         release
     }
 
     fn answer(&self, method: &'static str, prefix: &str, status: u16, body: Value) {
         self.overrides.lock().unwrap().insert(0, (method, prefix.to_string(), status, body));
+    }
+
+    fn hold(&self, prefix: Option<&str>) {
+        *self.held.0.lock().unwrap() = prefix.map(str::to_string);
+        self.held.1.notify_all();
     }
 
     fn answer_bytes(&self, prefix: &str, bytes: Vec<u8>) {
@@ -94,12 +108,12 @@ impl Transport for Fake {
             request.url = request.url.replacen(alias.as_str(), SERVER, 1);
         }
         self.log.lock().unwrap().push(request.clone());
-        let held = {
-            let mut held = self.held.lock().unwrap();
-            if held.as_ref().is_some_and(|(prefix, _)| request.url.replace(SERVER, "").starts_with(prefix.as_str())) { held.take() } else { None }
+        let stalled = {
+            let mut stalled = self.stalled.lock().unwrap();
+            if stalled.as_ref().is_some_and(|(prefix, _)| request.url.replace(SERVER, "").starts_with(prefix.as_str())) { stalled.take() } else { None }
         };
         let answer = self.answer_to(&request);
-        if let Some((_, released)) = held {
+        if let Some((_, released)) = stalled {
             let _ = released.recv_timeout(Duration::from_secs(10));
         }
         answer
@@ -111,6 +125,7 @@ impl Fake {
         let is_pim = request.url.starts_with(SERVER);
         let path = request.url.replace(SERVER, "");
         let method = request.method.as_str();
+        drop(self.held.1.wait_while(self.held.0.lock().unwrap(), |held| held.as_ref().is_some_and(|p| path.starts_with(p.as_str()))).unwrap());
         if is_pim && request.header("authorization") != Some(&format!("Bearer {TOKEN}")) {
             return Ok(HttpResponse::json(401, &json!({ "error": "unauthorized" })));
         }

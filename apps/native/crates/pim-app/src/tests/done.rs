@@ -181,7 +181,7 @@ fn a_done_page_on_its_way_never_brings_back_a_chat_deleted_meanwhile() {
     let (mut h, mut socket) = boot(fake);
 
     // Live deletes the chat while the page that names it is still on its way.
-    let release = h.fake.hold(DONE);
+    let release = h.fake.stall_next(DONE);
     h.click("chats-filter-done");
     h.until_sent("the Done page", "GET", DONE, 1);
     live(&mut h, &mut socket, "sidebar.deleted", json!({ "chatId": "old" }));
@@ -192,7 +192,7 @@ fn a_done_page_on_its_way_never_brings_back_a_chat_deleted_meanwhile() {
     // The same while offline, where no deletion is ever heard: the list is read again, and the older answer is dropped.
     h.click("chats-filter-active");
     h.fake.answer("GET", DONE, 200, page(vec![chat("gone", "Deleted offline", true, 3), chat("kept", "Also old", true, 1)], None));
-    let release = h.fake.hold(DONE);
+    let release = h.fake.stall_next(DONE);
     h.click("chats-filter-done");
     h.until_sent("the second page", "GET", DONE, 2);
     h.fake.answer("GET", DONE, 200, page(vec![chat("kept", "Also old", true, 1)], None));

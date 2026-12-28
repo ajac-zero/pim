@@ -17,7 +17,7 @@ use crate::widgets::*;
 /// How many of the latest messages the card keeps in its scrollable list.
 const RECENT_MESSAGES: usize = 24;
 
-pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut Vec<El>) -> El {
+pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32)) -> El {
     let (x, y) = s.pip.resolved_pos(viewport);
     let (w, h) = s.pip.size();
     let agent = s.current_agent();
@@ -145,21 +145,8 @@ pub fn pip_chat(s: &Pim, t: &Tokens, k: &Kit, viewport: (f32, f32), layer: &mut 
                     if let Some(act) = act {
                         body_col = body_col.child(activity(s, act, "pip-", content_max_w, t));
                     }
-                    let rendered = render_assistant_blocks(
-                        s,
-                        body_col,
-                        &node.id,
-                        "pip-",
-                        blocks,
-                        error.as_deref(),
-                        *streaming,
-                        content_max_w,
-                        220.0,
-                        t,
-                        k,
-                        &md_style,
-                        layer,
-                    );
+                    let rendered =
+                        render_assistant_blocks(s, body_col, &node.id, "pip-", blocks, error.as_deref(), *streaming, content_max_w, 220.0, t, k, &md_style);
                     messages = messages.child(rendered.w_full());
                 }
                 NodeKind::Compaction { summary, .. } => {

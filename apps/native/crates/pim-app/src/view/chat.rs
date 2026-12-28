@@ -9,9 +9,12 @@
 //! - Replying to an earlier turn dims the others while the composer targets it.
 //! - On a phone only the latest reply shows its actions; a tap on any other message shows that one's.
 
+use std::rc::Rc;
+
 use pim_client::model::{Approval, Queued};
 use pim_client::transcript::{Block, CodeRun, FenceKind, ImageSource, Step, StepStatus, reply_items, ui_block_ids};
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
+use pim_client::view::{ChatView, Earlier};
+use rune::{Color, El, GrowthSpec, ScrollSpec, Spring, SurfaceFit, col, edge, el, row, spacer, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage};
 
 use crate::images::{Slot, fit, inline_key, is_image_path};
@@ -33,10 +36,12 @@ const PEEK_OUTER: f32 = 12.0;
 /// Minimum gutter width required before dimmed sibling peeks appear; narrower windows hide peeks gracefully.
 const PEEK_MIN_W: f32 = 112.0;
 const PEEK_MAX_W: f32 = 180.0;
+/// What a turn that has not been drawn yet is taken to measure.
+const TURN_ESTIMATE: f32 = 120.0;
 
 pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, compact: bool, layer: &mut Vec<El>) -> El {
     let body = match &s.tabs.active_tab().kind {
-        TabKind::Chat { .. } => transcript_linear(s, t, k, pane_w, layer),
+        TabKind::Chat { .. } => transcript_linear(s, t, k, pane_w),
         _ => col().w_full().grow(1.0),
     };
     // The transcript fills the pane edge to edge; the Liquid Glass composer pill floats over its bottom.
@@ -210,8 +215,8 @@ pub fn chat_header_parts(s: &Pim, t: &Tokens, pane_w: f32) -> (El, El) {
     (left, right)
 }
 
-fn transcript_linear(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
-    transcript(s, t, k, layer, pane_w < 680.0, pane_w)
+fn transcript_linear(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32) -> El {
+    transcript(s, t, k, pane_w < 680.0, pane_w)
 }
 
 /// Places `center` in a fixed-width centered column (`center_w` with `pad_x` horizontal padding)
@@ -230,7 +235,7 @@ fn centered_row(center_w: f32, pad_x: f32, left: Option<El>, center: El, right: 
     row().w_full().items_start().child(left_gutter).child(col().w(center_w).px(pad_x).child(center)).child(right_gutter)
 }
 
-fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: bool, pane_w: f32) -> El {
+fn transcript(s: &Pim, t: &Tokens, k: &Kit, compact_width: bool, pane_w: f32) -> El {
     let Some(chat) = &s.chat else {
         return centered_spinner(s.spin_phase, t);
     };
@@ -251,21 +256,15 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
     let peek_w = (!compact_width && peek_avail >= PEEK_MIN_W).then(|| peek_avail.min(PEEK_MAX_W));
     let target_id = s.reply_mode.as_ref().and_then(|r| r.target_node_id.as_deref());
 
-    let mut column = col().w_full().pt(16.0).pb(if t.phone { 8.0 } else { 20.0 }).gap(if t.phone { 16.0 } else { 18.0 });
-
-    if chat.next_before.is_some() {
-        column = column.child(centered_row(
-            center_w,
-            pad_x,
-            None,
-            row().w_full().justify_center().child(ghost("load-earlier", "Show earlier messages", t, |s| s.load_earlier())),
-            None,
-        ));
-    }
+    let gap = if t.phone { 16.0 } else { 18.0 };
+    let mut column = col().w_full().pt(16.0).pb(if t.phone { 8.0 } else { 20.0 }).gap(gap);
 
     if let Some(tree) = tree {
         let path = tree.active_path();
-        if path.is_empty() && !chat.running() {
+        if !path.is_empty() || chat.next_before.is_some() {
+            column = column.child(centered_row(center_w, pad_x, None, history_start(chat, t), None));
+        }
+        if path.is_empty() && chat.next_before.is_none() && !chat.running() {
             column = column.child(centered_row(
                 center_w,
                 pad_x,
@@ -280,29 +279,35 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
                 None,
             ));
         }
-        let win = s.transcript_window.max(12);
-        let hidden = path.len().saturating_sub(win);
-        if hidden > 0 {
-            column = column.child(centered_row(
-                center_w,
-                pad_x,
-                None,
-                row().w_full().justify_center().pb(8.0).child(pill(
-                    "transcript-load-earlier",
-                    &format!("Show earlier messages ({hidden} more)"),
-                    t,
-                    |s| s.transcript_window = s.transcript_window.saturating_add(24),
-                )),
-                None,
-            ));
-        }
+        // Only the turns in view are built, and the list holds the one being read where it is as others arrive above.
+        let ids: Rc<[String]> = path.iter().map(|n| n.id.clone()).collect();
+        let keys = ids.clone();
         let latest_reply = path.iter().rev().find(|n| matches!(n.kind, NodeKind::Assistant { .. })).map(|n| n.id.clone());
-        for node in path.into_iter().skip(hidden) {
-            let latest = latest_reply.as_deref() == Some(node.id.as_str());
-            let dimmed_by_reply = target_id.is_some_and(|tid| tid != node.id);
-            let is_reply_target = target_id == Some(node.id.as_str());
-            column = column.child(tree_node_el(s, tree, node, latest, is_reply_target, dimmed_by_reply, center_w, pad_x, content_max_w, peek_w, t, k, &style, layer));
-        }
+        let target_id = target_id.map(str::to_string);
+        let (row_t, row_k, row_style) = (*t, k.clone(), style.clone());
+        let turns = col()
+            .key("transcript-turns")
+            .w_full()
+            .gap(gap)
+            // A virtual list has to be a growth stack; this one does not animate.
+            .growth(GrowthSpec { spring: Spring::NONE, edge: edge::NO_MASK })
+            .virtual_rows_key_with(
+                ids.len(),
+                TURN_ESTIMATE,
+                move |_: &Pim, i, emit| emit(&keys[i]),
+                move |s: &Pim, i| {
+                    let Some((tree, node)) = s.active_tree().and_then(|tree| Some((tree, tree.nodes.get(&ids[i])?))) else { return col() };
+                    let latest = latest_reply.as_deref() == Some(node.id.as_str());
+                    let dimmed_by_reply = target_id.as_deref().is_some_and(|tid| tid != node.id);
+                    let is_reply_target = target_id.as_deref() == Some(node.id.as_str());
+                    tree_node_el(s, tree, node, latest, is_reply_target, dimmed_by_reply, center_w, pad_x, content_max_w, peek_w, &row_t, &row_k, &row_style)
+                },
+            )
+            .on_visible_rows(|s: &mut Pim, rows| {
+                s.transcript_shows_from(rows.start);
+                false
+            });
+        column = column.child(turns);
         if let Some(act) = &tree.trailing_activity {
             column = column.child(centered_row(center_w, pad_x, None, activity(s, act, "", content_max_w, t), None));
         }
@@ -363,6 +368,20 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
     col().key("transcript").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(column)
 }
 
+/// What stands above the oldest loaded turn. Its height never changes, so nothing below it moves as it does.
+fn history_start(chat: &ChatView, t: &Tokens) -> El {
+    let line = row().key("history-start").w_full().h(32.0).gap(10.0).center();
+    match (chat.next_before.is_some(), chat.earlier) {
+        (false, _) => line.child(meta("Beginning of conversation", t.muted_foreground)),
+        (true, Earlier::Loading) => line.child(meta("Loading earlier messages…", t.muted_foreground)),
+        (true, Earlier::Failed) => {
+            line.child(meta("Earlier messages did not load.", t.muted_foreground)).child(ghost("load-earlier", "Retry", t, |s| s.load_earlier()))
+        }
+        // More is asked for as soon as the turns near here are in view.
+        (true, Earlier::Idle) => line,
+    }
+}
+
 /// Renders one node along the active branch, keeping the active turn strictly in the fixed centered column
 /// (matching non-forked turns pixel-for-pixel) while any dimmed (~28% opacity) left/right adjacent sibling peeks
 /// live exclusively in the outer margin gutters.
@@ -381,26 +400,15 @@ fn tree_node_el(
     t: &Tokens,
     k: &Kit,
     style: &MarkdownStyle,
-    layer: &mut Vec<El>,
 ) -> El {
-    let main_el = render_node_body(s, node, latest, is_reply_target, content_max_w, t, k, style, layer);
+    let main_el = render_node_body(s, node, latest, is_reply_target, content_max_w, t, k, style);
     let main_el = if dimmed_by_reply { main_el.opacity(0.52) } else { main_el };
     let body_box = col().key(format!("turn-active-{}", node.id)).w_full().child(main_el);
     centered_row(center_w, pad_x, None, body_box, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_node_body(
-    s: &Pim,
-    node: &TreeNode,
-    latest: bool,
-    is_reply_target: bool,
-    content_max_w: f32,
-    t: &Tokens,
-    k: &Kit,
-    style: &MarkdownStyle,
-    layer: &mut Vec<El>,
-) -> El {
+fn render_node_body(s: &Pim, node: &TreeNode, latest: bool, is_reply_target: bool, content_max_w: f32, t: &Tokens, k: &Kit, style: &MarkdownStyle) -> El {
     // The size of a message's action buttons.
     let chip = if s.mobile { 40.0 } else { 26.0 };
     match &node.kind {
@@ -582,7 +590,7 @@ fn render_node_body(
             if let Some(act_summary) = act {
                 content = content.child(activity(s, act_summary, "", content_max_w, t));
             }
-            content = render_assistant_blocks(s, content, &node.id, "", blocks, error.as_deref(), *streaming, content_max_w, 420.0, t, k, style, layer);
+            content = render_assistant_blocks(s, content, &node.id, "", blocks, error.as_deref(), *streaming, content_max_w, 420.0, t, k, style);
 
             // Per-message footer under each assistant response: always-visible timestamp + hover actions (Retry, Fork, Copy) + cost.
             if t.phone {
@@ -776,7 +784,6 @@ pub(super) fn render_assistant_blocks(
     t: &Tokens,
     k: &Kit,
     style: &MarkdownStyle,
-    layer: &mut Vec<El>,
 ) -> El {
     let sources: Vec<&str> = blocks
         .iter()
@@ -816,7 +823,7 @@ pub(super) fn render_assistant_blocks(
                 let block_id = ids.next().unwrap_or_default();
                 // A phone's card is as wide as its column, less the card's own padding.
                 let ui_w = if t.phone { content_max_w - 30.0 } else { 640.0 };
-                ui_block(s, &ui_key(node_id, &block_id), source, *open, ui_w, t, k, layer)
+                ui_block(s, &ui_key(node_id, &block_id), source, *open, ui_w, t, k)
             }
             Block::Fence { kind: FenceKind::Gallery, source, open, .. } => gallery(s, source, *open, n, content_max_w, t),
             Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Videos), source, open, .. } => {
@@ -1232,7 +1239,9 @@ pub(super) fn activity(s: &Pim, act: &ActivitySummary, key_prefix: &str, max_w: 
 fn code_run(s: &Pim, key: &str, code: &CodeRun, status: StepStatus, t: &Tokens) -> El {
     let running = s.chat.as_ref().is_some_and(|c| c.running());
     let block = |name: String, parts: &[String], ink: Color| {
+        let panel = name.clone();
         let mut body = col().key(name).w_full().max_h(260.0).scroll(ScrollSpec::default()).px(10.0).py(8.0).gap(8.0).radius(8.0).fill(t.muted);
+        body = body.on_scroll_offset_state(move |s: &mut Pim, at, tx| s.panel_scrolled(&panel, at, tx));
         for part in parts {
             // Minified code and long paths have no space to break at: they break wherever they must, never cut off.
             body = body.child(text(part.clone()).font(font(META, 400.0).mono()).color(ink).wrap().wrap_anywhere().selectable(true));
@@ -1450,10 +1459,9 @@ pub fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
 
 /// An inline ```ui block: live when in focus, plus a button to open it full-bleed in Canvas (with PiP chat).
 #[allow(clippy::too_many_arguments)]
-fn ui_block(s: &Pim, key: &str, source: &str, open: bool, width: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+fn ui_block(s: &Pim, key: &str, source: &str, open: bool, width: f32, t: &Tokens, k: &Kit) -> El {
     let owned_canvas = key.to_string();
     if s.ui.is_live(key) && s.ui.has(key) {
-        let _ = layer;
         let view = crate::pim_openui::render(s, width, t, k);
         return col()
             .key(format!("ui-{key}"))

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pim_client::live::LiveStatus;
+use pim_client::view::Earlier;
 use pim_client::{Client, Credentials, Engine, Event, Liveness, ServerUrl};
 use serde_json::{Value, json};
 use tungstenite::protocol::CloseFrame;
@@ -132,6 +133,21 @@ fn serve(
                 "nextBefore": null, "queue": [], "liveCursor": "c:1:10"
             }),
         )
+    } else if path.starts_with("/api/snapshot/chat/c8") || path.starts_with("/api/snapshot/chat/c9") {
+        // Longer than a page. The older one fails for c8; for c9 it brings a message but points back at itself.
+        chat_requests.fetch_add(1, Ordering::SeqCst);
+        let page = |ids: &[&str]| {
+            let messages: Vec<Value> =
+                ids.iter().map(|id| json!({ "id": id, "role": "user", "parts": [{ "type": "text", "text": "x" }], "timestamp": 1 })).collect();
+            json!({ "messages": messages, "nextBefore": "11", "queue": [], "liveCursor": "c:1:10" })
+        };
+        if !path.contains("before=") {
+            (200, page(&["11", "12"]))
+        } else if path.contains("/c8") {
+            (500, json!({ "error": "boom" }))
+        } else {
+            (200, page(&["10"]))
+        }
     } else {
         (404, json!({ "error": "not_found" }))
     };
@@ -305,6 +321,43 @@ fn switching_chats_keeps_the_socket_and_a_chat_seen_lately_paints_from_the_cache
         server.received.lock().unwrap().iter().filter(|f| f["topic"] == "chat:c1" && f["type"] == "subscribe").count() == 2
     });
     engine.stop();
+}
+
+#[test]
+fn a_page_that_failed_still_waits_to_be_asked_for_after_the_chat_is_read_again() {
+    // c8 fails and holds nothing older than the newest page; c9 gets one message further and then nowhere.
+    for (id, held) in [("c8", 2), ("c9", 3)] {
+        let server = start_server();
+        let (tx, events) = mpsc::channel();
+        let mut probe = Probe::new(events);
+        let engine = Engine::start(client(server.port, TOKEN), tx, Arc::new(|| {}));
+        engine.follow(Some(id), true);
+        probe.wait("the chat and live", |p| p.chat.is_some() && p.statuses.last() == Some(&LiveStatus::Live));
+        engine.load_earlier();
+        probe.wait("the failure", |p| p.chat.as_ref().is_some_and(|c| c.earlier == Earlier::Failed));
+        let state = |p: &Probe| p.chat.as_ref().map(|c| (c.messages.len(), c.next_before.clone(), c.earlier));
+        let failed = Some((held, Some("11".to_string()), Earlier::Failed));
+        assert_eq!(state(&probe), failed, "{id}");
+
+        // Live can no longer resume, so the newest page is read again.
+        probe.chat = None;
+        send(&server, ServerCmd::Send(json!({ "type": "snapshot_required", "topic": format!("chat:{id}"), "reason": "gap" })));
+        probe.wait("the chat read again", |p| p.chat.is_some());
+        assert_eq!(server.chat_requests.load(Ordering::SeqCst), 3, "{id}");
+        assert_eq!(state(&probe), failed, "{id} after the reload");
+
+        // So does opening it again from memory.
+        engine.follow(None, true);
+        probe.chat = None;
+        engine.follow(Some(id), true);
+        probe.wait("the chat again", |p| p.chat.is_some());
+        assert_eq!(state(&probe), failed, "{id} from the cache");
+
+        // Asking is still what reads it again.
+        engine.load_earlier();
+        wait_until("the retry", || server.chat_requests.load(Ordering::SeqCst) == 4);
+        engine.stop();
+    }
 }
 
 /// An engine that is live on the sidebar, with these liveness timings.

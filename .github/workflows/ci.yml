@@ -361,7 +361,7 @@ jobs:
       - name: Build sandboxd for the codemode sub-test
         working-directory: services/sandboxd
         run: cargo build
-      - run: pnpm --filter @pim/worker exec vitest run test/workerd-e2e.test.ts
+      - run: pnpm --filter @pim/worker exec vitest run test/workerd-e2e.test.ts test/family-workerd.test.ts
         env:
           PIM_WORKERD_E2E_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
           PIM_S3_ENDPOINT: http://127.0.0.1:9000

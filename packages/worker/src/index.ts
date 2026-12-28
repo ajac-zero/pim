@@ -2,6 +2,7 @@ import "./workerd-globals.ts";
 import { workerFetch } from "./fetch.ts";
 import type { WorkerEnv } from "./env.ts";
 
+export { ConversationFamilyDO } from "./do/family.ts";
 export { LiveRelayDO } from "./do/live-relay.ts";
 export { MaintenanceDO } from "./do/maintenance.ts";
 export { RunnerDO } from "./do/runner.ts";

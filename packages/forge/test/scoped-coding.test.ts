@@ -2,12 +2,14 @@
 // registration path, a thread started on it is pinned to that computer (replays make no duplicate), a
 // vendor-cloud harness is refused there instead of falling back, explicit checks record structured command
 // telemetry with real durations, and interrupt/archive/discard each mean exactly one thing.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { WorkspaceBusyError } from "@pim/coding/workspace/types";
 import { ada, ScriptedPort, startReq, stack } from "./stack";
 import { outpostPoolId, type OutpostDestinationInfo } from "../src/forge";
+import { LocalSandboxProvider } from "../src/local-sandbox";
 
 const waitFor = async (check: () => Promise<boolean> | boolean, label: string, timeoutMs = 10_000) => {
 	const deadline = Date.now() + timeoutMs;
@@ -491,5 +493,55 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 	it("says what a thread waits on without guessing: queued is capacity, provisioning is provisioning, a running turn is unknown", async () => {
 		const { threadId } = await s.forge.start(ada, startReq(`scoped-wait-${++n}`, { harness: "pi" }));
 		expect((await s.forge.status(ada, threadId)).waiting).toEqual({ kind: "provisioning" });
+	});
+
+	it("retries transient /proc EACCES on Linux execve transitions while still failing closed on persistent EACCES or busy processes", async () => {
+		if (process.platform !== "linux" || process.getuid?.() === 0) return;
+		const root = mkdtempSync(join(tmpdir(), "pim-local-proc-eacces-"));
+		const procDir = join(root, "proc");
+		const pidDir = join(procDir, "999999");
+		const envPath = join(pidDir, "environ");
+		try {
+			mkdirSync(join(pidDir, "fd"), { recursive: true });
+			writeFileSync(join(pidDir, "stat"), "999999 (node) R 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n");
+			writeFileSync(join(pidDir, "comm"), "node\n");
+			symlinkSync("/tmp", join(pidDir, "cwd"));
+			writeFileSync(envPath, "HOME=/tmp/unrelated\0");
+
+			const sb = new LocalSandboxProvider(join(root, "sandboxes"), { procRoot: procDir });
+			const handle = await sb.create("eacces-tag");
+
+			// 1. Persistent EACCES on a live process must fail closed (`quiesce_unverifiable`).
+			chmodSync(envPath, 0o000);
+			await expect(sb.quiesce(handle)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "quiesce_unverifiable",
+			);
+
+			// 2. Transient EACCES that clears within the retry window succeeds when the process is unrelated.
+			const timer1 = setTimeout(() => chmodSync(envPath, 0o400), 25);
+			try {
+				const q = await sb.quiesce(handle);
+				await sb.unfreeze(handle, q);
+			} finally {
+				clearTimeout(timer1);
+			}
+
+			// 3. Transient EACCES that clears onto a process belonging to this sandbox still rejects as busy.
+			const sandboxHome = join(handle.id, "home");
+			chmodSync(envPath, 0o600);
+			writeFileSync(envPath, `HOME=${sandboxHome}\0`);
+			chmodSync(envPath, 0o000);
+			const timer2 = setTimeout(() => chmodSync(envPath, 0o400), 25);
+			try {
+				await expect(sb.quiesce(handle)).rejects.toSatisfy(
+					(err: unknown) => err instanceof WorkspaceBusyError && err.code === "session_busy",
+				);
+			} finally {
+				clearTimeout(timer2);
+			}
+		} finally {
+			chmodSync(envPath, 0o600);
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });

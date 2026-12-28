@@ -186,11 +186,33 @@ export class LocalSandboxProvider implements ComputeProvider {
 		}
 	}
 
-	private async isExitingOrZombie(pidName: string): Promise<{ gone: boolean; state: string }> {
-		const first = await this.inspectProcState(pidName);
-		if (first.gone) return first;
-		await new Promise((r) => setTimeout(r, 15));
-		return this.inspectProcState(pidName);
+	/**
+	 * Reads one `/proc/<pid>/...` entry fail-closed. On Linux, a same-UID process in the middle of `execve()` or
+	 * `do_exit()` can briefly return `EACCES` before becoming readable again or transitioning to zombie/gone; retry
+	 * briefly and re-attempt the actual read before failing closed with `quiesce_unverifiable`.
+	 */
+	private async readProcEntry<T>(pidName: string, entryPath: string, read: () => Promise<T>): Promise<{ gone: true } | { gone: false; value: T }> {
+		const isGone = (err: any) => err?.code === "ENOENT" || err?.code === "ESRCH";
+		const retryDelaysMs = [15, 30, 50, 80];
+		for (let attempt = 0; ; attempt++) {
+			try {
+				return { gone: false, value: await read() };
+			} catch (err: any) {
+				if (isGone(err)) return { gone: true };
+				if (err?.code === "EACCES") {
+					const check = await this.inspectProcState(pidName);
+					if (check.gone) return { gone: true };
+					if (attempt < retryDelaysMs.length) {
+						await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+						continue;
+					}
+					const comm = await this.readProcComm(pidName);
+					throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${entryPath}${comm ? ` (${comm})` : ""} state=${check.state} (${err.code}); refusing to assume quiescence`);
+				}
+				const comm = await this.readProcComm(pidName);
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${entryPath}${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
+			}
+		}
 	}
 
 	/** Fail-closed process quiescence verification: requires Linux + tini subreaper + current-boot ownership + readable /proc (checking cwd, environ, and open fds). Never returns 0 on platform/restart/live permission failure! */
@@ -235,77 +257,40 @@ export class LocalSandboxProvider implements ComputeProvider {
 			if (initial.gone) continue;
 			let matched = false;
 			let skipPid = false;
-			try {
-				const cwd = await fsp.readlink(`${this.procRoot}/${name}/cwd`);
-				if (cwd === workDir || cwd.startsWith(prefix)) matched = true;
-			} catch (err: any) {
-				if (isGone(err)) continue;
-				if (err?.code === "EACCES") {
-					const check = await this.isExitingOrZombie(name);
-					if (check.gone) continue;
-					const comm = await this.readProcComm(name);
-					throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/cwd${comm ? ` (${comm})` : ""} state=${check.state} (${err.code}); refusing to assume quiescence`);
-				}
-				const comm = await this.readProcComm(name);
-				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/cwd${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
-			}
+			const cwdPath = `${this.procRoot}/${name}/cwd`;
+			const cwdRes = await this.readProcEntry(name, cwdPath, () => fsp.readlink(cwdPath));
+			if (cwdRes.gone) continue;
+			if (cwdRes.value === workDir || cwdRes.value.startsWith(prefix)) matched = true;
 			if (matched) {
 				count++;
 				continue;
 			}
-			try {
-				const envText = await fsp.readFile(`${this.procRoot}/${name}/environ`, "utf8");
-				if (envText.includes(homeMarker)) matched = true;
-			} catch (err: any) {
-				if (isGone(err)) continue;
-				if (err?.code === "EACCES") {
-					const check = await this.isExitingOrZombie(name);
-					if (check.gone) continue;
-					const comm = await this.readProcComm(name);
-					throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/environ${comm ? ` (${comm})` : ""} state=${check.state} (${err.code}); refusing to assume quiescence`);
-				}
-				const comm = await this.readProcComm(name);
-				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/environ${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
-			}
+			const envPath = `${this.procRoot}/${name}/environ`;
+			const envRes = await this.readProcEntry(name, envPath, () => fsp.readFile(envPath, "utf8"));
+			if (envRes.gone) continue;
+			if (envRes.value.includes(homeMarker)) matched = true;
 			if (matched) {
 				count++;
 				continue;
 			}
-			try {
-				const fds = await fsp.readdir(`${this.procRoot}/${name}/fd`);
-				for (const fd of fds) {
-					try {
-						const target = await fsp.readlink(`${this.procRoot}/${name}/fd/${fd}`);
-						if (target === workDir || target.startsWith(prefix)) {
-							matched = true;
-							break;
-						}
-					} catch (fdErr: any) {
-						if (isGone(fdErr)) continue;
-						if (fdErr?.code === "EACCES") {
-							const check = await this.isExitingOrZombie(name);
-							if (check.gone) {
-								skipPid = true;
-								break;
-							}
-							const comm = await this.readProcComm(name);
-							throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd/${fd}${comm ? ` (${comm})` : ""} state=${check.state} (${fdErr.code}); refusing to assume quiescence`);
-						}
-						const comm = await this.readProcComm(name);
-						throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd/${fd}${comm ? ` (${comm})` : ""} (${fdErr?.code ?? fdErr?.message}); refusing to assume quiescence`);
+			const fdDirPath = `${this.procRoot}/${name}/fd`;
+			const fdsRes = await this.readProcEntry(name, fdDirPath, () => fsp.readdir(fdDirPath));
+			if (fdsRes.gone) continue;
+			for (const fd of fdsRes.value) {
+				const fdPath = `${fdDirPath}/${fd}`;
+				const targetRes = await this.readProcEntry(name, fdPath, () => fsp.readlink(fdPath));
+				if (targetRes.gone) {
+					const check = await this.inspectProcState(name);
+					if (check.gone) {
+						skipPid = true;
+						break;
 					}
+					continue;
 				}
-			} catch (err: any) {
-				if (err instanceof WorkspaceBusyError) throw err;
-				if (isGone(err)) continue;
-				if (err?.code === "EACCES") {
-					const check = await this.isExitingOrZombie(name);
-					if (check.gone) continue;
-					const comm = await this.readProcComm(name);
-					throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd${comm ? ` (${comm})` : ""} state=${check.state} (${err.code}); refusing to assume quiescence`);
+				if (targetRes.value === workDir || targetRes.value.startsWith(prefix)) {
+					matched = true;
+					break;
 				}
-				const comm = await this.readProcComm(name);
-				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
 			}
 			if (skipPid) continue;
 			if (matched) count++;

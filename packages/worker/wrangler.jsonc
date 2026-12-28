@@ -5,6 +5,7 @@
 	// - MaintenanceDO wakes on an exact-deadline alarm for triggers and retries.
 	// - RunnerDO drains commands, projections and task settlements when woken, then sleeps.
 	// - SandboxdContainerDO runs each owner's sandboxd sidecar as a container (below).
+	// - ConversationFamilyDO runs one conversation family's agent on its own SQLite; nothing routes to it yet.
 	// Postgres is reached with `pg` over the Neon `-pooler` endpoint (PIM_DATABASE_URL)
 	// or a Hyperdrive connection string (the DB binding below). Objects live in R2
 	// (the OBJECTS binding) or, with PIM_S3_* set, in any S3-compatible store.
@@ -15,14 +16,16 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "pim",
 	"main": "src/index.ts",
-	"compatibility_date": "2025-04-01",
+	// pi-durable uses `FinalizationRegistry` as it loads, which workerd has from 2025-05-05.
+	"compatibility_date": "2025-05-05",
 	"compatibility_flags": ["nodejs_compat"],
 	"durable_objects": {
 		"bindings": [
 			{ "name": "LIVE_RELAY", "class_name": "LiveRelayDO" },
 			{ "name": "MAINTENANCE", "class_name": "MaintenanceDO" },
 			{ "name": "RUNNER", "class_name": "RunnerDO" },
-			{ "name": "SANDBOXD", "class_name": "SandboxdContainerDO" }
+			{ "name": "SANDBOXD", "class_name": "SandboxdContainerDO" },
+			{ "name": "FAMILY", "class_name": "ConversationFamilyDO" }
 		]
 	},
 	"migrations": [
@@ -33,6 +36,10 @@
 		{
 			"tag": "v2",
 			"new_sqlite_classes": ["SandboxdContainerDO"]
+		},
+		{
+			"tag": "v3",
+			"new_sqlite_classes": ["ConversationFamilyDO"]
 		}
 	],
 	"containers": [

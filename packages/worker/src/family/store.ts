@@ -1,0 +1,310 @@
+/**
+ * What a conversation family's Durable Object keeps beside pi's tables in the same SQLite database: the scope it is bound to, the
+ * commands it has admitted, the transcript as clients read it, and the bounded log of live events. `record` runs inside each commit's
+ * transaction, so no projector and no PostgreSQL read stands between a commit and a client. A commit that only streamed more of an
+ * answer carries no value (`progress-markers`); `progress` then takes the answer as it is now. The log is Live's `EventLog`, and its
+ * cursors are the usual `partition:version:commitSeq`.
+ */
+import type { PartitionId } from "@pim/contracts/identity";
+import { type ProjectionCursor, serializeCursor } from "@pim/contracts/live-seam";
+import { chatTopic, type LiveEvent } from "@pim/live/contracts";
+import type { EventLog, Resolved } from "@pim/live/server/log-store";
+import { type DurableSqliteStorage, rows, type SqlValue } from "@pim/runtime/sqlite-db";
+import type { SourceChange, SourceCommit, SourceProgress } from "@pim/runtime/sqlite-outbox";
+import { partialId } from "@pim/server/runtime-source";
+import { projectEntries, type TranscriptMessage } from "@pim/shared/transcript";
+
+/** The one owner and partition an object serves. `home` holds conversation 1; every other partition is a `family`. */
+export type FamilyScope = { readonly ownerId: string; readonly partitionId: string; readonly kind: "home" | "family" };
+
+export type StoredCommand = { readonly seq: number; readonly fingerprint: string; readonly body: string; readonly state: "accepted" | "done" | "refused"; readonly result: string | null };
+
+/** One page of a chat, in the shape of Live's `/snapshot/chat/<id>`, plus whether its agent is at work. */
+export type FamilySnapshot = {
+	messages: (TranscriptMessage & { partial: boolean; uiState: Record<string, unknown> })[];
+	nextBefore: string | null;
+	queue: unknown[];
+	busy: boolean;
+	liveCursor: string | null;
+};
+
+const PROJECTION_VERSION = 1;
+/** Live events kept per chat. A cursor older than these gets `snapshot_required`. */
+const RETAINED = 500;
+/** JSON longer than this is kept in several rows: a Durable Object limits the size of one. */
+const PART = 500_000;
+
+const SCHEMA = [
+	"CREATE TABLE IF NOT EXISTS pim_host_scope (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), owner_id TEXT NOT NULL, partition_id TEXT NOT NULL, kind TEXT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS pim_host_commands (seq INTEGER PRIMARY KEY AUTOINCREMENT, command_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'accepted', result TEXT)",
+	// `published` says the chat is in PostgreSQL's directory, which is how anything else finds it.
+	"CREATE TABLE IF NOT EXISTS pim_host_chats (conversation_id INTEGER PRIMARY KEY, public_chat_id TEXT NOT NULL UNIQUE, published INTEGER NOT NULL DEFAULT 0, busy INTEGER NOT NULL DEFAULT 0, queue TEXT NOT NULL DEFAULT '[]')",
+	// The answer still being written is the row with the conversation's negative `partialId`.
+	"CREATE TABLE IF NOT EXISTS pim_host_messages (conversation_id INTEGER NOT NULL, entry_id INTEGER NOT NULL, part INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (conversation_id, entry_id, part))",
+	"CREATE TABLE IF NOT EXISTS pim_host_live (topic TEXT NOT NULL, seq INTEGER NOT NULL, part INTEGER NOT NULL, commit_seq INTEGER NOT NULL, kind TEXT NOT NULL, replaceable TEXT, data TEXT NOT NULL, PRIMARY KEY (topic, seq, part))",
+	"CREATE INDEX IF NOT EXISTS pim_host_live_by_commit ON pim_host_live (topic, commit_seq)",
+	// A person's decision, kept until the parked call it wakes has been seen to wake.
+	"CREATE TABLE IF NOT EXISTS pim_host_signals (approval_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, settled INTEGER NOT NULL DEFAULT 0)",
+];
+
+type Emitted = { kind: string; data: unknown; replaceable?: string };
+
+function parts(text: string): string[] {
+	const out: string[] = [];
+	for (let start = 0; start < text.length; ) {
+		let end = Math.min(start + PART, text.length);
+		// A split surrogate pair would be stored as two replacement characters.
+		const last = text.charCodeAt(end - 1);
+		if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+		out.push(text.slice(start, end));
+		start = end;
+	}
+	return out;
+}
+
+export class FamilyStore implements EventLog {
+	readonly #db: DurableSqliteStorage;
+	readonly #retain: number;
+
+	constructor(storage: DurableSqliteStorage, options: { retain?: number } = {}) {
+		this.#db = storage;
+		this.#retain = options.retain ?? RETAINED;
+		for (const statement of SCHEMA) storage.sql.exec(statement);
+	}
+
+	#rows<T>(query: string, ...bindings: SqlValue[]): T[] {
+		return rows<T>(this.#db, query, ...bindings);
+	}
+
+	scope(): FamilyScope | undefined {
+		const row = this.#rows<{ owner_id: string; partition_id: string; kind: FamilyScope["kind"] }>("SELECT owner_id, partition_id, kind FROM pim_host_scope WHERE singleton = 1")[0];
+		return row && { ownerId: row.owner_id, partitionId: row.partition_id, kind: row.kind };
+	}
+
+	/** Bind the object to its scope. It is bound once; a second binding changes nothing. */
+	bind(scope: FamilyScope): void {
+		this.#db.sql.exec("INSERT INTO pim_host_scope (singleton, owner_id, partition_id, kind) VALUES (1, ?, ?, ?) ON CONFLICT DO NOTHING", scope.ownerId, scope.partitionId, scope.kind);
+	}
+
+	// ---- commands ----
+
+	command(commandId: string): StoredCommand | undefined {
+		return this.#rows<StoredCommand>("SELECT seq, fingerprint, body, state, result FROM pim_host_commands WHERE command_id = ?", commandId)[0];
+	}
+
+	accept(commandId: string, fingerprint: string, body: string): void {
+		this.#db.sql.exec("INSERT INTO pim_host_commands (command_id, fingerprint, body) VALUES (?, ?, ?)", commandId, fingerprint, body);
+	}
+
+	pendingCommands(): StoredCommand[] {
+		return this.#rows<StoredCommand>("SELECT seq, fingerprint, body, state, result FROM pim_host_commands WHERE state = 'accepted' ORDER BY seq");
+	}
+
+	finish(seq: number, state: "done" | "refused", result: unknown): void {
+		this.#db.sql.exec("UPDATE pim_host_commands SET state = ?, result = ? WHERE seq = ?", state, JSON.stringify(result ?? null), seq);
+	}
+
+	// ---- chats and decisions ----
+
+	conversationOf(publicChatId: string): number | undefined {
+		return this.#rows<{ conversation_id: number }>("SELECT conversation_id FROM pim_host_chats WHERE public_chat_id = ?", publicChatId)[0]?.conversation_id;
+	}
+
+	chatOf(conversationId: number): string | null {
+		return this.#rows<{ public_chat_id: string }>("SELECT public_chat_id FROM pim_host_chats WHERE conversation_id = ?", conversationId)[0]?.public_chat_id ?? null;
+	}
+
+	unpublished(): { conversationId: number; publicChatId: string }[] {
+		return this.#rows<{ conversation_id: number; public_chat_id: string }>("SELECT conversation_id, public_chat_id FROM pim_host_chats WHERE published = 0 ORDER BY conversation_id").map((row) => ({ conversationId: row.conversation_id, publicChatId: row.public_chat_id }));
+	}
+
+	published(conversationId: number): void {
+		this.#db.sql.exec("UPDATE pim_host_chats SET published = 1 WHERE conversation_id = ?", conversationId);
+	}
+
+	signal(approvalId: string, taskId: number): void {
+		this.#db.sql.exec("INSERT INTO pim_host_signals (approval_id, task_id) VALUES (?, ?) ON CONFLICT DO NOTHING", approvalId, taskId);
+	}
+
+	unsettledSignals(): { approvalId: string; taskId: number }[] {
+		return this.#rows<{ approval_id: string; task_id: number }>("SELECT approval_id, task_id FROM pim_host_signals WHERE settled = 0").map((row) => ({ approvalId: row.approval_id, taskId: row.task_id }));
+	}
+
+	settle(approvalId: string): void {
+		this.#db.sql.exec("UPDATE pim_host_signals SET settled = 1 WHERE approval_id = ?", approvalId);
+	}
+
+	// ---- the transcript and the live log, written with each commit ----
+
+	/** Apply one commit to the chats' transcripts and append its live events. Synchronous: it runs in the commit's transaction. Returns the topics that have new events. */
+	record(commit: SourceCommit): string[] {
+		const events = new Map<string, Emitted[]>();
+		const emit = (publicChatId: string, event: Emitted) => {
+			const topic = chatTopic(publicChatId);
+			events.set(topic, [...(events.get(topic) ?? []), event]);
+		};
+		for (const change of commit.changes) {
+			if (change.type === "conversation") this.#db.sql.exec("INSERT INTO pim_host_chats (conversation_id, public_chat_id) VALUES (?, ?) ON CONFLICT DO NOTHING", change.id, change.publicChatId);
+		}
+		// Entries before documents: a committed answer takes the place of its partial.
+		for (const change of commit.changes) if (change.type === "entry") this.#recordEntry(change, (event) => emit(change.publicChatId, event));
+		for (const change of commit.changes) {
+			if (change.type === "document" && change.publicChatId !== undefined) this.#recordDocument(change, (event) => emit(change.publicChatId!, event));
+		}
+		for (const [topic, list] of events) this.#appendLive(topic, commit.seq, list);
+		return [...events.keys()];
+	}
+
+	/** Take a chat's live document as it is now, after commit `commitSeq` streamed more into it. Returns the topic when it has a new event. */
+	progress(commitSeq: number, { conversationId, publicChatId }: SourceProgress, live: unknown): string | undefined {
+		return this.#db.transactionSync(() => {
+			const events: Emitted[] = [];
+			this.#recordLive(conversationId, live, (event) => events.push(event));
+			if (events.length === 0) return undefined;
+			const topic = chatTopic(publicChatId);
+			this.#appendLive(topic, commitSeq, events);
+			return topic;
+		});
+	}
+
+	#recordEntry(change: Extract<SourceChange, { type: "entry" }>, emit: (event: Emitted) => void): void {
+		const { conversationId, record } = change;
+		const omitted = (record.edits ?? []).flatMap((edit) => (edit.action === "omit" ? [Number(edit.target)] : []));
+		for (const id of omitted) this.#drop(conversationId, id);
+		if (omitted.length > 0) emit({ kind: "message.removed", data: { ids: omitted.map(String) } });
+		for (const message of projectEntries([record])) {
+			const answer = message.role === "assistant";
+			if (answer) this.#drop(conversationId, partialId(conversationId));
+			this.#put(conversationId, Number(message.id), JSON.stringify(message));
+			emit({ kind: "message", data: { message, partial: false, ...(answer ? { replaces: String(partialId(conversationId)) } : {}) } });
+		}
+	}
+
+	#recordDocument(change: Extract<SourceChange, { type: "document" }>, emit: (event: Emitted) => void): void {
+		const conversationId = change.conversationId!;
+		if (change.record.kind === "pi.inbox") {
+			const items = (change.content?.value as { items?: { mode: string }[] } | undefined)?.items?.filter((item) => item.mode !== "write") ?? [];
+			const queue = JSON.stringify(items);
+			if (this.#chat(conversationId).queue === queue) return;
+			this.#db.sql.exec("UPDATE pim_host_chats SET queue = ? WHERE conversation_id = ?", queue, conversationId);
+			emit({ kind: "queue", data: { items }, replaceable: "queue" });
+			return;
+		}
+		if (change.record.kind === "pi.live") this.#recordLive(conversationId, change.content?.value, emit);
+	}
+
+	/** The answer being written and whether the agent is at work, from a conversation's `pi.live`. */
+	#recordLive(conversationId: number, value: unknown, emit: (event: Emitted) => void): void {
+		const live = value as { run?: unknown; generation?: { message?: unknown } } | undefined;
+		const id = partialId(conversationId);
+		const writing = live?.generation?.message;
+		const message = writing === undefined ? undefined : projectEntries([{ id, kind: "pi.assistant", model: [writing] } as never])[0];
+		if (message !== undefined) {
+			const text = JSON.stringify(message);
+			if (this.#message(conversationId, id) !== text) {
+				this.#drop(conversationId, id);
+				this.#put(conversationId, id, text);
+				emit({ kind: "message.partial", data: { message, partial: true }, replaceable: `entry:${message.id}` });
+			}
+		} else if (this.#drop(conversationId, id)) emit({ kind: "message.removed", data: { ids: [String(id)] } });
+		const busy = live?.run !== undefined;
+		if (Boolean(this.#chat(conversationId).busy) !== busy) {
+			this.#db.sql.exec("UPDATE pim_host_chats SET busy = ? WHERE conversation_id = ?", busy ? 1 : 0, conversationId);
+			emit({ kind: "meta", data: { busy }, replaceable: "meta" });
+		}
+	}
+
+	#chat(conversationId: number): { busy: number; queue: string } {
+		return this.#rows<{ busy: number; queue: string }>("SELECT busy, queue FROM pim_host_chats WHERE conversation_id = ?", conversationId)[0]!;
+	}
+
+	#message(conversationId: number, entryId: number): string | undefined {
+		const found = this.#rows<{ data: string }>("SELECT data FROM pim_host_messages WHERE conversation_id = ? AND entry_id = ? ORDER BY part", conversationId, entryId);
+		return found.length === 0 ? undefined : found.map((row) => row.data).join("");
+	}
+
+	#put(conversationId: number, entryId: number, text: string): void {
+		for (const [part, data] of parts(text).entries()) this.#db.sql.exec("INSERT INTO pim_host_messages (conversation_id, entry_id, part, data) VALUES (?, ?, ?, ?)", conversationId, entryId, part, data);
+	}
+
+	#drop(conversationId: number, entryId: number): boolean {
+		return this.#rows("DELETE FROM pim_host_messages WHERE conversation_id = ? AND entry_id = ? RETURNING part", conversationId, entryId).length > 0;
+	}
+
+	#appendLive(topic: string, commitSeq: number, list: Emitted[]): void {
+		const only = list.length === 1 ? list[0] : undefined;
+		const seq = this.#head(topic) + 1;
+		const data = JSON.stringify(only ? only.data : { events: list.map(({ kind, data }) => ({ kind, data })) });
+		for (const [part, text] of parts(data).entries()) {
+			this.#db.sql.exec("INSERT INTO pim_host_live (topic, seq, part, commit_seq, kind, replaceable, data) VALUES (?, ?, ?, ?, ?, ?, ?)", topic, seq, part, commitSeq, only?.kind ?? "batch", only?.replaceable ?? null, text);
+		}
+		this.#db.sql.exec("DELETE FROM pim_host_live WHERE topic = ? AND seq <= ?", topic, seq - this.#retain);
+	}
+
+	#head(topic: string): number {
+		return this.#rows<{ head: number | null }>("SELECT max(seq) AS head FROM pim_host_live WHERE topic = ?", topic)[0]?.head ?? 0;
+	}
+
+	#cursor(commitSeq: number): ProjectionCursor {
+		return { partitionId: this.scope()!.partitionId as PartitionId, projectionVersion: PROJECTION_VERSION, commitSeq: BigInt(commitSeq) };
+	}
+
+	/** The cursor of commit `commitSeq`, as it travels in frames. */
+	cursorText(commitSeq: number): string {
+		return serializeCursor(this.#cursor(commitSeq));
+	}
+
+	/** The newest `limit` messages of a chat older than `before`, oldest first, read with the cursor they are as of. */
+	page(publicChatId: string, options: { before?: string; limit?: number } = {}): FamilySnapshot {
+		const conversationId = this.conversationOf(publicChatId)!;
+		const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
+		const before = options.before === undefined ? Number.MAX_SAFE_INTEGER : Number(options.before);
+		const found = this.#rows<{ entry_id: number }>("SELECT DISTINCT entry_id FROM pim_host_messages WHERE conversation_id = ? AND entry_id > 0 AND entry_id < ? ORDER BY entry_id DESC LIMIT ?", conversationId, before, limit + 1);
+		const shown = found.slice(0, limit).reverse();
+		const read = (entryId: number, partial: boolean) => ({ ...(JSON.parse(this.#message(conversationId, entryId)!) as TranscriptMessage), partial, uiState: {} });
+		const messages = shown.map((row) => read(row.entry_id, false));
+		if (options.before === undefined && this.#message(conversationId, partialId(conversationId)) !== undefined) messages.push(read(partialId(conversationId), true));
+		const chat = this.#chat(conversationId);
+		const newest = this.#rows<{ commit_seq: number }>("SELECT commit_seq FROM pim_host_live WHERE topic = ? ORDER BY seq DESC LIMIT 1", chatTopic(publicChatId))[0];
+		return {
+			messages,
+			nextBefore: found.length > limit ? String(shown[0]!.entry_id) : null,
+			queue: JSON.parse(chat.queue) as unknown[],
+			busy: Boolean(chat.busy),
+			liveCursor: newest ? this.cursorText(newest.commit_seq) : null,
+		};
+	}
+
+	// ---- Live's EventLog. The object's storage is one owner's, so the owner is not part of any query. ----
+
+	/** Events are written by `record`, in the commit's own transaction. */
+	async append(): Promise<void> {}
+
+	async bounds(_ownerId: string, topic: string): Promise<{ head: number; min: number | null }> {
+		return { head: this.#head(topic), min: this.#rows<{ min: number | null }>("SELECT min(seq) AS min FROM pim_host_live WHERE topic = ?", topic)[0]?.min ?? null };
+	}
+
+	async read(_ownerId: string, topic: string, after: number, limit: number): Promise<LiveEvent[]> {
+		const found = this.#rows<{ seq: number; commit_seq: number; kind: string; replaceable: string | null; data: string }>(
+			"SELECT seq, commit_seq, kind, replaceable, data FROM pim_host_live WHERE topic = ? AND seq IN (SELECT DISTINCT seq FROM pim_host_live WHERE topic = ? AND seq > ? ORDER BY seq LIMIT ?) ORDER BY seq, part",
+			topic,
+			topic,
+			after,
+			limit,
+		);
+		const bySeq = new Map<number, typeof found>();
+		for (const row of found) bySeq.set(row.seq, [...(bySeq.get(row.seq) ?? []), row]);
+		return [...bySeq].map(([seq, split]) => ({ topic, seq, cursor: this.#cursor(split[0]!.commit_seq), kind: split[0]!.kind, replaceableKey: split[0]!.replaceable, data: JSON.parse(split.map((row) => row.data).join("")) }));
+	}
+
+	async heads(_ownerId: string, topics: string[]): Promise<Map<string, number>> {
+		return new Map(topics.map((topic) => [topic, this.#head(topic)] as const).filter(([, head]) => head > 0));
+	}
+
+	async resolve(_ownerId: string, topic: string, cursor: ProjectionCursor): Promise<Resolved> {
+		if (cursor.partitionId !== this.scope()?.partitionId) return { missing: "expired" };
+		if (cursor.projectionVersion !== PROJECTION_VERSION) return { missing: "projection_version" };
+		const row = this.#rows<{ seq: number }>("SELECT seq FROM pim_host_live WHERE topic = ? AND commit_seq = ? LIMIT 1", topic, Number(cursor.commitSeq))[0];
+		return row ? { seq: row.seq } : { missing: "expired" };
+	}
+}

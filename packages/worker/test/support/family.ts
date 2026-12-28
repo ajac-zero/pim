@@ -1,0 +1,180 @@
+/**
+ * The stand-ins the conversation family's workerd test runs against: a model whose streamed answers the test writes chunk by chunk, an external service that records
+ * what reaches it, and a TCP proxy in front of PostgreSQL that counts statements and can be cut. None of them is production evidence about a provider or a network.
+ */
+import { connect, createServer, type Socket } from "node:net";
+import { Response, WebSocketPair } from "miniflare";
+
+/** One model request that answers as the test says. */
+export class Turn {
+	#controller!: ReadableStreamDefaultController<Uint8Array>;
+	#done = false;
+	readonly stream: ReadableStream<Uint8Array>;
+
+	constructor(
+		readonly lastUser: string,
+		readonly toolResult: string | undefined,
+	) {
+		this.stream = new ReadableStream<Uint8Array>({ start: (controller) => void (this.#controller = controller) });
+	}
+
+	#send(data: unknown): void {
+		if (this.#done) return;
+		try {
+			this.#controller.enqueue(new TextEncoder().encode(`data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`));
+		} catch {
+			// The request was dropped: the run was stopped, or the object that asked is gone.
+			this.#done = true;
+		}
+	}
+
+	#chunk(delta: unknown, finish: string | null = null): void {
+		this.#send({ id: "c1", object: "chat.completion.chunk", created: 0, model: "stand-in", choices: [{ index: 0, delta, finish_reason: finish }], ...(finish ? { usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } } : {}) });
+	}
+
+	write(content: string): void {
+		this.#chunk({ role: "assistant", content });
+	}
+
+	call(name: string, args: unknown): void {
+		this.#chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+		this.#end("tool_calls");
+	}
+
+	finish(content = ""): void {
+		if (content) this.write(content);
+		this.#end("stop");
+	}
+
+	#end(reason: string): void {
+		this.#chunk({}, reason);
+		this.#send("[DONE]");
+		if (this.#done) return;
+		this.#done = true;
+		this.#controller.close();
+	}
+}
+
+const textOf = (message: { content?: string | { text?: string }[] } | undefined) => (typeof message?.content === "string" ? message.content : (message?.content ?? []).map((part) => part.text ?? "").join(""));
+
+export class StandInModel {
+	/** Every request of a chat's agent, in order; the test answers them. */
+	readonly turns: Turn[] = [];
+
+	async handle(request: { json(): Promise<unknown> }): Promise<Response> {
+		const body = (await request.json()) as { tools?: unknown[]; messages: { role: string; content?: string | { text?: string }[] }[] };
+		const lastUser = body.messages.findLastIndex((message) => message.role === "user");
+		const tool = body.messages.slice(lastUser + 1).findLast((message) => message.role === "tool");
+		const turn = new Turn(textOf(body.messages[lastUser]), tool === undefined ? undefined : textOf(tool));
+		// A utility model's side job (a progress line) has no tools and is answered at once.
+		if (!body.tools?.length) turn.finish("ok");
+		else this.turns.push(turn);
+		return new Response(turn.stream as never, { headers: { "content-type": "text/event-stream" } });
+	}
+}
+
+/** An external service: every request that reaches it is kept, and answered only when the test releases it. */
+export class StandInService {
+	readonly requests: { method: string; key: string | null; body: string }[] = [];
+
+	async handle(request: { method: string; headers: { get(name: string): string | null }; text(): Promise<string> }): Promise<Response> {
+		this.requests.push({ method: request.method, key: request.headers.get("idempotency-key"), body: await request.text() });
+		// Never answers: the effect happened and its outcome is unknown to the caller, as when the caller dies.
+		return new Promise<Response>(() => {});
+	}
+}
+
+/** A WebSocket the Worker opens (to the sandboxd stand-in), carried from Miniflare's outbound hook to Node. */
+export async function proxySocket(url: string): Promise<Response> {
+	const upstream = new WebSocket(url.replace(/^http/, "ws"));
+	const [client, server] = Object.values(new WebSocketPair());
+	server!.accept();
+	upstream.addEventListener("message", (event) => server!.send(event.data as string));
+	upstream.addEventListener("close", () => server!.close());
+	await new Promise((resolve, reject) => {
+		upstream.addEventListener("open", resolve, { once: true });
+		upstream.addEventListener("error", reject, { once: true });
+	});
+	server!.addEventListener("message", (event) => upstream.send(event.data as string));
+	server!.addEventListener("close", () => upstream.close());
+	return new Response(null, { status: 101, webSocket: client });
+}
+
+export class PostgresProxy {
+	/** Statements sent: simple queries and executions of prepared ones, transaction control included. */
+	statements = 0;
+	connections = 0;
+	/** While set, a prepared statement that names this table is sent on naming one that does not exist, so PostgreSQL refuses it. */
+	failOn: string | undefined;
+	#down = false;
+	#sockets = new Set<Socket>();
+	#server = createServer((client) => this.#serve(client));
+	#target: URL;
+	port = 0;
+
+	constructor(target: string) {
+		this.#target = new URL(target);
+	}
+
+	async start(): Promise<string> {
+		await new Promise<void>((resolve) => this.#server.listen(0, "127.0.0.1", resolve));
+		this.port = (this.#server.address() as { port: number }).port;
+		const url = new URL(this.#target);
+		url.hostname = "127.0.0.1";
+		url.port = String(this.port);
+		return url.toString();
+	}
+
+	/** Make PostgreSQL unreachable, or reachable again. */
+	down(value: boolean): void {
+		this.#down = value;
+		if (value) for (const socket of this.#sockets) socket.destroy();
+	}
+
+	#serve(client: Socket): void {
+		if (this.#down) return void client.destroy();
+		this.connections++;
+		const server = connect(Number(this.#target.port || 5432), this.#target.hostname);
+		this.#sockets.add(client).add(server);
+		client.setNoDelay(true);
+		server.setNoDelay(true);
+		let buffer = Buffer.alloc(0);
+		let started = false;
+		client.on("data", (chunk) => {
+			buffer = Buffer.concat([buffer, chunk]);
+			const whole: Buffer[] = [];
+			for (;;) {
+				// The startup message has no type byte; every later one is a type and a length.
+				const head = started ? 1 : 0;
+				if (buffer.length < head + 4) break;
+				const length = head + buffer.readUInt32BE(head);
+				if (buffer.length < length) break;
+				const message = buffer.subarray(0, length);
+				buffer = buffer.subarray(length);
+				const type = started ? String.fromCharCode(message[0]!) : "";
+				started = true;
+				if (type === "Q" || type === "E") this.statements++;
+				// The same length, so the message stays well formed.
+				const at = type === "P" && this.failOn ? message.indexOf(this.failOn) : -1;
+				if (at >= 0) message.write("zz", at);
+				whole.push(message);
+			}
+			// Sent on together, as they arrived, so the proxy adds no stalls of its own.
+			if (whole.length > 0) server.write(Buffer.concat(whole));
+		});
+		server.on("data", (chunk) => client.write(chunk));
+		for (const socket of [client, server]) {
+			socket.on("error", () => {});
+			socket.on("close", () => {
+				client.destroy();
+				server.destroy();
+				this.#sockets.delete(socket);
+			});
+		}
+	}
+
+	async stop(): Promise<void> {
+		this.down(true);
+		await new Promise((resolve) => this.#server.close(resolve));
+	}
+}

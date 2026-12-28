@@ -13,6 +13,8 @@ an external sidecar.
 ## Pieces
 
 - `src/index.ts` — the Worker entry: the fetch handler plus the Durable Object classes.
+- `src/do/family.ts` and `src/family/store.ts` — `ConversationFamilyDO` and what it keeps beside pi's tables (see
+  "Conversation families").
 - `src/fetch.ts` — routing: `/healthz` and `/readyz` before anything else, then the
   ingress secret (`PIM_INGRESS_SECRET`, the header the proxy sets) when one is
   configured. Live (`/live`, `/api/ws`) and Outpost (`/api/computer/connect`,
@@ -73,6 +75,45 @@ an external sidecar.
   PostgreSQL by the conformance test below. The Neon pooler or Hyperdrive absorbs a
   connection per checkout. A drained object closes any still open before it sleeps,
   so Neon can suspend.
+
+## Conversation families
+
+`ConversationFamilyDO` (binding `FAMILY`, one object per `family:<ownerId>:<partitionId>`) runs one conversation family,
+or an owner's home, entirely in one Durable Object: pi-durable over `SqlitePiStorage` on the object's SQLite, with the
+production agent host. **Nothing routes to it yet**; the Gate, the Live service and the Runners work as described above.
+
+Its methods are for this Worker's own code. Each names the scope (`ownerId`, `partitionId`, `kind`), and the ones a person
+causes also name their session or token, which the object checks again: `create`, `submit`, `interrupt`, `decide`,
+`snapshot`, and `status`, `outbox` and `trimOutbox` (bounded pages, with streamed steps as `progress` markers) for
+operations and downstream consumers. A WebSocket upgrade on
+`/live` or `/api/ws`, forwarded with the person's credential, speaks Live's frames for the family's `chat:` topics.
+
+- The application makes the chat first; `create` gives it a runtime conversation and lists it in
+  `pim_runtime.conversation_partitions`. Conversation ids come from the owner's one sequence in PostgreSQL.
+- The object registers its partition in `pim_runtime.partitions` under a lease that never expires, so no PostgreSQL
+  Runner claims it, and it refuses a partition PostgreSQL already holds.
+- A command is stored in the object before it is applied, once per `commandId`. An alarm applies what is pending and
+  drives the run with no client attached, and recovers it after a restart. A call that had reached another service is
+  not sent again.
+- Live events are written in the same transaction as the commit they show, about four times a second while an answer
+  streams, and the last 500 of each chat are kept. An older cursor gets `snapshot_required`. A chat's events add a `meta`
+  event (`{ busy }`), which the sidebar topic carries for other chats.
+- It needs compatibility date 2025-05-05 or later, and PostgreSQL to admit commands and to read the agent for each model
+  request. An answer already streaming goes on without it.
+
+Before anything routes to these objects:
+
+- Delegated tasks' results, triggers, coding wakes, approval timeouts and held retries are still written to PostgreSQL's
+  command inbox, which nothing delivers to a family object.
+- The sidebar, `read_chat`, `ui_state`, push notifications and search read PostgreSQL's projections, which hold nothing of
+  these chats until something consumes `outbox`. Until then the outbox is not trimmed and grows.
+- Account erasure and chat deletion do not reach the object. Erasure finds pictures through PostgreSQL entries only, so it
+  must have each family delete its pictures and storage before it deletes the owner's runtime rows.
+- Fork, retry from a message, queue changes, manual compaction and context reset have no method yet, replies carry no
+  model provenance, and there is no stalled-run watchdog.
+
+`test/family-workerd.test.ts` runs the class in Miniflare against a real PostgreSQL with stand-ins for the model, the
+external service and sandboxd.
 
 ## Running
 

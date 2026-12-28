@@ -9,6 +9,8 @@ import { R2ObjectStore } from "./r2-objects.ts";
  * no meaning here (workerd has no filesystem) and is ignored.
  */
 export interface WorkerEnv {
+	/** The conversation families (`family:<ownerId>:<partitionId>` objects of `ConversationFamilyDO`); nothing routes to them yet. */
+	readonly FAMILY?: WorkerDONamespace;
 	readonly LIVE_RELAY?: WorkerDONamespace;
 	readonly MAINTENANCE?: WorkerDONamespace;
 	readonly RUNNER?: WorkerDONamespace;

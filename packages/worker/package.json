@@ -15,7 +15,9 @@
 		"deploy:dry-run": "wrangler deploy --dry-run --containers-rollout none --outdir dist"
 	},
 	"dependencies": {
+		"@earendil-works/chord": "1.10.0",
 		"@earendil-works/pi-codemode": "1.10.0",
+		"@earendil-works/pi-durable": "1.10.0",
 		"@pim/app": "workspace:*",
 		"@pim/contracts": "workspace:*",
 		"@pim/live": "workspace:*",

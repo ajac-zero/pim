@@ -27,7 +27,9 @@ an external sidecar.
 - `src/do/live-relay.ts` — `LiveRelayDO`: one hibernating object per owner
   (`live:<ownerId>`) holding that owner's Live browser sockets and Outpost sockets
   (`ctx.acceptWebSocket`, so idle sockets cost no compute). What a wake must rebuild — the Live principal, an Outpost's token — is
-  sealed in its storage under the socket's tag. Internal endpoints (`/internal/pulse`,
+  sealed in its storage under the socket's tag, an Outpost's with its session, so a wake keeps
+  its incarnation. A `ping` is answered by the runtime without waking the object, and while a
+  computer is connected an alarm drops it once it has been silent for 100 seconds. Internal endpoints (`/internal/pulse`,
   `/internal/notice`, `/internal/revoke`, `/internal/say`, `/internal/status`) are how
   the other isolates publish into its hub.
 - `src/do/maintenance.ts` — `MaintenanceDO`: an exact-deadline alarm computed by

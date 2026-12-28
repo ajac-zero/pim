@@ -12,8 +12,24 @@ import { newId, secret } from "./ids.ts";
 export interface ComputerSocket {
 	send(data: string | Uint8Array): void;
 	close(code?: number, reason?: string): void;
+	/** For a host that answers `ping` itself without handing it on (a hibernating Durable Object): when it last heard the computer, in ms since the epoch. */
+	heardAt?(): number;
+	/** For a host that rebuilds the connection of a socket it kept open: what that connection was, so that it stays the same session. */
+	readonly session?: ComputerSession;
+	/** Told what the session is whenever the computer says, for such a host to rebuild it with. */
+	keep?(session: ComputerSession): void;
 }
 
+/** What makes a connection the session it is: the incarnation work is pinned to, and what the computer said it is. */
+export type ComputerSession = { readonly incarnation: string; readonly info: ComputerInfo | null };
+
+/**
+ * How long a computer may say nothing before it is offline. Each one says `ping` every 30 s and is answered `pong`, and Native Pim's Outpost gives up on a
+ * server quiet for this long (`QUIET_LIMIT` in pim-outpost). A computer that loses power or sleeps, or a network that drops packets, closes nothing.
+ */
+export const SILENCE_LIMIT_MS = 100_000;
+/** The close code of a connection that went silent; the computer, if it is still there, connects again. */
+export const SILENT = 4408;
 /** The close code an old connection gets when another one replaces it (pim-computer's `REPLACED`). */
 export const REPLACED = 4409;
 /** The close code that asks a computer running an older protocol to update itself (pim-computer's `OUTDATED`). */
@@ -165,7 +181,7 @@ export class ComputerConnection implements Computer {
 	info: ComputerInfo | null = null;
 	readonly connectedAt = Date.now();
 	/** Unique identifier of this live connection session; changes on every reconnect so stale actions never replay. */
-	readonly incarnation = newId("inc");
+	readonly incarnation: string;
 	readonly #pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 	readonly #screens = new Map<number, (data: string | Uint8Array | null) => void>();
 	readonly #browserOwners = new Map<string, number>();
@@ -176,6 +192,7 @@ export class ComputerConnection implements Computer {
 	#execChannel = 0xc000_0000;
 	#serial: Promise<unknown> = Promise.resolve();
 	#closed = false;
+	#heardAt: number;
 	/** The space's side of the triggers runtime on this computer (`ComputerTriggers`), once the Relay is given one. */
 	triggers: { receive(raw: string): void; close(): void } | null = null;
 	/** Answers the PimOS hooks this computer sends (`{"type":"pimos"}`), once the Relay is given a handler. */
@@ -190,7 +207,22 @@ export class ComputerConnection implements Computer {
 		/** What outlives a connection: the files the space watches (with counts) and who hears of changes. The Relay keeps one per owner, so a reconnect asks for them again. */
 		private readonly state: { watching: Map<string, number>; listeners: Set<(event: FileEvent) => void> },
 		private readonly onHello: (connection: ComputerConnection) => void = () => undefined,
-	) {}
+	) {
+		// A transport that keeps its own time may be handing over a socket restored long after the computer last spoke.
+		this.#heardAt = socket.heardAt ? 0 : Date.now();
+		this.incarnation = socket.session?.incarnation ?? newId("inc");
+		this.info = socket.session?.info ?? null;
+	}
+
+	/** Whether nothing has been heard from the computer for longer than a live one can be silent. */
+	get silent(): boolean {
+		return Date.now() > this.silentAt;
+	}
+
+	/** The last moment this connection counts as live, unless the computer is heard from again. */
+	get silentAt(): number {
+		return Math.max(this.#heardAt, this.socket.heardAt?.() ?? 0) + SILENCE_LIMIT_MS;
+	}
 
 	get #watching() {
 		return this.state.watching;
@@ -210,6 +242,9 @@ export class ComputerConnection implements Computer {
 
 	/** A frame from the computer. */
 	receive(raw: string | Uint8Array): void {
+		if (this.#closed) return;
+		this.#heardAt = Date.now();
+		if (raw === "ping") return this.socket.send("pong");
 		if (typeof raw !== "string") {
 			// The desktop's video: its channel in the first four bytes.
 			if (raw.byteLength > 4) this.#screens.get(new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0))?.(raw.slice(4));
@@ -235,6 +270,7 @@ export class ComputerConnection implements Computer {
 				...(typeof h.codingProjectsDir === "string" && h.codingProjectsDir.trim() ? { codingProjectsDir: h.codingProjectsDir.trim() } : {}),
 				...(capabilities ? { capabilities } : {}),
 			};
+			this.#keep();
 			this.onHello(this);
 			// The Relay's watches are asked for again; a computer that asks to update reconnects and says hello again.
 			void this.#rewatch();
@@ -247,6 +283,7 @@ export class ComputerConnection implements Computer {
 				...(typeof u.codingProjectsDir === "string" && u.codingProjectsDir.trim() ? { codingProjectsDir: u.codingProjectsDir.trim() } : {}),
 				...(capabilities ? { capabilities } : {}),
 			};
+			this.#keep();
 		} else if (m.type === "event") {
 			if ((m.event !== "file_changed" && m.event !== "watch_error") || typeof m.path !== "string") return; // a newer computer's event
 			if (m.event === "watch_error") this.#watching.delete(m.path);
@@ -297,6 +334,10 @@ export class ComputerConnection implements Computer {
 		}
 	}
 
+	#keep(): void {
+		this.socket.keep?.({ incarnation: this.incarnation, info: this.info });
+	}
+
 	/** One hook from a terminal on the computer, answered with `pimos_reply`: what the space returned, or why it refused. */
 	async #pimosHook(id: string, hook: unknown): Promise<void> {
 		let reply: object;
@@ -317,6 +358,7 @@ export class ComputerConnection implements Computer {
 
 	/** The socket closed: calls waiting on it fail now rather than at their timeouts. */
 	closed(): void {
+		if (this.#closed) return;
 		this.#closed = true;
 		this.#gone.abort();
 		this.triggers?.close();
@@ -825,10 +867,33 @@ export class Relay {
 		return s;
 	}
 
+	/** The connection this process holds for a computer, while it is being heard from: one gone silent is dropped here. */
+	#link(ownerId: string, computerId: string): ComputerConnection | undefined {
+		const link = this.#links.get(linkKey(ownerId, computerId));
+		if (!link?.silent) return link;
+		this.#expire(link);
+		return undefined;
+	}
+
+	#expire(link: ComputerConnection): void {
+		this.disconnected(link);
+		link.close(SILENT, "The computer went silent");
+	}
+
+	/** Drops every computer gone silent, and says when the next one would be if it stays quiet (null: none is held). Run by the process that holds the sockets. */
+	expireSilent(): number | null {
+		let next: number | null = null;
+		for (const link of [...this.#links.values()]) {
+			if (link.silent) this.#expire(link);
+			else next = Math.min(next ?? Infinity, link.silentAt + 1);
+		}
+		return next;
+	}
+
 	/** All live connections held in this process for `ownerId`, newest first. */
 	#ownerLinks(ownerId: string): ComputerConnection[] {
 		const out: ComputerConnection[] = [];
-		for (const conn of this.#links.values()) if (conn.ownerId === ownerId) out.push(conn);
+		for (const conn of [...this.#links.values()]) if (conn.ownerId === ownerId && this.#link(ownerId, conn.computerId)) out.push(conn);
 		return out.sort((a, b) => b.connectedAt - a.connectedAt);
 	}
 
@@ -967,7 +1032,7 @@ export class Relay {
 		const rows = await this.#activeComputers(p.ownerId);
 		return Promise.all(
 			rows.map(async (row): Promise<OutpostRecord> => {
-				const link = this.#links.get(linkKey(p.ownerId, row.id)) ?? (await acquireRemote(this.#bus, p.ownerId, "status", { computerId: row.id }).catch(() => null));
+				const link = this.#link(p.ownerId, row.id) ?? (await acquireRemote(this.#bus, p.ownerId, "status", { computerId: row.id }).catch(() => null));
 				return {
 					id: row.id,
 					name: row.name,
@@ -1083,7 +1148,7 @@ export class Relay {
 		const defaults = rows.filter((r) => r.isLegacyDefault || r.machine !== null);
 		const row = rows.length === 1 ? rows[0]! : defaults.length === 1 ? defaults[0]! : null;
 		if (!row) return { state: "none" as const, computer: null, ambiguous: true };
-		const link: Computer | null = this.#links.get(linkKey(p.ownerId, row.id)) ?? (await acquireRemote(this.#bus, p.ownerId, "status", { computerId: row.id }).catch(() => null));
+		const link: Computer | null = this.#link(p.ownerId, row.id) ?? (await acquireRemote(this.#bus, p.ownerId, "status", { computerId: row.id }).catch(() => null));
 		return {
 			state: link ? ("online" as const) : ("offline" as const),
 			ambiguous: false,
@@ -1122,8 +1187,11 @@ export class Relay {
 		const previous = this.#links.get(key);
 		this.#links.set(key, conn);
 		previous?.close(REPLACED, "Another computer connected with this token");
+		// The old socket may be dead and never report its close: what waited on it ends now.
+		previous?.closed();
 		this.#serve(p.ownerId, computerId, conn, serveLegacyOwner);
-		this.changed?.(p.ownerId);
+		// A rebuilt connection is news to nobody.
+		if (!socket.session) this.changed?.(p.ownerId);
 		return conn;
 	}
 
@@ -1228,7 +1296,7 @@ export class Relay {
 
 	/** One request from another process, run on the specific outpost `(ownerId, computerId)` this process holds. */
 	async #answer(ownerId: string, computerId: string, request: RelayRequest, targetScoped = true): Promise<RelayReply> {
-		const link = this.#links.get(linkKey(ownerId, computerId));
+		const link = this.#link(ownerId, computerId);
 		if (!link) return { ok: false, unavailable: true, message: "No computer is connected here" };
 		if (request.incarnation && link.incarnation !== request.incarnation) {
 			return { ok: false, status: 409, staleIncarnation: true, message: `Outpost ${computerId} reconnected with a new session incarnation; stale operation refused.` };
@@ -1306,7 +1374,7 @@ export class Relay {
 			? target
 			: { computerId: (await this.#resolveDefault(ownerId, capability)).id, ...(target?.incarnation ? { incarnation: target.incarnation } : {}) };
 		const computerId = resolvedTarget.computerId!;
-		const link = this.#links.get(linkKey(ownerId, computerId));
+		const link = this.#link(ownerId, computerId);
 		if (link) {
 			if (resolvedTarget.incarnation && link.incarnation !== resolvedTarget.incarnation) {
 				throw new ComputerError(409, `Outpost ${computerId} reconnected with a new session incarnation; stale operation refused.`, { code: "stale_incarnation" });
@@ -1324,7 +1392,7 @@ export class Relay {
 		await this.authz.enforce(p, "computer:use");
 		const row = await this.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT id, name FROM pim_app.computers WHERE id = $1 AND revoked_at IS NULL", [target.computerId])).rows[0] as { id: string; name: string } | undefined);
 		if (!row) throw new CapabilityUnavailableError(capability, `outpost ${target.computerId} is not paired or has been revoked`);
-		const local = this.#links.get(linkKey(p.ownerId, row.id));
+		const local = this.#link(p.ownerId, row.id);
 		if (local) {
 			if (target.incarnation && local.incarnation !== target.incarnation) {
 				throw new ComputerError(409, `Outpost "${row.name}" (${row.id}) reconnected with a new session incarnation; stale operation refused.`, { code: "stale_incarnation" });
@@ -1384,7 +1452,7 @@ export class Relay {
 	/** The owner's connected computer for a tool that needs one (or a specific outpost when `computerId` is given). Refuses ambiguous multi-device use. */
 	require(ownerId: string, capability: string, computerId?: string): ComputerConnection {
 		if (computerId) {
-			const link = this.#links.get(linkKey(ownerId, computerId));
+			const link = this.#link(ownerId, computerId);
 			if (!link) throw new CapabilityUnavailableError(capability, `outpost ${computerId} is not connected`);
 			return link;
 		}

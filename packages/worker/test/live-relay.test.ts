@@ -139,7 +139,7 @@ describe("LiveRelayDO", () => {
 		const ctx = new FakeDOContext();
 		const fakes = fakesOf();
 		const id = "sock-outpost-1";
-		const sealed = await sealString(cryptoKey, JSON.stringify({ kind: "outpost", token: "pimc_good" }), `live-relay:${id}`);
+		const sealed = await sealString(cryptoKey, JSON.stringify({ kind: "outpost", token: "pimc_good", acceptedAt: Date.now() }), `live-relay:${id}`);
 		await ctx.storage.put(`attach:${id}`, sealed);
 		const socket = new FakeWebSocket();
 		ctx.acceptWebSocket(socket, [`t-${id}`]);
@@ -151,6 +151,31 @@ describe("LiveRelayDO", () => {
 
 		await relay.webSocketClose(socket);
 		expect(fakes.disconnected.length).toBe(1);
+	});
+
+	it("restores only the computers that have pinged recently, and ends the sockets of the silent ones", async () => {
+		const ctx = new FakeDOContext();
+		const fakes = fakesOf();
+		const hourAgo = Date.now() - 3_600_000;
+		const hold = async (id: string) => {
+			await ctx.storage.put(`attach:${id}`, await sealString(cryptoKey, JSON.stringify({ kind: "outpost", token: "pimc_good", acceptedAt: hourAgo }), `live-relay:${id}`));
+			const socket = new FakeWebSocket();
+			ctx.acceptWebSocket(socket, [`t-${id}`]);
+			return socket;
+		};
+		const pinging = await hold("pinging");
+		const dead = await hold("dead");
+		ctx.answered.set(pinging, new Date(Date.now() - 20_000));
+		ctx.answered.set(dead, new Date(Date.now() - 101_000));
+
+		const relay = new TestLiveRelayDO(ctx, {}, fakes);
+		await relay.fetch(new Request("http://relay/internal/status"));
+
+		expect(ctx.autoResponse).toMatchObject({ request: "ping", response: "pong" });
+		expect(fakes.connectedTokens).toEqual(["pimc_good"]);
+		expect([dead.closes, pinging.closes]).toEqual([[[4408, "The computer went silent"]], []]);
+		expect(await ctx.storage.get("attach:dead")).toBeUndefined();
+		expect(await ctx.storage.get("attach:pinging")).toBeDefined();
 	});
 
 	it("ends a socket whose sealed record its key can no longer open", async () => {

@@ -296,15 +296,14 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 		await laptop.connected();
 		const asked = model.turns.length;
 		const commandId = randomUUID();
-		const before = proxy.statements;
 		const started = Date.now();
 		expect(await value(say(first, ada, "tell me a story", commandId))).toMatchObject({ state: "done", duplicate: false });
-		expect(await value(say(first, ada, "tell me a story", commandId))).toMatchObject({ duplicate: true });
-		expect(await say(first, ada, "another thing", commandId)).toMatchObject({ ok: false, code: "command_id_reused" });
 		const turn = await turnFor("tell me a story", asked);
 		turn.write("Once ");
 		await until("the first words", () => laptop.said().includes("Once "));
 		measured.firstPartialMs = Date.now() - started;
+		expect(await value(say(first, ada, "tell me a story", commandId))).toMatchObject({ duplicate: true });
+		expect(await say(first, ada, "another thing", commandId)).toMatchObject({ ok: false, code: "command_id_reused" });
 		laptop.disconnect();
 		turn.write("upon ");
 
@@ -333,7 +332,6 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 		expect(laptop.view.snapshots).toBe(1);
 		expect([...laptop.view.messages.values()].some((message) => message.partial)).toBe(false);
 		expect(model.turns.length).toBe(other + 1);
-		measured.interruptedTurnStatements = proxy.statements - before;
 		laptop.stop();
 		phone.stop();
 	});
@@ -475,10 +473,10 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 		const started = Date.now();
 		await value(say(first, ada, "a plain turn"));
 		(await turnFor("a plain turn", asked)).finish("plain");
-		await answered(first, ada, "plain");
 		await idle(first);
 		measured.plainTurnMs = Date.now() - started;
 		measured.plainTurnStatements = proxy.statements - before;
+		await answered(first, ada, "plain");
 	});
 
 	it("keeps a picture in the object store, not in the object's database", async () => {

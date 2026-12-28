@@ -5,6 +5,12 @@ import type { WorkerEnv } from "../env.ts";
 
 const PREFIX = "search:";
 
+/**
+ * How far ahead a cleanup alarm is set. It must not be the time of the alarm that is running: workerd drops that rearm,
+ * and `getAlarm` goes on reporting it though nothing will fire.
+ */
+const RECLAIM_DELAY_MS = 10;
+
 /** The one object that holds an owner's search index (`search:<ownerId>`). */
 export const userIndexName = (ownerId: string): string => `${PREFIX}${ownerId}`;
 
@@ -37,8 +43,12 @@ export class UserIndexDO extends DurableObject<WorkerEnv> {
 		await this.#scheduleReclaim();
 	}
 
+	/** Arms the next step, unless an alarm still ahead will. A reported time that has come may be a dropped one, so it is replaced. */
 	async #scheduleReclaim(): Promise<void> {
-		if (this.#sink.reclaimPending() && (await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now());
+		if (!this.#sink.reclaimPending()) return;
+		const armed = await this.ctx.storage.getAlarm();
+		const now = Date.now();
+		if (armed === null || armed <= now) await this.ctx.storage.setAlarm(now + RECLAIM_DELAY_MS);
 	}
 
 	/** A delivered batch can delete a chat or abandon another family's rebuild, so it too may leave rows to reclaim. */

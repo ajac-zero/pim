@@ -3,9 +3,12 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { Miniflare } from "miniflare";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { UserIndexDO } from "../src/do/user-index.ts";
+import { FakeDOContext } from "./support/fakes.ts";
 import type { Call } from "./support/user-index-entry.ts";
 
 const packageRoot = resolve(import.meta.dirname, "..");
@@ -198,5 +201,91 @@ describe("UserIndexDO in workerd", () => {
 		await settled();
 		// The chat's tombstone, and not a trace of its words.
 		expect(await stored("zzphalarope")).toEqual({ docs: 1, remnants: 0, pending: 0, pagesWithWord: 0 });
+	});
+
+	it("finishes a many-step cleanup with no further requests, and takes up one whose alarm was lost", { timeout: 60_000 }, async () => {
+		const stored = (name: string) => call({ method: "stored", name, args: [] });
+		const quiet = () => new Promise((resolve) => setTimeout(resolve, 3_000));
+		// 1,000 rows: twenty steps.
+		const load = (owner: string) => consume(1, [chat("c1", "Birds"), ...Array.from({ length: 999 }, (_, i) => message("c1", String(i), `knot ${i}`))], F1, owner);
+		const drop = { v: 1, familyId: F1, seq: 2, changes: [{ type: "chat.delete", chatId: "c1" }] };
+
+		await load("o_fay");
+		await consume(2, drop.changes, F1, "o_fay");
+		// Nothing asks the object anything until it should be done.
+		await quiet();
+		expect(await stored("search:o_fay")).toMatchObject({ docs: 1, pending: 0 });
+
+		await load("o_gil");
+		expect(await call({ method: "applyThenLoseAlarm", name: "search:o_gil", args: [{ ...drop, ownerId: "o_gil" }] })).toMatchObject({ status: "applied" });
+		await quiet();
+		// The alarm is reported, its time has passed, and the cleanup has stopped.
+		const lost = await call({ method: "armed", name: "search:o_gil", args: [] });
+		expect(lost.at).not.toBeNull();
+		expect(lost.at).toBeLessThan(lost.now);
+		expect(await stored("search:o_gil")).toMatchObject({ pending: 1 });
+		// One delivery arms another, and that is enough.
+		await consume(3, [], F1, "o_gil");
+		await quiet();
+		expect(await stored("search:o_gil")).toMatchObject({ docs: 1, pending: 0 });
+	});
+});
+
+describe("UserIndexDO's cleanup alarm", () => {
+	afterAll(() => vi.useRealTimers());
+
+	it("is set ahead of the clock, is left alone while still ahead, and is replaced once its time has come", async () => {
+		vi.useFakeTimers({ toFake: ["Date"], now: 1_000 });
+		const db = new DatabaseSync(":memory:");
+		const ctx = new FakeDOContext();
+		ctx.id = { name: "search:o_ana" };
+		Object.assign(ctx.storage, {
+			sql: {
+				exec(query: string, ...bindings: (string | number | null)[]) {
+					const rows = db.prepare(query).all(...bindings);
+					return { toArray: () => rows };
+				},
+			},
+			transactionSync<T>(run: () => T): T {
+				db.exec("BEGIN");
+				const result = run();
+				db.exec("COMMIT");
+				return result;
+			},
+		});
+		const open = () => new UserIndexDO(ctx as never, {});
+		const object = open();
+		const { storage } = ctx;
+		const send = (seq: number, changes: unknown[]) => object.apply({ v: 1, ownerId: "o_ana", familyId: F1, seq, changes: changes as never });
+
+		await send(1, [chat("c1", "Birds"), ...Array.from({ length: 120 }, (_, i) => message("c1", String(i), `knot ${i}`))]);
+		expect(storage.alarmCalls).toEqual([]);
+		await send(2, [{ type: "chat.delete", chatId: "c1" }]);
+		expect(storage.alarmCalls).toEqual([1_010]);
+		vi.setSystemTime(1_009);
+		await send(3, []);
+		expect(storage.alarmCalls).toEqual([1_010]);
+		// Due, and still reported: what a lost alarm looks like.
+		vi.setSystemTime(1_010);
+		await send(4, []);
+		expect(storage.alarmCalls).toEqual([1_010, 1_020]);
+		// An object waking to a lost one arms another too.
+		vi.setSystemTime(5_000);
+		open();
+		await new Promise(setImmediate);
+		expect(storage.alarm).toBe(5_010);
+
+		// Each run of the handler, at the very time it was set for, arms a later one until nothing is left.
+		const ran: number[] = [];
+		while (storage.alarm !== null) {
+			vi.setSystemTime(storage.alarm);
+			ran.push(storage.alarm);
+			storage.alarm = null; // as workerd reports it while the handler runs
+			await object.alarm();
+			expect(ran.length).toBeLessThan(10);
+		}
+		// Three chunks of 50 rows at most, and one step that finds none left.
+		expect(ran).toEqual([5_010, 5_020, 5_030, 5_040]);
+		expect(db.prepare("SELECT count(*) AS rows FROM sink_doc").get()).toEqual({ rows: 1 });
 	});
 });

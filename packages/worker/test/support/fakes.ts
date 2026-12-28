@@ -177,7 +177,26 @@ export class FakeDOContext implements WorkerDOState {
 	getWebSockets(tag?: string): WorkerWebSocket[] {
 		return [...this.accepted.keys()].filter((socket) => !tag || (this.accepted.get(socket) ?? []).includes(tag));
 	}
+	/** What the object asked the runtime to answer by itself, and when the runtime last did for each socket (set by the test). */
+	autoResponse: WebSocketRequestResponsePair | undefined;
+	readonly answered = new Map<WorkerWebSocket, Date>();
+	setWebSocketAutoResponse(pair: WebSocketRequestResponsePair): void {
+		this.autoResponse = pair;
+	}
+	getWebSocketAutoResponseTimestamp(socket: WorkerWebSocket): Date | null {
+		return this.answered.get(socket) ?? null;
+	}
 }
+
+// workerd's global, which Node has no copy of.
+Object.assign(globalThis, {
+	WebSocketRequestResponsePair: class {
+		constructor(
+			readonly request: string,
+			readonly response: string,
+		) {}
+	},
+});
 
 /** A Durable Object stub recording every fetch made to it, answering with a fixed response. */
 export class RecordingStub {

@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { App } from "@pim/app/app";
 import { Db } from "@pim/app/db";
 import { openString, sealString } from "@pim/app/crypto";
-import { RelayNobody, type RelayBus, type RelayReply, type RelayRequest, type RelayStreamMessage } from "@pim/app/relay";
+import { type ComputerSession, RelayNobody, SILENCE_LIMIT_MS, SILENT, type RelayBus, type RelayReply, type RelayRequest, type RelayStreamMessage } from "@pim/app/relay";
 import { attachOutpostConnection, type OutpostSocket } from "@pim/app/sockets";
 import type { Principal } from "@pim/contracts/identity";
 import { LiveHub } from "@pim/live/server/hub";
@@ -28,6 +28,10 @@ interface Attachment {
 	message?: (data: string | Uint8Array) => void;
 	close?: () => void;
 	error?: () => void;
+	/** Set once the socket is done with: nothing writes an Outpost's record after that. */
+	retired?: boolean;
+	/** The last write of an Outpost's record, which the next one waits for. */
+	written?: Promise<void>;
 }
 
 /** One followed topic as persisted across hibernation: where the client resumes from. */
@@ -41,6 +45,14 @@ export interface StoredLiveAttachment {
 	readonly kind: "live";
 	readonly principal: Principal;
 	readonly subscriptions?: readonly StoredSubscription[];
+}
+
+/** What a hibernated computer's sealed record carries: its token, when it was accepted, and the session its connection was. */
+interface StoredOutpostAttachment {
+	readonly kind: "outpost";
+	readonly token: string;
+	readonly acceptedAt?: number;
+	readonly session?: ComputerSession;
 }
 
 interface RelayRuntime {
@@ -61,18 +73,24 @@ const json = (body: unknown, status = 200): Response => new Response(JSON.string
  * Outpost's token — is sealed in the object's storage under the socket's tag, so a socket
  * that survives hibernation reattaches when its next frame arrives; a seal a restarted
  * ephemeral key cannot open ends the socket and the client reconnects, as it would after
- * any restart. The hub, the Relay and what apps say over their sockets all live here, on
- * one in-isolate pulse; the Gate and the Runner publish into it through `/internal/*`.
+ * any restart. A computer's `ping` is answered by the runtime without waking the object; an
+ * alarm set while one is connected drops it once it has been silent too long. The hub, the
+ * Relay and what apps say over their sockets all live here, on one in-isolate pulse; the
+ * Gate and the Runner publish into it through `/internal/*`.
  */
 export class LiveRelayDO extends DurableObject<WorkerEnv> {
 	#runtime: RelayRuntime | undefined;
 	#restoring: Promise<void> | undefined;
+	/** Set when a restore found a computer gone silent while this object slept, for its owner to be told. */
+	#droppedSilent = false;
 	readonly #attachments = new Map<WorkerWebSocket, Attachment>();
 	readonly #relayServed = new Map<string, Set<Parameters<RelayBus["serve"]>[1]>>();
 	readonly #relayListening = new Map<string, Set<(message: RelayStreamMessage) => void>>();
 
 	constructor(ctx: WorkerDOState, env: WorkerEnv) {
 		super(ctx, env);
+		// Every computer and client says `ping` as text; the runtime answers and notes when it did (`#heardAt`).
+		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
 		ctx.blockConcurrencyWhile(() => this.#restore()).catch(() => undefined);
 	}
 
@@ -196,6 +214,11 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 					if (!this.#attachments.has(socket)) await this.#attachStored(socket, id, String(sealed)).catch(() => undefined);
 				}
 			}
+			const owner = this.ownerId();
+			if (this.#droppedSilent && owner) this.runtime().app.relay.changed?.(owner);
+			this.#droppedSilent = false;
+			// An alarm that failed for good is not set again, so every wake that holds a computer makes sure of one.
+			if ([...this.#attachments.values()].some((record) => record.kind === "outpost")) await this.#watchSilence();
 		})().finally(() => {
 			this.#restoring = undefined;
 		});
@@ -255,10 +278,65 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		await this.ctx.storage.put(`attach:${record.id}`, await this.#seal(record.id, JSON.stringify(stored)));
 	}
 
-	async #attachOutpost(socket: WorkerWebSocket, id: string, token: string): Promise<void> {
+	/** When a computer's socket was last heard from: its last `ping` the runtime answered, or else when it was accepted. */
+	#heardAt(socket: WorkerWebSocket, acceptedAt: number): number {
+		return Math.max(acceptedAt, this.ctx.getWebSocketAutoResponseTimestamp(socket)?.getTime() ?? 0);
+	}
+
+	/**
+	 * Writes a computer's record again, after any write of it still under way, so that the latest is the one kept. Sealing takes a
+	 * while, and the socket may be closed or replaced meanwhile: a record deleted by then stays deleted.
+	 */
+	#rewrite(record: Attachment, attachment: StoredOutpostAttachment): void {
+		record.written = (record.written ?? Promise.resolve())
+			.then(async () => {
+				const sealed = await this.#seal(record.id, JSON.stringify(attachment));
+				// Nothing is awaited between this check and the put, so a delete asked for later also lands later.
+				if (!record.retired) await this.ctx.storage.put(`attach:${record.id}`, sealed);
+			})
+			.catch(() => undefined);
+	}
+
+	/** Deletes a socket's record for good. */
+	async #retire(record: Attachment): Promise<void> {
+		record.retired = true;
+		await this.ctx.storage.delete(`attach:${record.id}`).catch(() => undefined);
+	}
+
+	async #attachOutpost(socket: WorkerWebSocket, id: string, stored: StoredOutpostAttachment): Promise<void> {
+		const { token, session } = stored;
+		const acceptedAt = stored.acceptedAt ?? 0;
 		const record: Attachment = { id, kind: "outpost" };
 		this.#attachments.set(socket, record);
-		await attachOutpostConnection(this.runtime().app, token, this.#adapter(socket, record));
+		const adapter = this.#adapter(socket, record);
+		const close = adapter.close;
+		adapter.heardAt = () => this.#heardAt(socket, acceptedAt);
+		if (session) Object.assign(adapter, { session });
+		adapter.keep = (said) => this.#rewrite(record, { ...stored, session: said });
+		// A dead computer never finishes the close, so its record goes now: a later wake must not restore it over its replacement.
+		adapter.close = (code, reason) => {
+			void this.#retire(record);
+			close(code, reason);
+		};
+		await attachOutpostConnection(this.runtime().app, token, adapter);
+	}
+
+	/** Sets the alarm for `when`, unless an earlier one is set. */
+	async #alarmBy(when: number): Promise<void> {
+		const set = await this.ctx.storage.getAlarm();
+		if (set === null || set > when) await this.ctx.storage.setAlarm(when);
+	}
+
+	/** Drops every computer gone silent, and sets the alarm for when the next one would be. */
+	async #watchSilence(): Promise<void> {
+		const next = this.runtime().app.relay.expireSilent();
+		if (next !== null) await this.#alarmBy(next);
+	}
+
+	/** Runs while a computer is connected: drops one gone silent, so its owner's open apps hear of it, and sleeps until the next could be. */
+	async alarm(): Promise<void> {
+		await this.#restore();
+		await this.#watchSilence();
 	}
 
 	async #attachStored(socket: WorkerWebSocket, id: string, sealed: string): Promise<void> {
@@ -268,7 +346,7 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 			await this.ctx.storage.delete(`attach:${id}`).catch(() => undefined);
 			return;
 		}
-		const parsed = JSON.parse(plaintext) as StoredLiveAttachment | { kind: "outpost"; token: string };
+		const parsed = JSON.parse(plaintext) as StoredLiveAttachment | StoredOutpostAttachment;
 		if (parsed.kind === "live") {
 			await this.#attachLive(socket, id, parsed.principal, { restoring: true });
 			// Restore what the socket followed before hibernation, from where it left off, so the
@@ -279,7 +357,12 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 				await record?.connection?.receive(JSON.stringify({ type: "subscribe", topic: sub.topic, ...(sub.cursor === undefined ? {} : { cursor: sub.cursor }) })).catch(() => undefined);
 			}
 			if (record) this.#wireLivePersistence(record);
-		} else await this.#attachOutpost(socket, id, parsed.token);
+		} else if (Date.now() - this.#heardAt(socket, parsed.acceptedAt ?? 0) > SILENCE_LIMIT_MS) {
+			// Connecting it again would show a computer that is gone as online.
+			socket.close(SILENT, "The computer went silent");
+			await this.ctx.storage.delete(`attach:${id}`).catch(() => undefined);
+			this.#droppedSilent = true;
+		} else await this.#attachOutpost(socket, id, parsed);
 	}
 
 	async #internal(request: Request, pathname: string): Promise<Response> {
@@ -351,8 +434,11 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 			const server = pair[1];
 			const client = pair[0];
 			this.ctx.acceptWebSocket(server, [`t-${id}`]);
-			await this.ctx.storage.put(`attach:${id}`, await this.#seal(id, JSON.stringify({ kind: "outpost", token })));
-			await this.#attachOutpost(server, id, token);
+			const acceptedAt = Date.now();
+			const stored: StoredOutpostAttachment = { kind: "outpost", token, acceptedAt };
+			await this.ctx.storage.put(`attach:${id}`, await this.#seal(id, JSON.stringify(stored)));
+			await this.#attachOutpost(server, id, stored);
+			await this.#alarmBy(acceptedAt + SILENCE_LIMIT_MS + 1);
 			return new Response(null, { status: 101, webSocket: client } as never);
 		}
 
@@ -372,8 +458,9 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 	async webSocketClose(socket: WorkerWebSocket): Promise<void> {
 		const record = this.#attachments.get(socket);
 		this.#attachments.delete(socket);
+		const retired = record ? this.#retire(record) : undefined;
 		record?.close?.();
-		if (record) await this.ctx.storage.delete(`attach:${record.id}`).catch(() => undefined);
+		await retired;
 	}
 
 	async webSocketError(socket: WorkerWebSocket): Promise<void> {

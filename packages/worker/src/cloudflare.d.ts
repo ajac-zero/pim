@@ -100,6 +100,16 @@ interface WorkerDOState {
 	/** Accepts the socket for hibernation: the object may sleep while it stays open, at no compute cost. */
 	acceptWebSocket(socket: WorkerWebSocket, tags?: string[]): void;
 	getWebSockets(tag?: string): WorkerWebSocket[];
+	/** Has the runtime answer this exact message on any of the object's sockets, without waking it. */
+	setWebSocketAutoResponse(pair: WebSocketRequestResponsePair): void;
+	/** When the runtime last did that for `socket`, or null if it never has. */
+	getWebSocketAutoResponseTimestamp(socket: WorkerWebSocket): Date | null;
+}
+
+declare class WebSocketRequestResponsePair {
+	constructor(request: string, response: string);
+	readonly request: string;
+	readonly response: string;
 }
 
 declare module "cloudflare:workers" {

@@ -1022,6 +1022,10 @@ impl Pim {
                 self.reload_thread();
             }
         }
+        // A computer was paired or removed, came online or went offline.
+        if kind == "computer" && self.outposts.data.is_some() {
+            self.load_outposts();
+        }
         if kind == "approval" {
             self.approval_arrived(data);
         }
@@ -1422,9 +1426,8 @@ impl Pim {
         self.menu = None;
         match pop {
             Popover::Outposts => {
-                if self.outposts.data.is_none() {
-                    self.load_outposts();
-                }
+                // Read on each opening: a computer may have gone while this app was not hearing Pim's notices.
+                self.load_outposts();
                 if self.mcp_servers.data.is_none() {
                     self.load_mcp_servers();
                 }

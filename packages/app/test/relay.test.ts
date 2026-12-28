@@ -5,11 +5,12 @@ import { handlePimOsHook } from "../src/pimos-hooks.ts";
 import { type Server, request as httpRequest } from "node:http";
 import { OwnerId, type Principal } from "@pim/contracts/identity";
 import { WebSocket } from "ws";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/app.ts";
 import { connect } from "../src/db.ts";
 import { createGate } from "../src/gate.ts";
 import { MemoryObjectStore } from "../src/objects.ts";
+import { Relay, type RelayBus, RelayNobody } from "../src/relay.ts";
 import { BROWSER_SELECTION_EXPRESSION, attachSockets } from "../src/sockets.ts";
 import { bootstrap, freshDatabase, member } from "./support/fixture.ts";
 
@@ -894,6 +895,179 @@ describe("multi-device Outpost safety, uniqueness, and legacy compatibility", ()
 			});
 		} finally {
 			ws.terminate();
+		}
+	});
+});
+
+describe("a computer's presence", () => {
+	const HELLO = JSON.stringify({ type: "hello", agent: "pim-outpost", hostname: "air", platform: "darwin", arch: "arm64", user: "me", root: "/Users/me/Pim", version: 2 });
+
+	/** A socket that never says it closed, as one to a powered-off computer or through a network that drops packets doesn't. */
+	class DeadSocket {
+		readonly sent: string[] = [];
+		closedWith: number | null = null;
+		send(data: string | Uint8Array) {
+			this.sent.push(String(data));
+		}
+		close(code?: number) {
+			this.closedWith = code ?? 1000;
+		}
+	}
+
+	const START = new Date("2026-12-28T11:00:00Z").getTime();
+	const at = (ms: number) => vi.setSystemTime(START + ms);
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		at(0);
+	});
+	afterEach(() => vi.useRealTimers());
+
+	const held = async (name: string) => {
+		const u = await mk(name);
+		const { computerId, token } = await app.relay.pairOutpost(u.principal, "M1 Native");
+		const socket = new DeadSocket();
+		const connection = await app.relay.connect(token, socket);
+		connection.receive(HELLO);
+		const online = async () => (await app.relay.listOutposts(u.principal)).find((o) => o.id === computerId)!;
+		return { u, computerId, token, socket, connection, online };
+	};
+
+	it("answers ping with pong, and keeps a computer that pings online", async () => {
+		const { socket, connection, online } = await held("rl-pinging");
+		for (let t = 30_000; t <= 600_000; t += 30_000) {
+			at(t);
+			connection.receive("ping");
+		}
+		expect(socket.sent.filter((s) => s === "pong")).toHaveLength(20);
+		expect((await online()).online).toBe(true);
+		expect(socket.closedWith).toBeNull();
+	});
+
+	it("takes a computer silent for 100 seconds offline everywhere, with no close event", async () => {
+		const { u, computerId, socket, online } = await held("rl-silent");
+		const incarnation = (await online()).incarnation!;
+		const pending = app.relay.require(u.account.ownerId, "shell").call("exec", {}, 35_000);
+		at(100_000);
+		expect(await online()).toMatchObject({ online: true, incarnation });
+		expect(await app.relay.status(u.principal)).toMatchObject({ state: "online" });
+		const told: string[] = [];
+		const before = app.relay.changed;
+		app.relay.changed = (owner) => void told.push(owner);
+		try {
+			at(100_001);
+			expect(await online()).toMatchObject({ online: false, incarnation: null, info: null });
+			await expect(pending).rejects.toMatchObject({ status: 503 });
+			expect(socket.closedWith).toBe(4408);
+			expect(told).toEqual([u.account.ownerId]);
+		} finally {
+			app.relay.changed = before;
+		}
+		expect(await app.relay.status(u.principal)).toMatchObject({ state: "offline", computer: { incarnation: null, info: null } });
+		for (const reach of [
+			() => app.relay.acquire(u.account.ownerId, "shell"),
+			() => app.relay.acquireTarget(u.principal, { computerId, incarnation }, "shell"),
+			() => app.relay.resolveOutpost(u.principal, "M1 Native", "shell"),
+			async () => app.relay.require(u.account.ownerId, "shell", computerId),
+		]) await expect(reach()).rejects.toMatchObject({ name: "CapabilityUnavailableError" });
+	});
+
+	it("keeps a stale connection's frames and close away from the one that replaced it", async () => {
+		const { u, token, socket: old, connection: first, online } = await held("rl-replaced");
+		const pending = app.relay.require(u.account.ownerId, "shell").call("exec", {}, 35_000);
+		const socket = new DeadSocket();
+		const second = await app.relay.connect(token, socket);
+		second.receive(HELLO);
+		expect(old.closedWith).toBe(4409);
+		await expect(pending).rejects.toMatchObject({ status: 503 });
+		await expect(app.relay.acquireTarget(u.principal, { computerId: second.computerId, incarnation: first.incarnation }, "shell")).rejects.toMatchObject({ status: 409 });
+		// The old incarnation is still being heard from, which says nothing of the new one.
+		at(90_000);
+		first.receive("ping");
+		expect(old.sent).not.toContain("pong");
+		app.relay.disconnected(first);
+		expect(await online()).toMatchObject({ online: true, incarnation: second.incarnation });
+		at(100_001);
+		first.receive("ping");
+		expect((await online()).online).toBe(false);
+	});
+
+	it("keeps the session of a socket its host kept open, and tells nobody", async () => {
+		const { u, token, connection, online } = await held("rl-kept");
+		const session = { incarnation: connection.incarnation, info: connection.info };
+		app.relay.disconnected(connection);
+		const told: string[] = [];
+		const before = app.relay.changed;
+		app.relay.changed = (owner) => void told.push(owner);
+		try {
+			at(60_000);
+			await app.relay.connect(token, Object.assign(new DeadSocket(), { session, heardAt: () => START + 50_000 }));
+			expect(await online()).toMatchObject({ online: true, incarnation: session.incarnation, info: { hostname: "air" } });
+			expect(told).toEqual([]);
+			// Silence is counted from when its host last heard it, not from the rebuild.
+			at(150_001);
+			expect((await online()).online).toBe(false);
+			expect(told).toEqual([u.account.ownerId]);
+		} finally {
+			app.relay.changed = before;
+		}
+	});
+
+	it("refuses another process's call once the computer is silent", async () => {
+		const served = new Map<string, Parameters<RelayBus["serve"]>[1]>();
+		const bus: RelayBus = {
+			serve: (owner, handlers, target) => (served.set(`${owner} ${target}`, handlers), () => void served.delete(`${owner} ${target}`)),
+			request: async (owner, request, _timeout, target) => {
+				const handlers = served.get(`${owner} ${target}`);
+				if (!handlers) throw new RelayNobody();
+				return handlers.rpc(request);
+			},
+			publish: () => undefined,
+			subscribe: () => () => undefined,
+		};
+		const holder = new Relay(app.db);
+		holder.useBus(bus);
+		const other = new Relay(app.db);
+		other.useBus(bus);
+		const u = await mk("rl-bus-silent");
+		const { computerId, token } = await holder.pairOutpost(u.principal, "M1 Native");
+		(await holder.connect(token, new DeadSocket())).receive(HELLO);
+		const remote = await other.acquire(u.account.ownerId, "shell", { computerId });
+		expect((await other.listOutposts(u.principal))[0]).toMatchObject({ online: true });
+		at(100_001);
+		await expect(remote.call("exec", {})).rejects.toMatchObject({ name: "CapabilityUnavailableError" });
+		expect((await other.listOutposts(u.principal))[0]).toMatchObject({ online: false, incarnation: null });
+	});
+
+	it("has the Gate drop a half-open socket on its own, with nobody asking", async () => {
+		vi.useRealTimers();
+		vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+		at(0);
+		const gate = createGate(app, {});
+		const attached = attachSockets(gate, app, {});
+		await new Promise<void>((r) => gate.listen(0, "127.0.0.1", r));
+		const u = await mk("rl-half-open");
+		const { token } = await app.relay.pairOutpost(u.principal, "M1 Native");
+		const ws = new WebSocket(`ws://127.0.0.1:${(gate.address() as { port: number }).port}/api/computer/connect`, { headers: { Authorization: `Bearer ${token}` } });
+		const told: string[] = [];
+		const before = app.relay.changed;
+		try {
+			const heard: string[] = [];
+			ws.on("message", (data) => heard.push(data.toString()));
+			await new Promise<void>((resolve, reject) => (ws.once("open", () => resolve()), ws.once("error", reject)));
+			ws.send(HELLO);
+			ws.send("ping");
+			await until(() => heard.includes("pong"));
+			// The computer stops reading and writing, and its socket never closes.
+			(ws as unknown as { _socket: { pause(): void } })._socket.pause();
+			app.relay.changed = (owner) => void told.push(owner);
+			await vi.advanceTimersByTimeAsync(110_000);
+			expect(told).toEqual([u.account.ownerId]);
+		} finally {
+			app.relay.changed = before;
+			ws.terminate();
+			attached.close();
+			gate.closeAllConnections();
+			await new Promise<void>((r) => gate.close(() => r()));
 		}
 	});
 });

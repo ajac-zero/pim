@@ -7,7 +7,7 @@ import { type GateOptions, originOf } from "./gate.ts";
 import { computerAppId } from "./hosted-run.ts";
 import { fromAnotherSite, bearerOf } from "./http.ts";
 import { httpStatus, NotFoundError } from "./errors.ts";
-import type { ComputerConnection } from "./relay.ts";
+import type { ComputerConnection, ComputerSocket } from "./relay.ts";
 
 /** The paths the Gate upgrades to WebSockets. */
 export const COMPUTER_CONNECT = "/api/computer/connect";
@@ -33,6 +33,9 @@ export function attachSockets(server: Server, app: App, options: GateOptions = {
 	const wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
 	const sweeper = setInterval(() => void app.relay.sweep().catch(() => undefined), 30_000);
 	sweeper.unref();
+	// A computer that stops being heard from is offline within this much of the limit, whether or not anyone asks.
+	const silence = setInterval(() => app.relay.expireSilent(), 10_000);
+	silence.unref();
 
 	server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
 		void (async () => {
@@ -83,7 +86,7 @@ export function attachSockets(server: Server, app: App, options: GateOptions = {
 			}
 		})();
 	});
-	return { close: () => (clearInterval(sweeper), [...wss.clients].forEach((c) => c.terminate()), wss.close()) };
+	return { close: () => (clearInterval(sweeper), clearInterval(silence), [...wss.clients].forEach((c) => c.terminate()), wss.close()) };
 }
 
 type AppTarget = { ownerId: string; appId: string; path: string; headers: Record<string, string>; computerId: string | null };
@@ -125,9 +128,7 @@ export const OUTPOST_SOCKET_OPEN = 1;
  * A computer socket in the few terms every WebSocket transport shares: Node's `ws` socket adapted, a
  * Durable Object's `WebSocketPair` end, or a fake in tests. Text frames arrive as strings, binary as bytes.
  */
-export interface OutpostSocket {
-	send(data: string | Uint8Array): void;
-	close(code?: number, reason?: string): void;
+export interface OutpostSocket extends ComputerSocket {
 	readonly readyState?: number;
 	onMessage(callback: (data: string | Uint8Array) => void): void;
 	onClose(callback: () => void): void;

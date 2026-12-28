@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { openString, sealString, KeyringCrypto } from "@pim/app/crypto";
+import { Relay, SILENCE_LIMIT_MS } from "@pim/app/relay";
 import { LiveRelayDO } from "../src/do/live-relay.ts";
 import type { WorkerEnv } from "../src/env.ts";
 import { LocalPulse } from "../src/pulse.ts";
@@ -18,6 +19,9 @@ interface Fakes {
 	/** Hints a hub connection heard on a topic it subscribed to, by connection number: which connection heard what matters across a simulated hibernation. */
 	readonly liveHints: { conn: number; topic: string; hint: unknown }[];
 	nextConn: number;
+	/** The application's own Relay in place of the recording one, and the crypto records are sealed with. */
+	relay?: Relay;
+	crypto?: unknown;
 }
 
 /** A relay object over fakes: no database, the hub and relay recording what the sockets do. */
@@ -43,14 +47,15 @@ class TestLiveRelayDO extends LiveRelayDO {
 	protected override createRuntime(): never {
 		const { fakes } = this;
 		const app = {
-			crypto: cryptoKey,
+			crypto: fakes.crypto ?? cryptoKey,
 			identity: {
 				authenticate: async (token: string) => {
 					if (token === "pimc_good") return principal;
 					throw new Error("bad token");
 				},
 			},
-			relay: {
+			relay: fakes.relay ?? {
+				expireSilent: () => null,
 				connect: async (token: string) => {
 					fakes.connectedTokens.push(token);
 					return {
@@ -139,7 +144,7 @@ describe("LiveRelayDO", () => {
 		const ctx = new FakeDOContext();
 		const fakes = fakesOf();
 		const id = "sock-outpost-1";
-		const sealed = await sealString(cryptoKey, JSON.stringify({ kind: "outpost", token: "pimc_good" }), `live-relay:${id}`);
+		const sealed = await sealString(cryptoKey, JSON.stringify({ kind: "outpost", token: "pimc_good", acceptedAt: Date.now() }), `live-relay:${id}`);
 		await ctx.storage.put(`attach:${id}`, sealed);
 		const socket = new FakeWebSocket();
 		ctx.acceptWebSocket(socket, [`t-${id}`]);
@@ -151,6 +156,31 @@ describe("LiveRelayDO", () => {
 
 		await relay.webSocketClose(socket);
 		expect(fakes.disconnected.length).toBe(1);
+	});
+
+	it("restores only the computers that have pinged recently, and ends the sockets of the silent ones", async () => {
+		const ctx = new FakeDOContext();
+		const fakes = fakesOf();
+		const hourAgo = Date.now() - 3_600_000;
+		const hold = async (id: string) => {
+			await ctx.storage.put(`attach:${id}`, await sealString(cryptoKey, JSON.stringify({ kind: "outpost", token: "pimc_good", acceptedAt: hourAgo }), `live-relay:${id}`));
+			const socket = new FakeWebSocket();
+			ctx.acceptWebSocket(socket, [`t-${id}`]);
+			return socket;
+		};
+		const pinging = await hold("pinging");
+		const dead = await hold("dead");
+		ctx.answered.set(pinging, new Date(Date.now() - 20_000));
+		ctx.answered.set(dead, new Date(Date.now() - 101_000));
+
+		const relay = new TestLiveRelayDO(ctx, {}, fakes);
+		await relay.fetch(new Request("http://relay/internal/status"));
+
+		expect(ctx.autoResponse).toMatchObject({ request: "ping", response: "pong" });
+		expect(fakes.connectedTokens).toEqual(["pimc_good"]);
+		expect([dead.closes, pinging.closes]).toEqual([[[4408, "The computer went silent"]], []]);
+		expect(await ctx.storage.get("attach:dead")).toBeUndefined();
+		expect(await ctx.storage.get("attach:pinging")).toBeDefined();
 	});
 
 	it("ends a socket whose sealed record its key can no longer open", async () => {
@@ -297,5 +327,159 @@ describe("LiveRelayDO", () => {
 		const sealed = await sealString(cryptoKey, "secret", "live-relay:x");
 		await expect(openString(cryptoKey, sealed, "live-relay:x")).resolves.toBe("secret");
 		await expect(openString(cryptoKey, sealed, "live-relay:y")).rejects.toThrow();
+	});
+});
+
+const OWNER = "o_aaaaaaaaaaaaaaaaaaaaaaaa";
+
+/** The application's Relay over a database that knows one computer: replacement, closing and silence are its own. */
+const realRelay = (): Relay => {
+	const tx = {
+		query: async (sql: string) =>
+			sql.includes("information_schema")
+				? { rows: ["machine", "created_at", "is_legacy_default"].map((column_name) => ({ column_name })) }
+				: { rows: [{ id: "pc_1", is_legacy_default: false, machine: null }], rowCount: 1 },
+	};
+	const db = { anonymous: (work: (t: typeof tx) => unknown) => work(tx), owner: (_owner: string, work: (t: typeof tx) => unknown) => work(tx) };
+	const identity = { authenticate: async () => ({ kind: "token", ownerId: OWNER, tokenId: "tok_1", scopes: ["computer:connect"] }) };
+	return new Relay(db as never, identity as never, { enforce: async () => undefined } as never);
+};
+
+/** Sealing that can be held back, to finish when and in whatever order a test says. */
+class HeldCrypto {
+	holding = false;
+	readonly held: (() => void)[] = [];
+	async seal(plaintext: Uint8Array, context: string) {
+		if (this.holding) await new Promise<void>((release) => this.held.push(release));
+		return cryptoKey.seal(plaintext, context);
+	}
+	open(...args: Parameters<KeyringCrypto["open"]>) {
+		return cryptoKey.open(...args);
+	}
+	/** Lets every held seal finish, the newest first, until none is left. */
+	async release() {
+		this.holding = true;
+		for (let quiet = 0; quiet < 3; ) {
+			await settle();
+			const release = this.held.pop();
+			if (release) release();
+			quiet = release ? 0 : quiet + 1;
+		}
+		this.holding = false;
+	}
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+const hello = (hostname: string) => JSON.stringify({ type: "hello", agent: "pim-outpost", hostname, platform: "darwin", arch: "arm64", user: "me", root: "/", version: 2 });
+
+/** A computer's socket the runtime kept, with the record sealed for it. */
+const kept = async (ctx: FakeDOContext, id: string, record: object = { acceptedAt: Date.now() }) => {
+	await ctx.storage.put(`attach:${id}`, await sealString(cryptoKey, JSON.stringify({ kind: "outpost", token: "pimc_good", ...record }), `live-relay:${id}`));
+	const socket = new FakeWebSocket();
+	ctx.acceptWebSocket(socket, [`t-${id}`]);
+	return socket;
+};
+
+/** A fresh object over the same context: the wake after hibernation, with a Relay that remembers nothing. */
+const wake = async (ctx: FakeDOContext, crypto?: HeldCrypto) => {
+	const fakes = { ...fakesOf(), relay: realRelay(), crypto };
+	const object = new TestLiveRelayDO(ctx, {}, fakes);
+	await settle();
+	return { object, relay: fakes.relay };
+};
+
+const stored = async (ctx: FakeDOContext, id: string) => {
+	const sealed = await ctx.storage.get<string>(`attach:${id}`);
+	return sealed === undefined ? undefined : (JSON.parse(await openString(cryptoKey, sealed, `live-relay:${id}`)) as { session?: { info: { hostname: string } | null } });
+};
+
+describe("LiveRelayDO: a computer's record", () => {
+	it("stays deleted when its replacement arrives while the record is still being sealed", async () => {
+		const ctx = new FakeDOContext();
+		const crypto = new HeldCrypto();
+		const old = await kept(ctx, "old");
+		const { object } = await wake(ctx, crypto);
+		crypto.holding = true;
+		await object.webSocketMessage(old, hello("old"));
+		const replacement = await kept(ctx, "new");
+		await object.webSocketMessage(replacement, "ping");
+		expect(old.closes[0]?.[0]).toBe(4409);
+		await crypto.release();
+		expect(await stored(ctx, "old")).toBeUndefined();
+		expect(await stored(ctx, "new")).toBeDefined();
+
+		// The runtime may still list the old socket, which never finished closing; a wake has nothing to restore it from.
+		old.readyState = 1;
+		const woken = await wake(ctx);
+		await woken.object.webSocketMessage(old, hello("old"));
+		expect(woken.relay.require(OWNER, "shell").info).toBeNull();
+		expect(replacement.closes).toEqual([]);
+	});
+
+	it("stays deleted when the computer closes while the record is still being sealed", async () => {
+		const ctx = new FakeDOContext();
+		const crypto = new HeldCrypto();
+		const socket = await kept(ctx, "one");
+		const { object } = await wake(ctx, crypto);
+		crypto.holding = true;
+		await object.webSocketMessage(socket, hello("air"));
+		await object.webSocketClose(socket);
+		await crypto.release();
+		expect(await stored(ctx, "one")).toBeUndefined();
+		const woken = await wake(ctx);
+		expect(() => woken.relay.require(OWNER, "shell")).toThrow("none is connected");
+	});
+
+	it("keeps the latest of two updates, whichever seal finishes first", async () => {
+		const ctx = new FakeDOContext();
+		const crypto = new HeldCrypto();
+		const socket = await kept(ctx, "one");
+		const { object } = await wake(ctx, crypto);
+		crypto.holding = true;
+		await object.webSocketMessage(socket, hello("before"));
+		await object.webSocketMessage(socket, hello("after"));
+		await crypto.release();
+		expect((await stored(ctx, "one"))?.session?.info?.hostname).toBe("after");
+	});
+
+	it("sets the alarm on a wake, moves it while the computer pings, and drops the computer once it is silent", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			const start = Date.now();
+			const ctx = new FakeDOContext();
+			const socket = await kept(ctx, "one", { acceptedAt: start });
+			// A wake that finds no alarm, as after one that failed for good, sets one.
+			const { object } = await wake(ctx);
+			expect(ctx.storage.alarm).toBe(start + SILENCE_LIMIT_MS + 1);
+
+			// workerd forgets an alarm as it runs it.
+			const ring = async (at: number) => {
+				vi.setSystemTime(at);
+				ctx.storage.alarm = null;
+				await object.alarm();
+			};
+			ctx.answered.set(socket, new Date(start + 90_000));
+			await ring(start + SILENCE_LIMIT_MS + 1);
+			expect(socket.closes).toEqual([]);
+			expect(ctx.storage.alarm).toBe(start + 90_000 + SILENCE_LIMIT_MS + 1);
+
+			await ring(start + 90_000 + SILENCE_LIMIT_MS + 1);
+			await settle();
+			expect(socket.closes).toEqual([[4408, "The computer went silent"]]);
+			expect(await stored(ctx, "one")).toBeUndefined();
+			expect(ctx.storage.alarm).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not trust a record from before sockets kept their time: it closes it, and the computer connects again", async () => {
+		const ctx = new FakeDOContext();
+		const socket = await kept(ctx, "one", {});
+		const { relay } = await wake(ctx);
+		expect(socket.closes).toEqual([[4408, "The computer went silent"]]);
+		expect(await stored(ctx, "one")).toBeUndefined();
+		expect(() => relay.require(OWNER, "shell")).toThrow("none is connected");
+		expect(ctx.storage.alarm).toBeNull();
 	});
 });

@@ -337,6 +337,8 @@ suite("workerd end-to-end conformance", () => {
 			bindings: {
 				PIM_DATABASE_URL: dbUrl,
 				PIM_PUBLIC_URL: "http://127.0.0.1:8787",
+				// What a sealed socket record is made with: it has to open again after the relay object hibernates.
+				PIM_KEK_E2E: Buffer.alloc(32, 7).toString("base64"),
 				PIM_INGRESS_SECRET: ingress,
 				PIM_AI_GATEWAY_URL: `http://127.0.0.1:${modelPort}`,
 				PIM_AI_GATEWAY_MODELS: "fake-1",
@@ -462,6 +464,21 @@ suite("workerd end-to-end conformance", () => {
 			return row?.last_seen_at ? row : undefined;
 		});
 		expect((await status()).outpost).toBe(1);
+		// The Relay asks a computer to let go of its watches; answered, so no timer of its call holds the object awake.
+		const asked = JSON.parse(await first.waitFor((text) => text.includes('"unwatch_all"'), 10_000)) as { id: string };
+		first.send(JSON.stringify({ type: "reply", id: asked.id, result: null }));
+		// The runtime answers the computer's heartbeat without waking the object.
+		first.send("ping");
+		await first.waitFor((text) => text === "pong", 10_000);
+		// Left idle, the object hibernates; the socket it kept is the same session when it wakes.
+		const session = async () => {
+			const res = await (await stubOf("LIVE_RELAY", `live:${ownerId}`)).fetch("http://relay/internal/relay", { method: "POST", headers: { "x-pim-ingress-secret": ingress, "content-type": "application/json" }, body: JSON.stringify({ ownerId, target: outpostId, request: { op: "info" }, timeoutMs: 2000 }) });
+			return ((await res.json()) as { reply: { result?: { incarnation: string; info: { hostname: string } | null } } }).reply.result;
+		};
+		const before = await session();
+		expect(before?.info?.hostname).toBe("e2e-mac");
+		await new Promise((resolve) => setTimeout(resolve, 25_000));
+		expect(await session()).toEqual(before);
 
 		first.close();
 		await poll("the Outpost gone from the relay object", async () => ((await status()).outpost === 0 ? true : undefined));

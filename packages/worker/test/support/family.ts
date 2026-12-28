@@ -105,14 +105,33 @@ export async function proxySocket(url: string): Promise<Response> {
 }
 
 /**
- * The built Worker with two things added for the test. The family object can be told to lose the confirmation of its next submission's commit: the write reaches
+ * The built Worker with a few things added for the test. The index and the search queue can be made to fail (`/__fault`):
+ * the real index then refuses every call, and the real queue's deliveries are dropped unread. The family object can be told to lose the confirmation of its next submission's commit: the write reaches
  * SQLite and the real `sync()` runs, then `sync()` rejects, so the object cannot know it landed (workerd itself gives no way to fail a `sync()`). And it says so
- * when it arms an alarm that is not strictly in the future.
+ * when it arms an alarm that is not strictly in the future. A restart of the runtime clears every fault.
  */
 export const LOSSY_ENTRY = `
 import * as built from "./index.js";
 export * from "./index.js";
-export default built.default;
+const faults = { indexDown: false, queueLost: false };
+export default {
+	async fetch(request, env, ctx) {
+		const url = new URL(request.url);
+		if (url.pathname !== "/__fault") return built.default.fetch(request, env, ctx);
+		faults[url.searchParams.get("name")] = url.searchParams.get("on") === "1";
+		return new Response("ok");
+	},
+	async queue(batch, env) {
+		if (faults.queueLost) return batch.ackAll();
+		return built.default.queue(batch, env);
+	},
+};
+const up = (method) => async function (...args) {
+	if (faults.indexDown) throw new Error("injected: index down");
+	return built.UserIndexDO.prototype[method].apply(this, args);
+};
+export class UserIndexDO extends built.UserIndexDO {}
+for (const method of ["apply", "search", "familyStatuses", "reportFamily", "beginRebuild"]) UserIndexDO.prototype[method] = up(method);
 export class ConversationFamilyDO extends built.ConversationFamilyDO {
 	constructor(ctx, env) {
 		super(ctx, env);

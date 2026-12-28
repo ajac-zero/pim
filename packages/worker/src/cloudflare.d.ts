@@ -72,6 +72,8 @@ interface WorkerDOStorage {
 	setAlarm(scheduledTime: number): Promise<void>;
 	getAlarm(): Promise<number | null>;
 	deleteAlarm(): Promise<void>;
+	/** Drops everything the object stores, its SQLite database included. An armed alarm stays. */
+	deleteAll(): Promise<void>;
 	list(options?: { prefix?: string }): Promise<Map<string, unknown>>;
 }
 

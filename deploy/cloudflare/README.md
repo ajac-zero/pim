@@ -2,7 +2,8 @@
 
 This is the operator's path from a checkout to a live deployment on Cloudflare Workers:
 one Worker (`packages/worker`) holding the Gate's fetch API and four Durable Objects
-(`LiveRelayDO`, `MaintenanceDO`, `RunnerDO`, `SandboxdContainerDO`), PostgreSQL on Neon reached over its pooled
+(`LiveRelayDO`, `MaintenanceDO`, `RunnerDO`, `SandboxdContainerDO`, and the not yet routed
+`ConversationFamilyDO` with its `UserIndexDO`), PostgreSQL on Neon reached over its pooled
 endpoint, objects in an R2 bucket, and the static web app (`web/`) served as Cloudflare
 Assets or from a Pages project. It is a playbook, not automation: every step is run by
 hand, nothing here touches a live deployment, and the Node Compose and Quickstart
@@ -61,7 +62,8 @@ Two facts about the Worker shape everything below:
 ## 1. Provision the pieces
 
 Create, in your Cloudflare account: the R2 bucket `pim-objects`
-(`wrangler r2 bucket create pim-objects`), and, only if you use Hyperdrive instead of
+(`wrangler r2 bucket create pim-objects`), the search export's queue
+(`wrangler queues create pim-search`), and, only if you use Hyperdrive instead of
 `PIM_DATABASE_URL`, a Hyperdrive config pointing at the Neon **direct** endpoint.
 Create the Neon project and database (the direct endpoint is
 `ep-<id>.<region>.aws.neon.tech:5432/neondb`; the pooled endpoint inserts `-pooler` in
@@ -137,7 +139,8 @@ pnpm --filter @pim/worker exec wrangler deploy
 ```
 
 `wrangler deploy` creates the Durable Object classes on first deploy (the `v1`
-migration in the configuration; `v2` adds `SandboxdContainerDO`), binds the R2 bucket,
+migration in the configuration; `v2` adds `SandboxdContainerDO`, `v3` and `v4` the
+conversation family and search index classes), binds the R2 bucket and the queue,
 and builds and pushes the sandboxd container image — that build needs a Docker daemon
 on the machine running Wrangler (or a Docker-compatible CLI via `WRANGLER_DOCKER_BIN`).
 The `deploy:dry-run` proof above passes `--containers-rollout none` so it needs no

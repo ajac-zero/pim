@@ -1,33 +1,37 @@
 import { createHash } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type Conversation, ConversationBusy, type ConversationId, type DocumentId, Harness, LiveDoc, type SubmissionDraft, type TaskId } from "@earendil-works/pi-durable";
+import { type Conversation, ConversationBusy, type ConversationId, type DocumentId, type EntryId, Harness, LiveDoc, type SubmissionDraft, type TaskId } from "@earendil-works/pi-durable";
 import { BadRequestError, ConflictError, httpStatus, NotFoundError, PimError, RefusedError, UnauthorizedError } from "@pim/app/errors";
 import { type Principal, PublicChatId } from "@pim/contracts/identity";
 import { LiveHub } from "@pim/live/server/hub";
 import { type AttachedLiveConnection, attachLiveConnection } from "@pim/live/server/ws-server";
 import { Db as RuntimeDb } from "@pim/runtime/db";
-import { PartitionDirectory } from "@pim/runtime/directory";
-import { entryMedia } from "@pim/runtime/entry-media";
+import { FAMILY_HOLDER, PartitionDirectory } from "@pim/runtime/directory";
+import { entryMedia, mediaKey } from "@pim/runtime/entry-media";
 import { ExternalOperations } from "@pim/runtime/external";
 import { pgIdSource } from "@pim/runtime/ids";
 import { assessInspection, liveDueTimes } from "@pim/runtime/quiescence";
 import { type DurableSqliteStorage, partitionRow } from "@pim/runtime/sqlite-db";
 import { readSourcePage, type SourceCommit, type SourcePage, type SourceProgress, type SourceTrim, trimSourceOutbox } from "@pim/runtime/sqlite-outbox";
-import { reconcileSqliteCommit, SqlitePiStorage } from "@pim/runtime/sqlite-storage";
+import { reconcileSqliteCommit, SqlitePiStorage, sqliteMediaRefs } from "@pim/runtime/sqlite-storage";
 import { createAgentHost } from "@pim/server/agent-host";
 import { LiveAuthorizer } from "@pim/server/identity";
 import { createWorkerCodemodeSandbox } from "../codemode.ts";
 import { envRecordOf, workerPool, type WorkerEnv } from "../env.ts";
+import { FamilySearch } from "../family/search.ts";
 import { type FamilyScope, type FamilySnapshot, FamilyStore } from "../family/store.ts";
 import { LocalPulse } from "../pulse.ts";
 import { keyringOfEnv, liveRelayBusOf, runtimeOf } from "../runtime.ts";
+import { ARM_AHEAD_MS, armAlarm } from "../sink/alarm.ts";
+import type { MessageRef } from "../sink/family-truth.ts";
+import type { DeliveryReport, SearchQueueMessage } from "../sink/transport.ts";
 import { LIVE_PATHS } from "./live-relay.ts";
 
 export type { FamilyScope, FamilySnapshot };
 
 /** The object that serves a scope. */
-export const familyNameFor = (scope: FamilyScope): string => `family:${scope.ownerId}:${scope.partitionId}`;
+export const familyNameFor = (scope: Pick<FamilyScope, "ownerId" | "partitionId">): string => `family:${scope.ownerId}:${scope.partitionId}`;
 
 /** Who asks: the person's session or token, as the gateway authenticated it. The object checks that it still stands. */
 export type FamilyCaller = Extract<Principal, { kind: "user" | "token" }>;
@@ -44,7 +48,8 @@ type Command =
 	| { type: "create"; commandId: string; publicChatId: string }
 	| ({ type: "message" } & FamilyMessage)
 	| { type: "interrupt"; commandId: string; publicChatId: string }
-	| { type: "decision"; commandId: string; approvalId: string };
+	| { type: "decision"; commandId: string; approvalId: string }
+	| { type: "fork"; commandId: string; publicChatId: string; from: string; at: number };
 
 type Held = {
 	scope: FamilyScope;
@@ -54,8 +59,6 @@ type Held = {
 	harness: Harness;
 };
 
-/** How this object is named in `pim_runtime.partitions`, where its lease never runs out. */
-const HOLDER = "do:family";
 const FOREVER = "9999-01-01T00:00:00Z";
 /** A streaming answer and tool output are committed, and so shown, a few times a second rather than at every token. */
 const PROGRESS = { partialIntervalMs: 250, outputIntervalMs: 250, persistWithinMs: 0 };
@@ -67,6 +70,9 @@ const DRIVE_MS = 20_000;
 const LONG_WAIT_MS = 15_000;
 const ABORT_GRACE_MS = 10_000;
 const REVALIDATE_MS = 5_000;
+
+/** Whether pi has made its tables here. */
+const entriesExist = (storage: DurableSqliteStorage): boolean => storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pim_rt_entries'").toArray().length > 0;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const json = (body: unknown, status: number): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -81,11 +87,14 @@ const removing = (names: readonly string[]) => ({ remove: names.map((name) => ({
  * A command is stored here before it is applied: at once when it can be, else by the object's alarm, which also drives the run, so a caller that goes away changes
  * nothing. Live sockets are served from the object's own log (`../family/store.ts`), by the same `LiveHub` and frames as the Live service.
  *
- * The methods are for this Worker's own code, through the `FAMILY` binding. Nothing routes to them yet: the public gateway and the PostgreSQL Runner are as they were.
+ * What search holds of the family is exported from here too (`../family/search.ts`), in the same alarm and never in the chat's way.
+ *
+ * The methods are for this Worker's own code, through the `FAMILY` binding. No chat is routed to them yet: the public gateway and the PostgreSQL Runner are as they were.
  */
 export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	readonly #sql: DurableSqliteStorage;
-	readonly #store: FamilyStore;
+	#store: FamilyStore;
+	#search: FamilySearch;
 	readonly #pulse = new LocalPulse();
 	readonly #sockets = new Map<WorkerWebSocket, { attached: AttachedLiveConnection; checkedAt: number }>();
 	/** Topics with events no socket has been told of, with the newest commit of each. */
@@ -104,6 +113,16 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		super(ctx, env);
 		this.#sql = ctx.storage as unknown as DurableSqliteStorage;
 		this.#store = new FamilyStore(this.#sql);
+		this.#search = this.#familySearch();
+		// An alarm lost with the isolate that set it is set again by the next wake.
+		ctx.blockConcurrencyWhile(async () => {
+			const due = this.#search.deadline();
+			if (due !== null) await armAlarm(ctx.storage, due);
+		}).catch(report);
+	}
+
+	#familySearch(): FamilySearch {
+		return new FamilySearch(this.env, this.#sql, () => this.#store.scope(), { deleted: (publicChatId) => this.#chatDeleted(publicChatId) });
 	}
 
 	// ---- typed entrypoints ----
@@ -145,6 +164,23 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		});
 	}
 
+	/**
+	 * Start the runtime conversation of a fork the application made of a chat of this family, at one of its entries. The fork shows what the chat said up to there.
+	 */
+	fork(scope: FamilyScope, caller: FamilyCaller, input: { commandId: string; publicChatId: string; from: string; at: string }): Promise<FamilyReply<FamilyAdmission>> {
+		return this.#reply(async () => {
+			await this.#authorize(scope, caller, "api:write");
+			await this.#appChat(scope, input.publicChatId);
+			await this.#appChat(scope, input.from);
+			const { app } = runtimeOf(this.env);
+			const parent = await app.db.owner(scope.ownerId, async (tx) => (await tx.query("SELECT forked_from::text AS parent FROM pim_app.conversations WHERE owner_id = $1 AND public_chat_id = $2", [scope.ownerId, input.publicChatId])).rows[0]?.parent);
+			if (parent !== input.from) throw new BadRequestError("The application did not make that chat as a fork of this one");
+			const at = Number(input.at);
+			if (!Number.isSafeInteger(at) || at < 1) throw new BadRequestError("A fork is made at one of the chat's entries");
+			return this.#admit({ type: "fork", commandId: input.commandId, publicChatId: input.publicChatId, from: input.from, at });
+		});
+	}
+
 	/** Wake the call parked on an approval that has been decided. The decision is read from the application, never taken from the caller. */
 	decide(scope: FamilyScope, caller: FamilyCaller, input: { approvalId: string }): Promise<FamilyReply<FamilyAdmission>> {
 		return this.#reply(async () => {
@@ -164,11 +200,81 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		});
 	}
 
-	/** For operations and the integration: what is still owed. */
-	status(scope: FamilyScope): Promise<FamilyReply<{ open: boolean; pendingCommands: number; unpublishedChats: number; trimPending: boolean; alarm: number | null }>> {
+	/** For operations and the integration: what is still owed. `search` is null where nothing is exported. */
+	status(scope: FamilyScope): Promise<FamilyReply<{ open: boolean; pendingCommands: number; unpublishedChats: number; trimPending: boolean; alarm: number | null; search: ReturnType<FamilySearch["health"]> }>> {
 		return this.#reply(async () => {
 			this.#matches(scope);
-			return { open: this.#held !== undefined, pendingCommands: this.#store.pendingCommands().length, unpublishedChats: this.#store.unpublished().length, trimPending: this.#trimPending(), alarm: await this.ctx.storage.getAlarm() };
+			return { open: this.#held !== undefined, pendingCommands: this.#store.pendingCommands().length, unpublishedChats: this.#store.unpublished().length, trimPending: this.#trimPending(), alarm: await this.ctx.storage.getAlarm(), search: this.#search.health() };
+		});
+	}
+
+	// ---- search and the application's changes ----
+
+	/** The application changed these chats of the family. Stored before this answers; the alarm reads them from the application. */
+	chatsChanged(scope: FamilyScope, publicChatIds: readonly string[]): Promise<FamilyReply<null>> {
+		return this.#reply(async () => {
+			this.#matches(scope);
+			if (this.#store.scope()) {
+				this.#search.changed(publicChatIds);
+				await this.#wake();
+			}
+			return null;
+		});
+	}
+
+	/** Has the family tell its owner's index how complete it is, which also starts the export of a family that never ran it. */
+	searchWake(scope: FamilyScope): Promise<FamilyReply<null>> {
+		return this.#reply(async () => {
+			this.#matches(scope);
+			if (this.#store.scope()) {
+				this.#search.forgetReport();
+				await this.#wake();
+			}
+			return null;
+		});
+	}
+
+	/** What the family's records say of these messages now, for the search route's guard. */
+	visibleMessages(scope: FamilyScope, refs: readonly MessageRef[]): Promise<FamilyReply<ReturnType<FamilySearch["visibleMessages"]>>> {
+		return this.#reply(async () => {
+			this.#matches(scope);
+			return this.#search.visibleMessages(refs);
+		});
+	}
+
+	/** The search queue's consumer reads a batch too large for a message (`FamilySearchSource`). */
+	readSearchBatch(ref: Pick<SearchQueueMessage, "ownerId" | "familyId" | "seq" | "digest">) {
+		return this.#search.readBatch(ref);
+	}
+
+	/** The search queue's consumer says what became of a batch (`FamilySearchSource`). */
+	async searchDelivered(delivery: DeliveryReport): Promise<void> {
+		await this.#search.delivered(delivery);
+		const due = this.#search.deadline();
+		if (due !== null) await armAlarm(this.ctx.storage, due);
+	}
+
+	/** Part of erasing an account: the pictures only this family's records name, then everything the object stores. */
+	erase(scope: FamilyScope): Promise<FamilyReply<null>> {
+		return this.#reply(async () => {
+			this.#matches(scope);
+			const { app } = runtimeOf(this.env);
+			const status = await app.db.owner(scope.ownerId, async (tx) => (await tx.query("SELECT status FROM pim_app.accounts WHERE owner_id = $1", [scope.ownerId])).rows[0]?.status);
+			if (status !== "deleting" && status !== "deleted") throw new RefusedError("Only an account being deleted is erased", "not_deleting");
+			return this.#serial(async () => {
+				await this.#close();
+				for (const socket of this.ctx.getWebSockets()) socket.close(1008, "account deleted");
+				this.#sockets.clear();
+				this.#dirty.clear();
+				this.#streamed.clear();
+				if (entriesExist(this.#sql)) for (const sha256 of sqliteMediaRefs(this.#sql)) await app.objects.objectStore.delete(mediaKey(scope.ownerId, sha256));
+				await this.ctx.storage.deleteAlarm();
+				await this.ctx.storage.deleteAll();
+				this.#hub = undefined;
+				this.#store = new FamilyStore(this.#sql);
+				this.#search = this.#familySearch();
+				return null;
+			});
 		});
 	}
 
@@ -209,15 +315,22 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		return (partitionRow(this.#sql)?.next_seq ?? 1) - 1;
 	}
 
-	/** One bounded page of what was acknowledged. */
+	/** How far the outbox may be trimmed: what the consumer acknowledged, and no further than search has read. */
+	#trimmable(): number {
+		const { through } = this.#store.acknowledged();
+		const read = this.#search.sourceCursor();
+		return read === null ? through : Math.min(through, read);
+	}
+
+	/** One bounded page of what may be trimmed. */
 	#trim(): SourceTrim {
-		const { through, limit } = this.#store.acknowledged();
+		const through = this.#trimmable();
 		// Nothing is acknowledged before there are commits, and so before pi's tables exist.
-		return through === 0 ? { trimmedThrough: 0, done: true } : trimSourceOutbox(this.#sql, through, { limit });
+		return through === 0 ? { trimmedThrough: 0, done: true } : trimSourceOutbox(this.#sql, through, { limit: this.#store.acknowledged().limit });
 	}
 
 	#trimPending(): boolean {
-		const { through } = this.#store.acknowledged();
+		const through = this.#trimmable();
 		return through > 0 && through > (partitionRow(this.#sql)?.trimmed_seq ?? 0);
 	}
 
@@ -329,6 +442,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		const held = await this.#open();
 		if (command.type === "create") return this.#createChat(held, command.publicChatId);
 		if (command.type === "decision") return this.#decide(held, command.approvalId);
+		if (command.type === "fork") return this.#fork(held, command);
 		const conversationId = this.#store.conversationOf(command.publicChatId);
 		const conversation = conversationId === undefined ? undefined : await held.harness.conversation(conversationId as ConversationId, BACKGROUND_CONTEXT);
 		if (!conversation) throw new NotFoundError("That chat has no conversation here: create it first");
@@ -348,6 +462,25 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			);
 		}
 		await this.#publishDirectory(held);
+	}
+
+	async #fork(held: Held, command: { publicChatId: string; from: string; at: number }): Promise<void> {
+		const { scope, db, storage, harness } = held;
+		if (this.#store.conversationOf(command.publicChatId) === undefined) {
+			const parentId = this.#store.conversationOf(command.from) as ConversationId | undefined;
+			const parent = parentId === undefined ? undefined : await harness.conversation(parentId, BACKGROUND_CONTEXT);
+			if (!parent) throw new NotFoundError("The chat being forked has no conversation here");
+			if (!(await storage.entry(parentId!, command.at as EntryId, BACKGROUND_CONTEXT))) throw new BadRequestError("That chat has no such entry");
+			if (await new PartitionDirectory(db).routeChat(scope.ownerId, command.publicChatId)) throw new ConflictError("That chat is already kept elsewhere", "chat_elsewhere");
+			storage.reservePublicChatId(command.publicChatId);
+			await parent.fork(command.at as EntryId, { ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT);
+		}
+		await this.#publishDirectory(held);
+	}
+
+	/** The application no longer has a chat: whatever it is doing stops. */
+	async #chatDeleted(publicChatId: string): Promise<void> {
+		if (this.#store.busyChats().some((chat) => chat.publicChatId === publicChatId)) await this.#admit({ type: "interrupt", commandId: `delete:${publicChatId}`, publicChatId });
 	}
 
 	/** As the PostgreSQL Runner gives a conversation a person's message (`inputCommand` in `@pim/runtime/runner`). */
@@ -454,9 +587,9 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	 */
 	async #claim(scope: FamilyScope): Promise<void> {
 		await this.#db().transaction(scope.ownerId, async (client) => {
-			await client.query("INSERT INTO pim_runtime.partitions (owner_id, partition_id, kind, holder_id, lease_expires_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", [scope.ownerId, scope.partitionId, scope.kind, HOLDER, FOREVER]);
+			await client.query("INSERT INTO pim_runtime.partitions (owner_id, partition_id, kind, holder_id, lease_expires_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", [scope.ownerId, scope.partitionId, scope.kind, FAMILY_HOLDER, FOREVER]);
 			const row = (await client.query<{ holder_id: string | null; kind: string }>("SELECT holder_id, kind FROM pim_runtime.partitions WHERE owner_id = $1 AND partition_id = $2", [scope.ownerId, scope.partitionId])).rows[0];
-			if (row?.holder_id !== HOLDER || row.kind !== scope.kind) throw new ConflictError("PostgreSQL already holds this partition", "partition_in_postgres");
+			if (row?.holder_id !== FAMILY_HOLDER || row.kind !== scope.kind) throw new ConflictError("PostgreSQL already holds this partition", "partition_in_postgres");
 		});
 	}
 
@@ -594,9 +727,14 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	async alarm(): Promise<void> {
 		if (!this.#store.scope()) return;
 		// One page of what was acknowledged: local, so it needs neither PostgreSQL nor the Harness.
-		const trimming = !this.#trim().done;
+		this.#trim();
+		// Search goes beside execution, never before it.
+		const search = this.#search.round();
 		const wakeAt = this.#store.wakeAt();
-		if (!this.#held && (wakeAt === null || wakeAt > Date.now())) return this.#sleepUntil(trimming ? 0 : wakeAt);
+		if (!this.#held && (wakeAt === null || wakeAt > Date.now())) {
+			await search;
+			return this.#sleepUntil(this.#trimPending() ? 0 : wakeAt);
+		}
 		await this.#wake(Date.now() + RECOVERY_MS);
 		let held: Held | undefined;
 		try {
@@ -612,6 +750,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				// Also resumes a sleep that has come due, such as a retry's backoff.
 				held.harness.resume();
 				if (!(await this.#assess(held)).tasksNeedOwner) break;
+				if ((this.#search.deadline() ?? Number.MAX_SAFE_INTEGER) <= Date.now()) void this.#search.round();
 				await sleep(100);
 			}
 			this.#failures = 0;
@@ -619,6 +758,9 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			this.#failures++;
 			report(error);
 		}
+		// What the run just stored goes out now rather than at another wake.
+		await search;
+		await this.#search.round();
 		await this.#serial(() => this.#rearm(held));
 	}
 
@@ -637,15 +779,18 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	}
 
 	/**
-	 * Arm the alarm for `at`, or as soon as may be, always strictly after now. Rearmed for the millisecond that is running, an alarm can be left in storage and
-	 * never fire when workerd restarts.
+	 * Arm the one alarm for `at`, as soon as may be by default, or for search's next work when that comes first. It is always strictly after now: rearmed for the
+	 * millisecond that is running, an alarm can be left in storage and never fire when workerd restarts.
 	 */
 	#wake(at = 0): Promise<void> {
-		return this.ctx.storage.setAlarm(Math.max(at, Date.now() + 1));
+		return this.#sleepUntil(at);
 	}
 
+	/** `at` is when execution next needs the object, or null when it does not. */
 	#sleepUntil(at: number | null): Promise<void> {
-		return at === null ? this.ctx.storage.deleteAlarm() : this.#wake(at);
+		const search = this.#search.deadline();
+		const due = at === null ? search : search === null ? at : Math.min(at, search);
+		return due === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(Math.max(due, Date.now() + ARM_AHEAD_MS));
 	}
 
 	/** What the Harness still needs a process for, as the PostgreSQL Runner judges it: a call parked on a person's approval needs none. */
@@ -673,6 +818,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 					// One that can no longer be read, its storage closed, is let go: the next open reads the chat again.
 					await this.#showLive(marker, async () => (await storage.document(id as DocumentId, "current", BACKGROUND_CONTEXT))?.value).catch(report);
 				}
+				const due = this.#search.deadline();
+				if (due !== null) await armAlarm(this.ctx.storage, due);
 				if (this.#dirty.size === 0) return;
 				const topics = [...this.#dirty];
 				this.#dirty.clear();
@@ -680,7 +827,11 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				await this.#restoreSockets();
 				await this.#revalidate();
 				const { ownerId } = this.#store.scope()!;
-				for (const [topic, seq] of topics) await this.#pulse.publish(topic, { ownerId: ownerId as never, cursor: this.#store.cursorText(seq) });
+				for (const [topic, seq] of topics) {
+					// A deleted chat says nothing more, to those already following it either.
+					if (this.#search.isDeleted(topic.slice("chat:".length))) continue;
+					await this.#pulse.publish(topic, { ownerId: ownerId as never, cursor: this.#store.cursorText(seq) });
+				}
 			})
 			.catch(report);
 	}

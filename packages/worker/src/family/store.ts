@@ -191,7 +191,18 @@ export class FamilyStore implements EventLog {
 			events.set(topic, [...(events.get(topic) ?? []), event]);
 		};
 		for (const change of commit.changes) {
-			if (change.type === "conversation") this.#db.sql.exec("INSERT INTO pim_host_chats (conversation_id, public_chat_id) VALUES (?, ?) ON CONFLICT DO NOTHING", change.id, change.publicChatId);
+			if (change.type !== "conversation") continue;
+			const added = this.#rows("INSERT INTO pim_host_chats (conversation_id, public_chat_id) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING 1", change.id, change.publicChatId).length > 0;
+			// A fork shows what its parent said up to where it was made, which no commit writes again.
+			const parent = change.record.parent;
+			if (added && parent) {
+				this.#db.sql.exec(
+					"INSERT INTO pim_host_messages (conversation_id, entry_id, part, data) SELECT ?, entry_id, part, data FROM pim_host_messages WHERE conversation_id = ? AND entry_id > 0 AND entry_id <= ?",
+					change.id,
+					parent.conversationId,
+					parent.at,
+				);
+			}
 		}
 		// Entries before documents: a committed answer takes the place of its partial.
 		for (const change of commit.changes) if (change.type === "entry") this.#recordEntry(change, (event) => emit(change.publicChatId, event));

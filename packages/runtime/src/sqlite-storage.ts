@@ -36,7 +36,7 @@ import type {
 	TaskQuery,
 } from "@earendil-works/pi-durable";
 import { LiveDoc } from "@earendil-works/pi-durable";
-import type { EntryMedia } from "./entry-media.ts";
+import { type EntryMedia, mediaRefsIn } from "./entry-media.ts";
 import { OwnershipLost, StorageRejected, type UnconfirmedBatch, UnconfirmedCommit } from "./errors.ts";
 import { IdAllocator, type IdSource } from "./id-allocator.ts";
 import {
@@ -762,6 +762,19 @@ function isProgressOp(op: Extract<DocContent, { kind: "delta" }>["ops"][number])
 const ADDRESS = "kind = ? AND scope_kind = ? AND ifnull(scope_id, 0) = ? AND (doc_key IS NOT NULL) = ? AND ifnull(doc_key, '') = ?";
 
 /** Whether a batch whose durability was never confirmed landed: its receipt was written in the same transaction. */
+/**
+ * The pictures the family's entries name in the object store, by their hashes. They are named nowhere else, so account erasure
+ * reads them here before the database goes (`@pim/runtime/entry-media`).
+ */
+export function sqliteMediaRefs(storage: DurableSqliteStorage): string[] {
+	const found = new Set<string>();
+	// A record over the row limit is stored in parts, so a reference may be split: each record is read whole.
+	for (const row of rows<{ id: number; record: string }>(storage, `SELECT id, record FROM pim_rt_entries WHERE record LIKE '%"mediaRef"%' OR record LIKE '@%'`)) {
+		for (const sha256 of mediaRefsIn(getText(storage, "entry", row.id, row.record))) found.add(sha256);
+	}
+	return [...found];
+}
+
 export function reconcileSqliteCommit(storage: DurableSqliteStorage, batchId: string): AmbiguousOutcome {
 	const row = rows<{ seq: number }>(storage, "SELECT seq FROM pim_rt_receipts WHERE batch_id = ?", batchId)[0];
 	return row === undefined ? { committed: false } : { committed: true, seq: row.seq };

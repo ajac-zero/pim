@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { App } from "@pim/app/app";
-import { createChat } from "@pim/app/conversations";
+import { createChat, createFork } from "@pim/app/conversations";
 import { Db } from "@pim/app/db";
 import { S3ObjectStore } from "@pim/app/objects";
 import { migrateAll } from "@pim/server/migrate";
@@ -27,14 +27,20 @@ import { LOSSY_ENTRY, PostgresProxy, proxySocket, StandInModel, StandInService }
 
 const adminUrl = process.env.PIM_WORKERD_E2E_DATABASE_URL ?? process.env.PIM_V2_PG_URL;
 if (!adminUrl && process.env.PIM_WORKERD_E2E_REQUIRED) throw new Error("a PostgreSQL URL is required here (PIM_WORKERD_E2E_REQUIRED is set)");
-const database = `pim_family_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+/** The database of the suite that is running. */
+let database = "";
 
 const DRIVER = `export default {
 	async fetch(request, env) {
-		const stub = env.FAMILY.getByName(new URL(request.url).searchParams.get("name"));
+		const url = new URL(request.url);
+		if (url.pathname === "/maintenance") return env.MAINTENANCE.getByName("maintenance").fetch("http://pim/run", { method: "POST" });
+		const space = url.searchParams.get("space") === "index" ? env.USER_INDEX : env.FAMILY;
+		const stub = space.getByName(url.searchParams.get("name"));
 		if (request.headers.get("upgrade") === "websocket") return stub.fetch(request);
 		const { method, args } = await request.json();
-		try { return Response.json(await stub[method](...args)); } catch (error) { return Response.json({ thrown: error.message }, { status: 500 }); }
+		// Asked of the index directly, a search vouches for everything it holds.
+		const all = space === env.USER_INDEX && method === "search" ? [...args, async (candidates) => candidates] : args;
+		try { return Response.json((await Reflect.apply(stub[method], stub, all)) ?? null); } catch (error) { return Response.json({ thrown: error.message }, { status: 500 }); }
 	},
 };`;
 
@@ -45,7 +51,7 @@ type Message = { id: string; role: string; partial: boolean; parts: { type: stri
 
 const model = new StandInModel();
 const service = new StandInService();
-const sandboxd = new MockSandboxd();
+let sandboxd: MockSandboxd;
 let proxy: PostgresProxy;
 let databaseUrl = "";
 let pool: pg.Pool;
@@ -70,8 +76,8 @@ async function until<T>(what: string, check: () => T | undefined | false | Promi
 	}
 }
 
-/** A fresh workerd over the same Durable Object files: what a restart or an eviction leaves. */
-async function start(): Promise<void> {
+/** A fresh workerd over the same Durable Object files: what a restart or an eviction leaves. With `search`, the index and its queue are bound. */
+async function start({ search = false } = {}): Promise<void> {
 	await mf?.dispose();
 	const sandboxdUrl = `ws://127.0.0.1:${sandboxd.port}`;
 	mf = new Miniflare({
@@ -80,7 +86,13 @@ async function start(): Promise<void> {
 			for (const stream of [stdout, stderr]) stream.on("data", (chunk: Buffer) => void (logged += chunk.toString()));
 		},
 		workers: [
-			{ name: "driver", modules: true, script: DRIVER, compatibilityDate, durableObjects: { FAMILY: { className: "ConversationFamilyDO", scriptName: "pim" } } },
+			{
+				name: "driver",
+				modules: true,
+				script: DRIVER,
+				compatibilityDate,
+				durableObjects: { FAMILY: { className: "ConversationFamilyDO", scriptName: "pim" }, USER_INDEX: { className: "UserIndexDO", scriptName: "pim" }, MAINTENANCE: { className: "MaintenanceDO", scriptName: "pim" } },
+			},
 			{
 				name: "pim",
 				modules: [
@@ -90,7 +102,8 @@ async function start(): Promise<void> {
 				modulesRoot: dir,
 				compatibilityDate,
 				compatibilityFlags: ["nodejs_compat"],
-				durableObjects: { FAMILY: { className: "ConversationFamilyDO", useSQLite: true }, LIVE_RELAY: { className: "LiveRelayDO", useSQLite: true }, MAINTENANCE: { className: "MaintenanceDO", useSQLite: true }, RUNNER: { className: "RunnerDO", useSQLite: true } },
+				durableObjects: { FAMILY: { className: "ConversationFamilyDO", useSQLite: true }, LIVE_RELAY: { className: "LiveRelayDO", useSQLite: true }, MAINTENANCE: { className: "MaintenanceDO", useSQLite: true }, RUNNER: { className: "RunnerDO", useSQLite: true }, ...(search ? { USER_INDEX: { className: "UserIndexDO", useSQLite: true } } : {}) },
+				...(search ? { queueProducers: { SEARCH_QUEUE: "pim-search" }, queueConsumers: { "pim-search": { maxBatchSize: 10, maxBatchTimeout: 0.05, maxRetries: 5 } } } : {}),
 				r2Buckets: ["OBJECTS"],
 				bindings: {
 					PIM_DATABASE_URL: databaseUrl,
@@ -233,41 +246,59 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 	return !status.open && status.alarm === null;
 });
 
-(adminUrl ? describe : describe.skip)("ConversationFamilyDO in workerd", () => {
-	beforeAll(async () => {
-		const client = new pg.Client({ connectionString: adminUrl });
-		await client.connect();
-		await client.query(`CREATE DATABASE ${database}`);
-		await client.end();
-		const url = new URL(adminUrl!);
-		url.pathname = `/${database}`;
-		pool = new pg.Pool({ connectionString: url.toString(), max: 4 }).on("error", () => {});
-		await migrateAll(pool);
-		// The test's own reads and set-up go to PostgreSQL directly; only the Worker goes through the proxy.
-		app = new App(new Db(pool), new S3ObjectStore("unused", { endpoint: "http://127.0.0.1:1", region: "us-east-1", credentials: { accessKeyId: "unused", secretAccessKey: "unused" } }));
-		proxy = new PostgresProxy(url.toString());
-		databaseUrl = await proxy.start();
-		await sandboxd.start();
-		people.ada = await newPerson("ada");
-		people.bo = await newPerson("bob");
-		({ dir } = await buildWorker());
-		bundle = await readFile(`${dir}/index.js`, "utf8");
-		expect((await readdir(dir)).some((file) => file.endsWith(".wasm"))).toBe(false);
-		persist = await mkdtemp(join(tmpdir(), "pim-family-"));
-		await start();
-	}, 300_000);
+async function administer(...statements: string[]): Promise<void> {
+	const client = new pg.Client({ connectionString: adminUrl });
+	await client.connect();
+	for (const statement of statements) await client.query(statement);
+	await client.end();
+}
 
+/**
+ * A new migrated database, a PostgreSQL proxy and a fresh workerd. With `asLogin`, the Worker connects as a deployment's login does, a member of the process roles
+ * that row-level security binds, rather than as the administrator.
+ */
+async function setUp({ search = false, asLogin = false } = {}): Promise<void> {
+	database = `pim_family_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+	await administer(`CREATE DATABASE ${database}`);
+	const url = new URL(adminUrl!);
+	url.pathname = `/${database}`;
+	pool = new pg.Pool({ connectionString: url.toString(), max: 4 }).on("error", () => {});
+	await migrateAll(pool);
+	// The test's own reads and set-up go to PostgreSQL directly; only the Worker goes through the proxy.
+	app = new App(new Db(pool), new S3ObjectStore("unused", { endpoint: "http://127.0.0.1:1", region: "us-east-1", credentials: { accessKeyId: "unused", secretAccessKey: "unused" } }));
+	if (asLogin) {
+		await administer(`CREATE ROLE ${database}_login LOGIN PASSWORD 'pim' NOSUPERUSER NOBYPASSRLS IN ROLE pim_gate, pim_runtime, pim_live, pim_forge, pim_maintenance`);
+		url.username = `${database}_login`;
+		url.password = "pim";
+	}
+	proxy = new PostgresProxy(url.toString());
+	databaseUrl = await proxy.start();
+	sandboxd = new MockSandboxd();
+	await sandboxd.start();
+	people.ada = await newPerson("ada");
+	people.bo = await newPerson("bob");
+	({ dir } = await buildWorker());
+	bundle = await readFile(`${dir}/index.js`, "utf8");
+	expect((await readdir(dir)).some((file) => file.endsWith(".wasm"))).toBe(false);
+	persist = await mkdtemp(join(tmpdir(), "pim-family-"));
+	await start({ search });
+}
+
+async function tearDown(): Promise<void> {
+	await mf?.dispose();
+	mf = undefined as never;
+	await sandboxd?.stop();
+	await proxy?.stop();
+	await pool?.end();
+	await administer(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`, `DROP ROLE IF EXISTS ${database}_login`);
+	if (persist) await rm(persist, { recursive: true, force: true });
+}
+
+(adminUrl ? describe : describe.skip)("ConversationFamilyDO in workerd", () => {
+	beforeAll(() => setUp(), 300_000);
 	afterAll(async () => {
 		console.log("measured", JSON.stringify(measured));
-		await mf?.dispose();
-		await sandboxd.stop();
-		await proxy?.stop();
-		await pool?.end();
-		const client = new pg.Client({ connectionString: adminUrl });
-		await client.connect();
-		await client.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
-		await client.end();
-		if (persist) await rm(persist, { recursive: true, force: true });
+		await tearDown();
 	});
 
 	let first: Chat;
@@ -624,5 +655,286 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 		await answered(first, ada, "only for those signed in");
 		await until("the socket to be closed", () => device.view.unauthorized);
 		expect(device.view.events).toBe(events);
+	});
+});
+
+// ---- the same object with its search export: a deployment's login, the real index and the real queue ----
+
+type Hit = { chatId: string; messageId?: string; title: string; snippet?: string; archived: boolean };
+type Found = { hits: Hit[]; index: { complete: boolean; families: number; behind: Record<string, number>; unindexedChats: number; changesPending: boolean } };
+type SearchState = { status: string; logBytes: number; recovery: unknown; awaitingMetadata: number };
+
+/** A request to the Gate itself, as the web app makes it. */
+async function gate<T = unknown>(person: Person, method: string, path: string, body?: unknown): Promise<{ status: number; body: T }> {
+	const worker = await mf.getWorker("pim");
+	const response = await worker.fetch(`http://localhost${path}`, {
+		method,
+		headers: { cookie: `pim_session=${person.token}`, origin: "http://localhost", "content-type": "application/json" },
+		...(body === undefined ? {} : { body: JSON.stringify(body) }),
+	});
+	const text = await response.text();
+	return { status: response.status, body: (text.startsWith("{") || text.startsWith("[") ? JSON.parse(text) : text) as T };
+}
+
+const search = async (person: Person, query: string): Promise<Found> => {
+	const answer = await gate<Found>(person, "GET", `/api/search?q=${encodeURIComponent(query)}`);
+	expect(answer.status).toBe(200);
+	return answer.body;
+};
+const found = (person: Person, query: string, check: (result: Found) => unknown, timeoutMs = 60_000) =>
+	until(`search for ${query}`, async () => {
+		const result = await search(person, query);
+		return check(result) ? result : undefined;
+	}, timeoutMs);
+
+/** What the index holds, whether or not anyone may still be shown it. */
+async function indexed(ownerId: string, query: string): Promise<Hit[]> {
+	const response = await mf.dispatchFetch(`http://localhost/?space=index&name=search:${ownerId}`, { method: "POST", body: JSON.stringify({ method: "search", args: [ownerId, { query }] }) });
+	return ((await response.json()) as { hits?: Hit[] }).hits ?? [];
+}
+
+async function fault(name: "indexDown" | "queueLost", on: boolean): Promise<void> {
+	await (await mf.getWorker("pim")).fetch(`http://localhost/__fault?name=${name}&on=${on ? 1 : 0}`);
+}
+
+const searchState = async (chat: Chat) => (await value(rpc<{ search: SearchState | null }>(chat.scope, "status"))).search;
+const exported = (chat: Chat) => until("the family's export to settle", async () => {
+	const state = await searchState(chat);
+	return state?.status === "ok" && state.logBytes === 0;
+}, 90_000);
+
+/** A chat made, asked and answered. */
+async function talk(person: Person, chat: Chat, text: string, reply: string): Promise<void> {
+	const asked = model.turns.length;
+	await value(say(chat, person, text));
+	(await turnFor(text, asked)).finish(reply);
+	await answered(chat, person, reply);
+}
+
+/** A fork the application made of a chat, at one of its messages, as the Gate would before it asks the object to start it. */
+async function forkOf(person: Person, chat: Chat, at: string): Promise<Chat> {
+	const id = await app.db.owner(person.caller.ownerId, (tx) => createFork(tx, person.caller.ownerId, chat.id, randomUUID()));
+	const fork = { id, scope: chat.scope };
+	await value(rpc(chat.scope, "fork", person.caller, { commandId: `fork:${id}`, publicChatId: id, from: chat.id, at }));
+	return fork;
+}
+
+(adminUrl ? describe : describe.skip)("conversation families and search in workerd", () => {
+	beforeAll(() => setUp({ search: true, asLogin: true }), 300_000);
+	afterAll(tearDown);
+
+	let tide: Chat;
+	let fork: Chat;
+
+	it("starts an answer on one device, resumes it on another mid-generation, interrupts it there, and forks the chat", { timeout: 90_000 }, async () => {
+		const ada = people.ada!;
+		tide = await newChat(ada);
+		await create(tide, ada);
+		const laptop = follow(tide, ada);
+		await laptop.connected();
+		let asked = model.turns.length;
+		await value(say(tide, ada, "when is the spring tide"));
+		const turn = await turnFor("when is the spring tide", asked);
+		turn.write("The spring ");
+		await until("the first words", () => laptop.said().includes("The spring "));
+		laptop.disconnect();
+		turn.write("tide is ");
+		const phone = follow(tide, { ...ada, ...(await signIn(ada.caller.ownerId)) });
+		await until("the other device to catch up", () => phone.said().includes("The spring tide is "));
+		// Its snapshot held the answer so far, and events from the snapshot's cursor brought the rest.
+		turn.write("on friday");
+		await until("the next words", () => phone.said().includes("The spring tide is on friday"));
+		await value(rpc(tide.scope, "interrupt", ada.caller, { commandId: randomUUID(), publicChatId: tide.id }));
+		await until("the run to stop", () => !phone.view.busy);
+		turn.write(" never written");
+		laptop.reconnect();
+		const shown = (view: typeof laptop.view) => JSON.stringify([...view.messages.values()].map(({ id, partial, parts }) => ({ id, partial, parts })));
+		await until("the first device to catch up", () => !laptop.view.busy && shown(laptop.view) === shown(phone.view));
+		expect(laptop.view.snapshots).toBe(1);
+		expect(shown(laptop.view)).not.toContain("never written");
+		laptop.stop();
+		phone.stop();
+
+		await talk(ada, tide, "and the neap tide", "The neap tide is a week later");
+		const before = await snapshot(tide, ada);
+		const at = before.messages.filter((message) => message.role === "assistant").at(-1)!;
+		await talk(ada, tide, "after the fork point", "only the first chat has this");
+		fork = await forkOf(ada, tide, at.id);
+		// The fork shows what was said up to the fork and nothing after it.
+		const inherited = (await snapshot(fork, ada)).messages.map((message) => message.id);
+		expect(inherited).toEqual(before.messages.filter((message) => !message.partial).map((message) => message.id));
+		const watcher = follow(fork, ada);
+		await watcher.connected();
+		await talk(ada, fork, "what about the lantern festival", "The lantern festival is in june");
+		await until("the fork's follower", () => watcher.said().includes("The lantern festival is in june"));
+		watcher.stop();
+		expect((await answers(tide, ada)).join(" ")).not.toContain("lantern");
+
+		// One id sequence for the owner, whichever family or fork minted.
+		const other = await newChat(ada);
+		await create(other, ada);
+		await talk(ada, other, "a second family", "second family answers");
+		const own = [...(await snapshot(tide, ada)).messages, ...(await snapshot(other, ada)).messages, ...(await snapshot(fork, ada)).messages.slice(inherited.length)].map((message) => message.id);
+		expect(new Set(own).size).toBe(own.length);
+	});
+
+	it("finds what was said, in chats and forks, and says the history it searched is complete", { timeout: 90_000 }, async () => {
+		const ada = people.ada!;
+		await exported(tide);
+		const neap = await found(ada, "neap tide", (result) => result.index.complete && result.hits.length > 0);
+		expect(neap.hits.map((hit) => hit.chatId)).toContain(tide.id);
+		expect(neap.index).toMatchObject({ complete: true, behind: {}, unindexedChats: 0, changesPending: false });
+		expect((await found(ada, "lantern festival", (result) => result.hits.length > 0)).hits.every((hit) => hit.chatId === fork.id)).toBe(true);
+		// Another person's search finds nothing of it, and a signed-out one is refused.
+		expect((await search(people.bo!, "lantern")).hits).toEqual([]);
+		const ended = { ...ada, ...(await signIn(ada.caller.ownerId)) };
+		await app.identity.revokeSession(ada.caller.ownerId, (ended.caller as { sessionId: string }).sessionId);
+		expect((await gate(ended, "GET", "/api/search?q=lantern")).status).toBe(401);
+	});
+
+	it("goes on answering through a search outage, a lost queue and a restart, lists the chat all along, and search catches up", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		await fault("indexDown", true);
+		await fault("queueLost", true);
+		const chat = await newChat(ada);
+		await create(chat, ada);
+		// The directory and the chat list know it, with no index.
+		expect((await pool.query("SELECT partition_id FROM pim_runtime.conversation_partitions WHERE public_chat_id = $1", [chat.id])).rows).toEqual([{ partition_id: chat.scope.partitionId }]);
+		const listed = await gate<{ sessions: { id: string }[] }>(ada, "GET", "/api/sessions");
+		expect(listed.body.sessions.map((session) => session.id)).toContain(chat.id);
+		expect((await gate(ada, "GET", "/api/search?q=anything")).status).toBe(503);
+		const device = follow(chat, ada);
+		await device.connected();
+		const asked = model.turns.length;
+		await value(say(chat, ada, "tell me about the heron"));
+		(await turnFor("tell me about the heron", asked)).write("The heron ");
+		await until("the answer to stream", () => device.said().includes("The heron "));
+		await until("the partial to be stored", async () => (await snapshot(chat, ada)).messages.some((message) => message.partial));
+		device.stop();
+		await start({ search: true });
+		await fault("queueLost", true);
+		const retry = await until("the model to be asked again", () => model.turns[asked + 1]);
+		retry.finish("The heron stands very still");
+		await answered(chat, ada, "The heron stands very still");
+		await until("the export to be owed", async () => (await searchState(chat))?.status === "lagging");
+		const owed = await search(ada, "heron");
+		expect(owed.hits).toEqual([]);
+		expect(owed.index).toMatchObject({ complete: false });
+		await fault("queueLost", false);
+		// The family publishes again what no one acknowledged.
+		const caught = await found(ada, "heron", (result) => result.hits.length === 2 && result.index.complete, 120_000);
+		expect(caught.hits.every((hit) => hit.chatId === chat.id)).toBe(true);
+	});
+
+	it("never returns what was renamed, deleted or erased from view, even while the index has not heard", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await newChat(ada);
+		await create(chat, ada);
+		expect(await gate(ada, "PUT", `/api/sessions/${chat.id}`, { title: "Kingfisher notes" })).toMatchObject({ status: 200 });
+		await talk(ada, chat, "the kingfisher dives at dawn", "Noted about the dawn dive");
+		await found(ada, "kingfisher", (result) => result.hits.length === 2);
+
+		// Renamed and marked Done: the old title is gone at once, the new one comes with the index.
+		expect((await gate(ada, "PUT", `/api/sessions/${chat.id}`, { title: "Cormorant notes" })).status).toBe(200);
+		expect((await search(ada, "kingfisher")).hits.filter((hit) => hit.messageId === undefined)).toEqual([]);
+		await found(ada, "cormorant", (result) => result.hits.length === 1);
+		expect((await gate(ada, "POST", `/api/sessions/${chat.id}/done`)).status).toBeLessThan(300);
+		await found(ada, "cormorant", (result) => result.hits[0]?.archived === true);
+
+		await exported(chat);
+		await fault("queueLost", true);
+		expect((await gate(ada, "DELETE", `/api/sessions/${chat.id}`)).status).toBe(200);
+		// The index has not heard, and still nothing is shown.
+		expect((await indexed(ada.caller.ownerId, "dawn")).length).toBeGreaterThan(0);
+		expect((await search(ada, "dawn")).hits).toEqual([]);
+		expect((await search(ada, "cormorant")).hits).toEqual([]);
+		await fault("queueLost", false);
+		await until("the index to drop the chat", async () => (await indexed(ada.caller.ownerId, "dawn")).length === 0, 120_000);
+
+		// Deleting a chat mid-answer stops the run, and whoever follows it hears no more.
+		const doomed = await newChat(ada);
+		await create(doomed, ada);
+		const device = follow(doomed, ada);
+		await device.connected();
+		const asked = model.turns.length;
+		await value(say(doomed, ada, "count the oystercatchers"));
+		const turn = await turnFor("count the oystercatchers", asked);
+		turn.write("One oystercatcher ");
+		await until("the words", () => device.said().includes("One oystercatcher "));
+		expect((await gate(ada, "DELETE", `/api/sessions/${doomed.id}`)).status).toBe(200);
+		await idle(doomed).catch(() => undefined);
+		await until("the run to stop", async () => (await value(rpc<{ open: boolean }>(doomed.scope, "status"))).open === false);
+		turn.write("two, three, four");
+		await wait(1_000);
+		expect(device.said()).not.toContain("two, three");
+		expect((await search(ada, "oystercatcher")).hits).toEqual([]);
+		device.stop();
+	});
+
+	it("backfills chats whose outbox was trimmed before anything exported them, and leaves out the deleted", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		// A deployment before search: families keep their history, and their outboxes are trimmed.
+		await start();
+		const kept = await newChat(ada);
+		await create(kept, ada);
+		await talk(ada, kept, "the sandpiper wades in the shallows", "Sandpipers follow the water's edge");
+		await talk(ada, kept, "and the turnstone", "The turnstone flips pebbles");
+		expect((await gate(ada, "PUT", `/api/sessions/${kept.id}`, { title: "Shore birds" })).status).toBe(200);
+		const gone = await newChat(ada);
+		await create(gone, ada);
+		await talk(ada, gone, "the albatross glides", "Over open ocean");
+		expect((await gate(ada, "DELETE", `/api/sessions/${gone.id}`)).status).toBe(200);
+		for (const chat of [kept, gone]) {
+			await idle(chat);
+			const outbox = await value(rpc<Outbox>(chat.scope, "outbox", { limit: 1_000 }));
+			await value(rpc(chat.scope, "trimOutbox", outbox.commits.at(-1)!.seq));
+			await until("the trim", async () => !(await value(rpc<{ trimPending: boolean }>(chat.scope, "status"))).trimPending);
+			expect((await value(rpc<Outbox>(chat.scope, "outbox", {}))).commits).toEqual([]);
+		}
+
+		await start({ search: true });
+		// The first search wakes the families that never reported.
+		expect((await search(ada, "sandpiper")).index.complete).toBe(false);
+		const whole = await found(ada, "sandpiper", (result) => result.index.complete && result.hits.length > 0, 120_000);
+		expect(whole.hits.map((hit) => hit.chatId)).toContain(kept.id);
+		expect((await search(ada, "turnstone")).hits.length).toBe(2);
+		expect((await search(ada, "shore")).hits).toMatchObject([{ chatId: kept.id, title: "Shore birds" }]);
+		expect((await search(ada, "albatross")).hits).toEqual([]);
+		expect(await indexed(ada.caller.ownerId, "albatross")).toEqual([]);
+		expect(await searchState(kept)).toMatchObject({ status: "ok", recovery: null, awaitingMetadata: 0 });
+		expect(await searchState(gone)).toMatchObject({ status: "ok", awaitingMetadata: 0 });
+	});
+
+	it("erases an account's families, their pictures and its index, and takes nothing back from the queue", { timeout: 120_000 }, async () => {
+		const bo = people.bo!;
+		const ownerId = bo.caller.ownerId;
+		const chat = await newChat(bo);
+		await create(chat, bo);
+		const bytes = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("a picture of a curlew")]);
+		const key = `owners/${ownerId}/media/${createHash("sha256").update(bytes).digest("hex")}`;
+		const asked = model.turns.length;
+		await value(rpc(chat.scope, "submit", bo.caller, { commandId: randomUUID(), publicChatId: chat.id, content: [{ type: "text", text: "here is a curlew" }, { type: "image", data: bytes.toString("base64"), mimeType: "image/png" }] }));
+		(await turnFor("here is a curlew", asked)).finish("A fine curlew");
+		await answered(chat, bo, "A fine curlew");
+		await found(bo, "curlew", (result) => result.index.complete && result.hits.length > 0);
+		const objects = await mf.getR2Bucket("OBJECTS", "pim");
+		expect(await objects.head(key)).not.toBeNull();
+		// The object refuses while the account lives.
+		expect(await rpc(chat.scope, "erase")).toMatchObject({ ok: false, code: "not_deleting" });
+
+		await app.identity.deleteSelf(bo.caller);
+		await mf.dispatchFetch("http://localhost/maintenance");
+		await until("the account to be erased", async () => (await pool.query("SELECT status FROM pim_app.accounts WHERE owner_id = $1", [ownerId])).rows[0]?.status === "deleted");
+		expect(await objects.head(key)).toBeNull();
+		for (const table of ["partitions", "conversation_partitions", "chat_feed_cursors"]) {
+			expect((await pool.query(`SELECT 1 FROM pim_runtime.${table} WHERE owner_id = $1`, [ownerId])).rows).toEqual([]);
+		}
+		expect(await value(rpc(chat.scope, "status"))).toMatchObject({ search: null, pendingCommands: 0, alarm: null });
+		expect(await indexed(ownerId, "curlew")).toEqual([]);
+		// A batch that was still on its way brings nothing back.
+		const late = { v: 1, ownerId, familyId: chat.scope.partitionId, seq: 1, changes: [{ type: "chat.upsert", chatId: chat.id, agentId: "a_wren", title: "curlew again", archived: false, updatedAt: 1 }] };
+		const response = await mf.dispatchFetch(`http://localhost/?space=index&name=search:${ownerId}`, { method: "POST", body: JSON.stringify({ method: "apply", args: [late] }) });
+		expect(await response.json()).toMatchObject({ status: "rejected", delivery: "set_aside" });
+		expect(await indexed(ownerId, "curlew")).toEqual([]);
 	});
 });

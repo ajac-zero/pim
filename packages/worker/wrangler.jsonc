@@ -5,7 +5,8 @@
 	// - MaintenanceDO wakes on an exact-deadline alarm for triggers and retries.
 	// - RunnerDO drains commands, projections and task settlements when woken, then sleeps.
 	// - SandboxdContainerDO runs each owner's sandboxd sidecar as a container (below).
-	// - ConversationFamilyDO runs one conversation family's agent on its own SQLite; nothing routes to it yet.
+	// - ConversationFamilyDO runs one conversation family's agent on its own SQLite; no chat is routed to it yet.
+	// - UserIndexDO holds one owner's search index, which the families feed through the search queue.
 	// Postgres is reached with `pg` over the Neon `-pooler` endpoint (PIM_DATABASE_URL)
 	// or a Hyperdrive connection string (the DB binding below). Objects live in R2
 	// (the OBJECTS binding) or, with PIM_S3_* set, in any S3-compatible store.
@@ -25,7 +26,8 @@
 			{ "name": "MAINTENANCE", "class_name": "MaintenanceDO" },
 			{ "name": "RUNNER", "class_name": "RunnerDO" },
 			{ "name": "SANDBOXD", "class_name": "SandboxdContainerDO" },
-			{ "name": "FAMILY", "class_name": "ConversationFamilyDO" }
+			{ "name": "FAMILY", "class_name": "ConversationFamilyDO" },
+			{ "name": "USER_INDEX", "class_name": "UserIndexDO" }
 		]
 	},
 	"migrations": [
@@ -40,8 +42,18 @@
 		{
 			"tag": "v3",
 			"new_sqlite_classes": ["ConversationFamilyDO"]
+		},
+		{
+			"tag": "v4",
+			"new_sqlite_classes": ["UserIndexDO"]
 		}
 	],
+	"queues": {
+		// The families' search export (`wrangler queues create pim-search`). Losing or giving up on a message loses nothing:
+		// a family keeps each batch until the index has applied it, and sends it again.
+		"producers": [{ "binding": "SEARCH_QUEUE", "queue": "pim-search" }],
+		"consumers": [{ "queue": "pim-search", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 5 }]
+	},
 	"containers": [
 		{
 			// Each owner's sandboxd sidecar as a container behind SandboxdContainerDO

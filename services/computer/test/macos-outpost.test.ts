@@ -1695,4 +1695,24 @@ describe("Linux exec result shape", () => {
 			ownedLink.close();
 		}
 	});
+
+	it("passes codingProjectsDir through one-shot macOS bootstrap and scrubs PIM_CODING_* from Darwin child env", async () => {
+		const stream = Readable.from([JSON.stringify({ token: "pimc_test_token", outpostId: "pc_mac1", codingProjectsDir: "/Users/ada/Code/Pim" }) + "\n"]);
+		const payload = await readOneShotCredentialFromStream(stream);
+		expect(payload).toEqual({ token: "pimc_test_token", outpostId: "pc_mac1", codingProjectsDir: "/Users/ada/Code/Pim" });
+
+		const env = buildDarwinChildEnv({
+			HOME: "/Users/ada",
+			PATH: "/opt/homebrew/bin:/usr/bin:/bin",
+			PIM_CODING_PROJECTS_DIR: "/Users/ada/Code/Pim",
+			PIM_CODING_STATE_DIR: "/Users/ada/.pim/coding-workspaces",
+			PIM_CODING_WORKSPACE_DIR: "/Users/ada/.pim/coding-workspaces",
+			SECRET_API_KEY: "must-not-leak",
+		});
+		expect(env.HOME).toBe("/Users/ada");
+		expect(env.PIM_CODING_PROJECTS_DIR).toBeUndefined();
+		expect(env.PIM_CODING_STATE_DIR).toBeUndefined();
+		expect(env.PIM_CODING_WORKSPACE_DIR).toBeUndefined();
+		expect(env.SECRET_API_KEY).toBeUndefined();
+	});
 });

@@ -54,6 +54,7 @@ export type ComputerInfo = {
 	connectedAt: number;
 	headless?: boolean;
 	availability?: string;
+	codingProjectsDir?: string;
 	capabilities?: Record<string, ComputerCapabilityEntry>;
 };
 export type BrowserLink = { channel?: number; send(data: string): void; close(): void; context?: string; note?: string };
@@ -231,6 +232,7 @@ export class ComputerConnection implements Computer {
 				protocol: typeof h.version === "number" && Number.isInteger(h.version) && h.version > 0 ? h.version : 1, connectedAt: Date.now(),
 				...(typeof h.headless === "boolean" ? { headless: h.headless } : {}),
 				...(typeof h.availability === "string" ? { availability: h.availability } : {}),
+				...(typeof h.codingProjectsDir === "string" && h.codingProjectsDir.trim() ? { codingProjectsDir: h.codingProjectsDir.trim() } : {}),
 				...(capabilities ? { capabilities } : {}),
 			};
 			this.onHello(this);
@@ -242,6 +244,7 @@ export class ComputerConnection implements Computer {
 			this.info = {
 				...this.info,
 				...(typeof u.availability === "string" ? { availability: u.availability } : {}),
+				...(typeof u.codingProjectsDir === "string" && u.codingProjectsDir.trim() ? { codingProjectsDir: u.codingProjectsDir.trim() } : {}),
 				...(capabilities ? { capabilities } : {}),
 			};
 		} else if (m.type === "event") {

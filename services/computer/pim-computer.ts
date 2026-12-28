@@ -38,6 +38,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync, type FSWatcher, realpathSync, statSync, watch } from "node:fs";
 import fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
@@ -362,13 +363,21 @@ function raceWithAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 /**
- * Coding workspaces on this machine, for Forge threads pinned to this Outpost: one directory per
- * session (`work/`, `home/`, `tmp/`) served over `coding_ws_*` calls and streamed exec frames.
- * Inlined here because pim-computer is installed as this one file alone. Every session runs as this
- * machine's user. Admission, file mutation, quiesce and destroy for one session are serialized, and
- * every spawned command is recorded in the session's persisted ledger: a session whose ledger is
- * unclosed after a restart, or that ever spawned, can never be proven process-free on a host with no
- * namespace, so its quiesce fails closed (`quiesce_unverifiable`) and its files are retained.
+ * Coding workspaces on this machine, for Forge threads pinned to this Outpost:
+ * - Visible per-thread Git worktrees/checkouts live under a configurable personal projects root
+ *   (default `~/Developer/Pim`), separated from Pim's app state (`~/.pim/coding-workspaces`) and
+ *   harness auth/config files (`<stateDir>/<sessionId>/auth`).
+ * - Commands keep the user's real `HOME`, installed toolchain `PATH`, and `~/.gitconfig`, layering
+ *   Pim's per-session broker credential helper via `GIT_CONFIG_COUNT` (`include.path`) so the user's
+ *   personal Git configuration is never modified. Only a harness with an explicit isolated-home
+ *   exception (`PIM_HARNESS_ISOLATED_HOME=1`, currently Antigravity) receives an isolated Pim-owned
+ *   `HOME` (`<authDir>`) so restored vault credentials never overwrite personal CLI config.
+ * - Legacy v1 sessions (`<stateDir>/<sessionId>/{work,home,tmp}` without `version: 2`) continue to
+ *   resume, inspect, and discard with their original layout and paths without silent migration.
+ * - Neither a normal folder nor an alternate `HOME` is a security boundary: sessions run as this
+ *   machine's user. Admission, file mutation, quiesce and destroy for one session are serialized,
+ *   ownership metadata is verified fail-closed before any destructive cleanup, and every spawned
+ *   command is recorded in the session's persisted ledger.
  */
 export class CodingWorkspaceError extends Error {
 	readonly code: string;
@@ -395,12 +404,59 @@ export interface CodingExecHandle {
 	abort(): void;
 	setPaused(paused: boolean): void;
 }
-export type CodingSessionInfo = { sessionId: string; createdAt: number };
+export type CodingSourceOwnership = "pim_owned_worktree" | "pim_owned_dir" | "attached_user_path";
+export type CodingCreateOptions = {
+	readonly repo?: { readonly url?: string; readonly ref?: string; readonly branch?: string };
+	readonly ephemeral?: boolean;
+	readonly attachedPath?: string;
+};
+export type CodingSessionInfo = {
+	sessionId: string;
+	createdAt: number;
+	layoutVersion?: 1 | 2;
+	sourcePath?: string;
+	sourceOwnership?: CodingSourceOwnership;
+};
+export type CodingWorkspaceConfig = {
+	projectsRoot: string;
+	defaultProjectsRoot: string;
+	stateDir: string;
+};
 export type CodingDeviceStat = { name: string; type: "file" | "dir" | "symlink"; size: number; mode: number; mtimeMs: number };
 
 type CodingFrozen = { token: string; instanceId: string; at: number };
 type CodingLedgerEntry = { pid: number | undefined; pgid: number | undefined; startedAt: number; endedAt: number | null; descendants: number[] };
-type CodingMeta = { createdAt: number; frozen: CodingFrozen | null; executions: CodingLedgerEntry[]; everSpawned: boolean; uncertain: boolean };
+type CodingSourceIdentity = { dev: number; ino: number };
+type CodingWorktreeBinding = { mirrorPath: string; worktreeName: string; gitDir: string };
+type CodingMetaV1 = {
+	version: 1;
+	createdAt: number;
+	frozen: CodingFrozen | null;
+	executions: CodingLedgerEntry[];
+	everSpawned: boolean;
+	uncertain: boolean;
+};
+type CodingMetaV2 = {
+	version: 2;
+	sessionId: string;
+	createdAt: number;
+	projectsRoot: string | null;
+	projectsRootReal: string | null;
+	sourcePath: string;
+	sourceOwnership: CodingSourceOwnership;
+	sourceIdentity: CodingSourceIdentity | null;
+	ephemeral: boolean;
+	stateDir: string;
+	authDir: string;
+	gitConfigPath: string;
+	tmpDir: string;
+	worktree: CodingWorktreeBinding | null;
+	frozen: CodingFrozen | null;
+	executions: CodingLedgerEntry[];
+	everSpawned: boolean;
+	uncertain: boolean;
+};
+type CodingMeta = CodingMetaV1 | CodingMetaV2;
 type CodingSessionState = { meta: CodingMeta; execs: Set<CodingRunningExec>; writes: number };
 type CodingRunningExec = {
 	child: ChildProcess;
@@ -425,7 +481,255 @@ const CODING_MAX_STDIN_FRAME = 64 * 1024;
 const CODING_MAX_PENDING_BYTES = 4 * 1024 * 1024;
 const CODING_FRAME_CHARS = 32 * 1024;
 /** Pim-internal environment names no coding command inherits (mirrors outpost-control's scrub list). */
-const CODING_INTERNAL_ENV = new Set(["PIM_COMPUTER_TOKEN", "PIM_COMPUTER_TOKEN_FILE", "PIM_MACOS_HELPER_BIN", "PIM_OUTPOST_IPC_SOCKET", "PIM_KEYCHAIN_ACCOUNT", "PIM_OUTPOST_HEADLESS", "PIM_URL", "PIM_COMPUTER_ROOT", "PIM_BROWSER_DATA_DIR", "PIM_CHROME", "PIM_SPACESD_URL", "PIM_SPACESD_TOKEN_FILE", "DISPLAYD_URL", "DISPLAYD_TOKEN", "DISPLAYD_TOKEN_FILE"]);
+const CODING_INTERNAL_ENV = new Set(["PIM_COMPUTER_TOKEN", "PIM_COMPUTER_TOKEN_FILE", "PIM_MACOS_HELPER_BIN", "PIM_OUTPOST_IPC_SOCKET", "PIM_KEYCHAIN_ACCOUNT", "PIM_OUTPOST_HEADLESS", "PIM_URL", "PIM_COMPUTER_ROOT", "PIM_BROWSER_DATA_DIR", "PIM_CHROME", "PIM_SPACESD_URL", "PIM_SPACESD_TOKEN_FILE", "DISPLAYD_URL", "DISPLAYD_TOKEN", "DISPLAYD_TOKEN_FILE", "PIM_CODING_PROJECTS_DIR", "PIM_CODING_STATE_DIR", "PIM_CODING_WORKSPACE_DIR"]);
+
+/** Allowlist of safe user/toolchain variables inherited by personal Outpost coding commands on Linux (no blanket env dump or secret inheritance). */
+const LINUX_CODING_CHILD_ENV_ALLOWLIST = new Set([
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"PATH",
+	"TMPDIR",
+	"LANG",
+	"LC_ALL",
+	"LC_CTYPE",
+	"LC_MESSAGES",
+	"LC_COLLATE",
+	"LC_NUMERIC",
+	"LC_TIME",
+	"TERM",
+	"COLORTERM",
+	"NO_COLOR",
+	"FORCE_COLOR",
+	"TZ",
+	"EDITOR",
+	"VISUAL",
+	"PAGER",
+	"SSH_AUTH_SOCK",
+	"GPG_TTY",
+	"XDG_CONFIG_HOME",
+	"XDG_CACHE_HOME",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
+	"XDG_RUNTIME_DIR",
+	"DISPLAY",
+	"WAYLAND_DISPLAY",
+	"DBUS_SESSION_BUS_ADDRESS",
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"NO_PROXY",
+	"ALL_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"no_proxy",
+	"all_proxy",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
+	"NODE_EXTRA_CA_CERTS",
+	"REQUESTS_CA_BUNDLE",
+	"CURL_CA_BUNDLE",
+	"MISE_DATA_DIR",
+	"MISE_CONFIG_DIR",
+	"MISE_CACHE_DIR",
+	"MISE_STATE_DIR",
+	"MISE_SHIMS_DIR",
+	"NVM_DIR",
+	"NVM_BIN",
+	"PYENV_ROOT",
+	"RBENV_ROOT",
+	"ASDF_DATA_DIR",
+	"ASDF_DIR",
+	"GOPATH",
+	"GOROOT",
+	"GOMODCACHE",
+	"GOCACHE",
+	"CARGO_HOME",
+	"RUSTUP_HOME",
+	"VOLTA_HOME",
+	"PNPM_HOME",
+	"NPM_CONFIG_CACHE",
+	"YARN_CACHE_FOLDER",
+	"BUN_INSTALL",
+	"DENO_INSTALL",
+	"DENO_DIR",
+	"JAVA_HOME",
+	"ANDROID_HOME",
+	"ANDROID_SDK_ROOT",
+	"DOTNET_ROOT",
+	"HOMEBREW_PREFIX",
+	"HOMEBREW_CELLAR",
+	"HOMEBREW_REPOSITORY",
+	"VIRTUAL_ENV",
+	"CONDA_PREFIX",
+	"UV_CACHE_DIR",
+	"UV_PYTHON_INSTALL_DIR",
+]);
+
+/** Default visible folder for personal Outpost coding project worktrees (`~/Developer/Pim`). */
+export const defaultCodingProjectsDir = (homeDir = os.homedir()): string => path.join(path.resolve(homeDir), "Developer", "Pim");
+/** Default Pim app state folder for Outpost coding metadata, mirrors, and harness auth (`~/.pim/coding-workspaces`). */
+export const defaultCodingStateDir = (homeDir = os.homedir()): string => path.join(path.resolve(homeDir), ".pim", "coding-workspaces");
+/** Persisted Linux/macOS CLI configuration file for the Outpost coding projects folder (`~/.pim-computer/coding-config.json`). */
+export const defaultCodingConfigFile = (homeDir = os.homedir()): string => path.join(path.resolve(homeDir), ".pim-computer", "coding-config.json");
+
+/** Expands a leading `~` or `~/` against `homeDir`. */
+export function expandHomeDir(input: string, homeDir = os.homedir()): string {
+	const trimmed = input.trim();
+	if (trimmed === "~") return path.resolve(homeDir);
+	if (trimmed.startsWith("~/")) return path.join(path.resolve(homeDir), trimmed.slice(2));
+	return trimmed;
+}
+
+const CODING_DISALLOWED_EXACT_ROOTS = new Set(["/", "/var", "/private", "/private/var", "/opt"]);
+const CODING_DISALLOWED_PREFIX_ROOTS = ["/etc", "/private/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/Applications", "/proc", "/sys", "/dev"];
+const CODING_DISALLOWED_HOME_SUBDIRS = [".ssh", ".gnupg", ".config", ".pim", ".pim-computer", "Library"];
+
+function isWithinOrEqual(candidate: string, parent: string): boolean {
+	return candidate === parent || candidate.startsWith(parent === path.sep ? path.sep : `${parent}${path.sep}`);
+}
+
+/**
+ * Validates a personal Outpost coding projects folder so misconfiguration can never point cleanup at
+ * `/`, the user's home directory, sensitive system/account folders, Pim's own state directory, a symlink,
+ * or an existing Git repository (or subdirectory inside one).
+ */
+export async function validateCodingProjectsRoot(
+	rawCandidate: string,
+	options: { homeDir?: string; stateDir?: string } = {},
+): Promise<string> {
+	if (typeof rawCandidate !== "string" || rawCandidate.trim() === "" || rawCandidate.includes("\0")) {
+		codingFail("EINVAL", "coding projects folder must be a non-empty path");
+	}
+	const homeDir = path.resolve(options.homeDir ?? os.homedir());
+	const expanded = expandHomeDir(rawCandidate, homeDir);
+	if (!path.isAbsolute(expanded)) {
+		codingFail("EINVAL", `coding projects folder must be an absolute path (got ${rawCandidate})`);
+	}
+	const resolved = path.resolve(expanded);
+	// Reject a symlink placed directly at the configured root path itself.
+	try {
+		const selfStat = await fs.lstat(resolved);
+		if (selfStat.isSymbolicLink()) codingFail("EINVAL", "coding projects folder must be a real directory, not a symlink");
+		if (!selfStat.isDirectory()) codingFail("ENOTDIR", "coding projects folder exists and is not a directory");
+	} catch (error) {
+		if (error instanceof CodingWorkspaceError) throw error;
+		if (codingCodeOf(error) !== "ENOENT") throw error;
+	}
+	// Resolve the nearest existing ancestor so symlinked parents (including /tmp -> /private/tmp or a symlink to ~) are checked honestly.
+	let existing = resolved;
+	for (;;) {
+		try {
+			await fs.lstat(existing);
+			break;
+		} catch (error) {
+			if (codingCodeOf(error) !== "ENOENT") throw error;
+			const parent = path.dirname(existing);
+			if (parent === existing) break;
+			existing = parent;
+		}
+	}
+	const existingReal = await fs.realpath(existing).catch(() => existing);
+	const tail = path.relative(existing, resolved);
+	const canonical = tail ? path.join(existingReal, tail) : existingReal;
+	const homeReal = await fs.realpath(homeDir).catch(() => homeDir);
+
+	if (canonical === path.sep || CODING_DISALLOWED_EXACT_ROOTS.has(canonical)) {
+		codingFail("EINVAL", `coding projects folder cannot be ${canonical}`);
+	}
+	if (canonical === homeReal || homeReal.startsWith(`${canonical}${path.sep}`)) {
+		codingFail("EINVAL", "coding projects folder cannot be your home directory or an ancestor of it; choose a subfolder such as ~/Developer/Pim");
+	}
+	for (const forbidden of CODING_DISALLOWED_PREFIX_ROOTS) {
+		if (isWithinOrEqual(canonical, forbidden)) {
+			codingFail("EINVAL", `coding projects folder cannot live under ${forbidden}`);
+		}
+	}
+	for (const sub of CODING_DISALLOWED_HOME_SUBDIRS) {
+		const forbidden = path.join(homeReal, sub);
+		if (isWithinOrEqual(canonical, forbidden)) {
+			codingFail("EINVAL", `coding projects folder cannot live inside ~/${sub}`);
+		}
+	}
+	if (options.stateDir) {
+		const stateResolved = path.resolve(options.stateDir);
+		const stateReal = await fs.realpath(stateResolved).catch(() => stateResolved);
+		if (canonical === stateReal || stateReal.startsWith(`${canonical}${path.sep}`)) {
+			codingFail("EINVAL", "coding projects folder cannot be or contain Pim's coding state directory");
+		}
+	}
+	// Refuse an existing Git repository root or any folder inside an existing Git repository.
+	let probe = existingReal;
+	for (;;) {
+		if (existsSync(path.join(probe, ".git"))) {
+			codingFail("EINVAL", `coding projects folder cannot be inside an existing Git repository (${probe})`);
+		}
+		if (probe === homeReal || probe === path.sep) break;
+		const parent = path.dirname(probe);
+		if (parent === probe) break;
+		probe = parent;
+	}
+	return canonical;
+}
+
+/** Reads the persisted personal Outpost coding projects folder from `configFile`, or null when absent/unreadable. */
+export async function readCodingConfigFile(configFile = defaultCodingConfigFile()): Promise<{ projectsRoot?: string } | null> {
+	try {
+		const raw = JSON.parse(await fs.readFile(configFile, "utf8")) as { projectsRoot?: unknown };
+		return typeof raw?.projectsRoot === "string" && raw.projectsRoot.trim() !== "" ? { projectsRoot: raw.projectsRoot.trim() } : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Persists the validated personal Outpost coding projects folder atomically with 0600 permissions. */
+export async function writeCodingConfigFile(projectsRoot: string, configFile = defaultCodingConfigFile()): Promise<void> {
+	await fs.mkdir(path.dirname(configFile), { recursive: true, mode: 0o700 });
+	const tmp = `${configFile}.${randomUUID()}.tmp`;
+	await fs.writeFile(tmp, `${JSON.stringify({ version: 1, projectsRoot }, null, "\t")}\n`, { mode: 0o600 });
+	await fs.rename(tmp, configFile);
+}
+
+/** Builds an allowlist-based child environment on Linux for personal Outpost coding commands. */
+export function buildLinuxCodingChildEnv(source: Record<string, string | undefined>): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [key, value] of Object.entries(source)) {
+		if (typeof value !== "string") continue;
+		if (CODING_INTERNAL_ENV.has(key)) continue;
+		if (LINUX_CODING_CHILD_ENV_ALLOWLIST.has(key)) out[key] = value;
+	}
+	return out;
+}
+
+/** Sanitizes one folder slug component for human-readable project/worktree directories. */
+function codingSlug(raw: string, maxLen = 48): string {
+	const cleaned = raw
+		.trim()
+		.replace(/^refs\/heads\//, "")
+		.replace(/^pim\//, "")
+		.replace(/\.git$/i, "")
+		.replace(/[^a-zA-Z0-9._-]+/g, "-")
+		.replace(/^[.-]+|[.-]+$/g, "")
+		.slice(0, maxLen)
+		.replace(/[.-]+$/, "");
+	if (!cleaned || cleaned === "." || cleaned === "..") return "";
+	return cleaned;
+}
+
+/** Extracts a readable repo slug (`owner-repo` or `repo`) from a repository URL or `owner/name`. */
+function codingRepoSlug(repoUrl?: string): string {
+	if (!repoUrl) return "";
+	const trimmed = repoUrl.trim().replace(/\/+$/, "").replace(/\.git$/i, "");
+	if (!trimmed) return "";
+	const parts = trimmed.split("/").filter(Boolean);
+	if (parts.length >= 2) {
+		const owner = codingSlug(parts[parts.length - 2]!, 24);
+		const name = codingSlug(parts[parts.length - 1]!, 36);
+		if (owner && name && owner !== "git" && owner !== "coding") return `${owner}-${name}`;
+		if (name) return name;
+	}
+	return codingSlug(parts[parts.length - 1] ?? "", 48);
+}
 
 function codingFail(code: string, message: string): never {
 	throw new CodingWorkspaceError(code, message);
@@ -434,6 +738,8 @@ const codingCodeOf = (error: unknown): string => (error as { code?: string })?.c
 
 /** The one shell command Forge generates as a whole argv element: the git credential helper it stores in the workspace's global git config. Git later runs it through a shell on this host, so the virtual workspace path in it must become this session's real helper path, quoted so a path with spaces or shell metacharacters stays one word. */
 const CREDENTIAL_HELPER_COMMAND = `!node ${WORKSPACE}/.config/pim/git/helper.mjs`;
+/** Codex's untrusted-project config override referencing the virtual checkout root. */
+const CODEX_UNTRUSTED_PROJECT_ARG = `projects={${JSON.stringify(`${WORKSPACE}/repo`)}={trust_level="untrusted"}}`;
 
 /** The process table as pid to (parent, process group), or null where the platform cannot say. */
 async function codingProcessTable(): Promise<Map<number, { ppid: number; pgid: number }> | null> {
@@ -510,17 +816,286 @@ async function codingProcessesInDir(workReal: string): Promise<Set<number> | nul
 	}
 }
 
+export type CodingWorkspaceEngineOptions = {
+	/** Backwards-compatible alias for `stateDir`; when given without `projectsRoot`, puts project checkouts under `<baseDir>/projects` so isolated tests stay inside their temp folder. */
+	baseDir?: string;
+	/** Pim app state directory for metadata, mirrors, and per-session harness auth (`~/.pim/coding-workspaces`). */
+	stateDir?: string;
+	/** Configurable visible folder for personal Outpost project worktrees (`~/Developer/Pim` by default). */
+	projectsRoot?: string;
+	/** Optional persisted config file updated when `setProjectsRoot` is called (`~/.pim-computer/coding-config.json`). */
+	configFile?: string;
+	/** Real user home directory (defaults to `process.env.HOME ?? os.homedir()`); exposed to v2 commands instead of a synthetic HOME. */
+	homeDir?: string;
+	darwinChildEnv?: (source: Record<string, string | undefined>) => Record<string, string>;
+	/** Called after `setProjectsRoot` updates the configured projects folder, so the connection can broadcast updated capabilities. */
+	onConfigChange?: (config: CodingWorkspaceConfig) => void;
+};
+
+/** Normalizes a `/workspace` relative path into safe segments, refusing NUL bytes, other absolute roots, and `..` escapes past `/workspace`. */
+function normalizeCodingRel(rel: string): string[] {
+	if (typeof rel !== "string" || rel.includes("\0")) codingFail("EINVAL", "invalid path");
+	let r = rel;
+	if (r === WORKSPACE) r = "";
+	else if (r.startsWith(`${WORKSPACE}/`)) r = r.slice(WORKSPACE.length + 1);
+	else if (r.startsWith("/")) codingFail("EACCES", `${rel} is outside the coding workspace`);
+	const parts: string[] = [];
+	for (const part of r.split("/")) {
+		if (part === "" || part === ".") continue;
+		if (part === "..") {
+			if (parts.length === 0) codingFail("EACCES", `${rel} is outside the coding workspace`);
+			parts.pop();
+		} else {
+			parts.push(part);
+		}
+	}
+	return parts;
+}
+
+/** Verifies that `candidate` stays strictly within `root` (following symlinks as requested), refusing any escape. */
+async function resolveWithinRoot(root: string, parts: readonly string[], rel: string, followFinal: boolean): Promise<string> {
+	const rootStat = await fs.lstat(root).catch(() => null);
+	if (rootStat?.isSymbolicLink()) codingFail("EACCES", `${rel} escapes the coding workspace through a symlinked root`);
+	const rootReal = await fs.realpath(root).catch(() => root);
+	const candidate = parts.length === 0 ? rootReal : path.resolve(rootReal, ...parts);
+	if (candidate !== rootReal && !candidate.startsWith(`${rootReal}${path.sep}`)) codingFail("EACCES", `${rel} is outside the coding workspace`);
+	if (candidate === rootReal) return candidate;
+	let existing = candidate;
+	for (;;) {
+		try {
+			const real = followFinal || existing !== candidate ? await fs.realpath(existing) : await fs.realpath(path.dirname(existing));
+			if (real !== rootReal && !real.startsWith(`${rootReal}${path.sep}`)) codingFail("EACCES", `${rel} escapes the coding workspace through a symlink`);
+			return candidate;
+		} catch (error) {
+			if (error instanceof CodingWorkspaceError) throw error;
+			if (codingCodeOf(error) !== "ENOENT") throw error;
+			const parent = path.dirname(existing);
+			if (parent === existing) return candidate;
+			existing = parent;
+		}
+	}
+}
+
+/** Walks every segment from `ancestor` down to `target` with `lstat`, failing closed if any segment is a symlink. */
+async function assertNoSymlinkBetween(ancestor: string, target: string, missingFinalOk = false): Promise<boolean> {
+	const rel = path.relative(ancestor, target);
+	if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+		codingFail("ownership_mismatch", `path ${target} is not strictly inside ${ancestor}`);
+	}
+	const segments = rel.split(path.sep).filter(Boolean);
+	let current = ancestor;
+	for (let i = 0; i < segments.length; i++) {
+		current = path.join(current, segments[i]!);
+		try {
+			const st = await fs.lstat(current);
+			if (st.isSymbolicLink()) codingFail("ownership_mismatch", `refusing to operate through symlinked path ${current}`);
+			if (i < segments.length - 1 && !st.isDirectory()) codingFail("ownership_mismatch", `expected directory at ${current}`);
+		} catch (error) {
+			if (error instanceof CodingWorkspaceError) throw error;
+			if (codingCodeOf(error) === "ENOENT") {
+				if (missingFinalOk) return false;
+				codingFail("ownership_mismatch", `expected path ${current} is missing`);
+			}
+			throw error;
+		}
+	}
+	return true;
+}
+
+/** True only for a canonical absolute path with no NUL bytes, no `.`/`..` traversal segments, and no trailing separator. */
+function isCanonicalAbsolutePath(value: unknown): value is string {
+	if (typeof value !== "string" || value.length === 0 || value.includes("\0")) return false;
+	if (!path.isAbsolute(value)) return false;
+	if (value.length > 1 && value.endsWith(path.sep)) return false;
+	const segments = value.split(path.sep);
+	if (segments.some((s) => s === "." || s === "..")) return false;
+	return path.normalize(value) === value;
+}
+
+const CODING_V2_ONLY_META_KEYS = [
+	"sessionId",
+	"projectsRoot",
+	"projectsRootReal",
+	"sourcePath",
+	"sourceOwnership",
+	"sourceIdentity",
+	"ephemeral",
+	"stateDir",
+	"authDir",
+	"gitConfigPath",
+	"tmpDir",
+	"worktree",
+] as const;
+
+const CODING_MIRROR_DIR_NAME = /^[a-zA-Z0-9._-]+\.git$/;
+const CODING_WORKTREE_NAME = /^[a-zA-Z0-9._-]+$/;
+
+/** Verifies a real non-symlink file or directory at `targetPath` whose canonical path equals `targetPath`. */
+async function assertExactRealEntry(targetPath: string, kind: "dir" | "file", allowMissing: boolean, code: string, label: string): Promise<boolean> {
+	let st: Awaited<ReturnType<typeof fs.lstat>>;
+	try {
+		st = await fs.lstat(targetPath);
+	} catch (error) {
+		if (codingCodeOf(error) === "ENOENT" && allowMissing) return false;
+		codingFail(code, `${label} is missing or unreadable`);
+	}
+	if (st.isSymbolicLink()) codingFail(code, `${label} must not be a symlink`);
+	if (kind === "dir" && !st.isDirectory()) codingFail(code, `${label} must be a directory`);
+	if (kind === "file" && !st.isFile()) codingFail(code, `${label} must be a regular file`);
+	const real = await fs.realpath(targetPath);
+	if (real !== targetPath) codingFail(code, `${label} canonical path does not match recorded location`);
+	return true;
+}
+
+/** Verifies a linked worktree admin directory's reverse `gitdir` -> `<sourcePath>/.git` and `commondir` -> `<mirrorPath>` pointers. */
+async function verifyWorktreeReverseBinding(
+	gitDir: string,
+	expectedSourcePath: string,
+	expectedMirrorPath: string,
+	errorCode: string,
+): Promise<void> {
+	const reverseFile = path.join(gitDir, "gitdir");
+	let revStat: Awaited<ReturnType<typeof fs.lstat>>;
+	try {
+		revStat = await fs.lstat(reverseFile);
+	} catch {
+		codingFail(errorCode, "worktree admin directory is missing its reverse gitdir pointer");
+	}
+	if (revStat.isSymbolicLink() || !revStat.isFile()) {
+		codingFail(errorCode, "worktree reverse gitdir pointer must be a regular file");
+	}
+	const reverseRaw = (await fs.readFile(reverseFile, "utf8")).slice(0, 4096).trim();
+	if (!reverseRaw || reverseRaw.includes("\0")) {
+		codingFail(errorCode, "worktree reverse gitdir pointer is empty or invalid");
+	}
+	const reverseResolved = path.resolve(gitDir, reverseRaw);
+	if (path.basename(reverseResolved) !== ".git") {
+		codingFail(errorCode, "worktree reverse gitdir pointer does not reference a .git file");
+	}
+	const reverseParent = path.dirname(reverseResolved);
+	let reverseParentCanonical = path.normalize(reverseParent);
+	if (existsSync(reverseParent)) {
+		const pStat = await fs.lstat(reverseParent);
+		if (pStat.isSymbolicLink() || !pStat.isDirectory()) {
+			codingFail(errorCode, "worktree reverse gitdir target directory is invalid or symlinked");
+		}
+		reverseParentCanonical = await fs.realpath(reverseParent);
+	}
+	if (reverseParentCanonical !== expectedSourcePath) {
+		codingFail(errorCode, "worktree admin directory does not point back to this session's sourcePath");
+	}
+
+	const commonFile = path.join(gitDir, "commondir");
+	let commonStat: Awaited<ReturnType<typeof fs.lstat>>;
+	try {
+		commonStat = await fs.lstat(commonFile);
+	} catch {
+		codingFail(errorCode, "worktree admin directory is missing commondir");
+	}
+	if (commonStat.isSymbolicLink() || !commonStat.isFile()) {
+		codingFail(errorCode, "worktree commondir must be a regular file");
+	}
+	const commonRaw = (await fs.readFile(commonFile, "utf8")).slice(0, 4096).trim();
+	if (!commonRaw || commonRaw.includes("\0")) {
+		codingFail(errorCode, "worktree commondir is empty or invalid");
+	}
+	const commonResolved = path.resolve(gitDir, commonRaw);
+	const commonReal = await fs.realpath(commonResolved).catch(() => null);
+	if (!commonReal || commonReal !== expectedMirrorPath) {
+		codingFail(errorCode, "worktree commondir does not resolve to the bound Pim mirror");
+	}
+}
+
+/** True only when two metadata snapshots agree on every identity, layout, and ownership field. */
+function metaOwnershipMatches(a: CodingMeta, b: CodingMeta): boolean {
+	if (a.version !== b.version || a.createdAt !== b.createdAt) return false;
+	if (a.version === 1 && b.version === 1) return true;
+	if (a.version !== 2 || b.version !== 2) return false;
+	if (
+		a.sessionId !== b.sessionId ||
+		a.stateDir !== b.stateDir ||
+		a.sourcePath !== b.sourcePath ||
+		a.sourceOwnership !== b.sourceOwnership ||
+		a.ephemeral !== b.ephemeral ||
+		a.projectsRoot !== b.projectsRoot ||
+		a.projectsRootReal !== b.projectsRootReal ||
+		a.authDir !== b.authDir ||
+		a.gitConfigPath !== b.gitConfigPath ||
+		a.tmpDir !== b.tmpDir
+	) {
+		return false;
+	}
+	if ((a.sourceIdentity === null) !== (b.sourceIdentity === null)) return false;
+	if (a.sourceIdentity && b.sourceIdentity && (a.sourceIdentity.dev !== b.sourceIdentity.dev || a.sourceIdentity.ino !== b.sourceIdentity.ino)) {
+		return false;
+	}
+	if ((a.worktree === null) !== (b.worktree === null)) return false;
+	if (
+		a.worktree &&
+		b.worktree &&
+		(a.worktree.mirrorPath !== b.worktree.mirrorPath || a.worktree.worktreeName !== b.worktree.worktreeName || a.worktree.gitDir !== b.worktree.gitDir)
+	) {
+		return false;
+	}
+	return true;
+}
+
+export type CodingVerifiedSiblingWorktrees = {
+	mirrorPath: string;
+	selfSourcePath: string;
+	siblings: { sessionId: string; sourcePath: string; gitDir: string }[];
+};
+
 export class CodingWorkspaceEngine {
 	/** This boot's identity: a freeze taken by an earlier boot can never destroy here. */
 	readonly instanceId = randomUUID();
-	readonly #baseDir: string;
+	readonly #homeDir: string;
+	readonly #stateDir: string;
+	#projectsRoot: string;
+	readonly #configFile?: string;
 	readonly #darwinChildEnv?: (source: Record<string, string | undefined>) => Record<string, string>;
-	readonly #sessions = new Map<string, { meta: CodingMeta; execs: Set<CodingRunningExec>; writes: number }>();
+	readonly #onConfigChange?: (config: CodingWorkspaceConfig) => void;
+	readonly #sessions = new Map<string, CodingSessionState>();
 	readonly #locks = new Map<string, Promise<void>>();
+	readonly #mirrorLocks = new Map<string, Promise<void>>();
 
-	constructor(options: { baseDir: string; darwinChildEnv?: (source: Record<string, string | undefined>) => Record<string, string> }) {
-		this.#baseDir = path.resolve(options.baseDir);
+	constructor(options: CodingWorkspaceEngineOptions = {}) {
+		this.#homeDir = path.resolve(options.homeDir ?? process.env.HOME ?? os.homedir());
+		this.#stateDir = path.resolve(options.stateDir ?? options.baseDir ?? defaultCodingStateDir(this.#homeDir));
+		this.#projectsRoot = options.projectsRoot
+			? path.resolve(expandHomeDir(options.projectsRoot, this.#homeDir))
+			: options.baseDir && !options.stateDir
+				? path.join(this.#stateDir, "projects")
+				: defaultCodingProjectsDir(this.#homeDir);
+		this.#configFile = options.configFile ? path.resolve(options.configFile) : undefined;
 		this.#darwinChildEnv = options.darwinChildEnv;
+		this.#onConfigChange = options.onConfigChange;
+	}
+
+	get projectsRoot(): string {
+		return this.#projectsRoot;
+	}
+
+	get stateDir(): string {
+		return this.#stateDir;
+	}
+
+	getConfig(): CodingWorkspaceConfig {
+		return {
+			projectsRoot: this.#projectsRoot,
+			defaultProjectsRoot: defaultCodingProjectsDir(this.#homeDir),
+			stateDir: this.#stateDir,
+		};
+	}
+
+	/** Validates and updates the projects folder for future sessions only; existing sessions keep their recorded paths untouched. */
+	async setProjectsRoot(nextRoot: string): Promise<CodingWorkspaceConfig> {
+		const validated = await validateCodingProjectsRoot(nextRoot, { homeDir: this.#homeDir, stateDir: this.#stateDir });
+		if (this.#configFile) await writeCodingConfigFile(validated, this.#configFile);
+		this.#projectsRoot = validated;
+		const cfg = this.getConfig();
+		this.#onConfigChange?.(cfg);
+		return cfg;
 	}
 
 	/** Runs `fn` alone for this session: admission, mutation, quiesce and destroy can never overlap. */
@@ -541,32 +1116,238 @@ export class CodingWorkspaceEngine {
 		}
 	}
 
-	#dir(sessionId: string): string {
-		if (!CODING_SESSION_ID.test(sessionId)) codingFail("EINVAL", `session id ${sessionId} is not a name a coding session may have`);
-		return path.join(this.#baseDir, sessionId);
+	async #withMirror<T>(mirrorPath: string, fn: () => Promise<T>): Promise<T> {
+		const previous = this.#mirrorLocks.get(mirrorPath) ?? Promise.resolve();
+		let release!: () => void;
+		const mine = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const chain = previous.then(() => mine);
+		this.#mirrorLocks.set(mirrorPath, chain);
+		await previous;
+		try {
+			return await fn();
+		} finally {
+			release();
+			if (this.#mirrorLocks.get(mirrorPath) === chain) this.#mirrorLocks.delete(mirrorPath);
+		}
 	}
 
-	#work(sessionId: string): string {
+	#dir(sessionId: string): string {
+		if (!CODING_SESSION_ID.test(sessionId)) codingFail("EINVAL", `session id ${sessionId} is not a name a coding session may have`);
+		return path.join(this.#stateDir, sessionId);
+	}
+
+	#mirrorsDir(): string {
+		return path.join(this.#stateDir, "mirrors");
+	}
+
+	#v1Work(sessionId: string): string {
 		return path.join(this.#dir(sessionId), "work");
 	}
 
-	/** The cached session, loaded from its meta under the session lock; an unclosed ledger from a dead boot marks it uncertain. */
+	/** Canonical path of `<stateDir>/mirrors` (resolving `<stateDir>` so comparisons are always canonical). */
+	async #canonicalMirrorsDir(): Promise<string> {
+		const stateBaseReal = await fs.realpath(this.#stateDir).catch(() => path.resolve(this.#stateDir));
+		const mirrorsPath = path.join(stateBaseReal, "mirrors");
+		if (existsSync(mirrorsPath)) {
+			const st = await fs.lstat(mirrorsPath);
+			if (st.isSymbolicLink() || !st.isDirectory()) {
+				codingFail("ownership_mismatch", "Pim mirrors directory must be a real directory, not a symlink");
+			}
+			return await fs.realpath(mirrorsPath);
+		}
+		return mirrorsPath;
+	}
+
+	/** Always reads and strictly validates a session's `meta.json` directly from disk, refusing traversal, symlinks, version stripping, or tamper. */
+	async #readMetaFromDisk(sessionId: string): Promise<CodingMeta> {
+		const dir = this.#dir(sessionId);
+		const metaFile = path.join(dir, "meta.json");
+		if (!existsSync(metaFile)) {
+			if (existsSync(dir)) codingFail("metadata_invalid", `coding session ${sessionId} is missing meta.json`);
+			codingFail("session_not_found", `no such coding session ${sessionId}`);
+		}
+		const stateBaseReal = await fs.realpath(this.#stateDir).catch(() => null);
+		if (!stateBaseReal) codingFail("metadata_invalid", "coding state root is missing");
+		const dirStat = await fs.lstat(dir);
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) codingFail("metadata_invalid", `coding session state directory ${sessionId} is invalid`);
+		const actualStateReal = await fs.realpath(dir);
+		if (actualStateReal !== path.join(stateBaseReal, sessionId)) {
+			codingFail("metadata_invalid", `coding session state directory ${sessionId} resolved outside state root`);
+		}
+		const metaStat = await fs.lstat(metaFile);
+		if (metaStat.isSymbolicLink() || !metaStat.isFile()) codingFail("metadata_invalid", `coding session metadata for ${sessionId} is invalid`);
+		let raw: Record<string, unknown>;
+		try {
+			const parsed = JSON.parse(await fs.readFile(metaFile, "utf8")) as unknown;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+			raw = parsed as Record<string, unknown>;
+		} catch {
+			codingFail("metadata_invalid", `coding session ${sessionId} has corrupt metadata`);
+		}
+		const executions = Array.isArray(raw.executions) ? (raw.executions as CodingLedgerEntry[]) : [];
+		const frozen = (raw.frozen ?? null) as CodingFrozen | null;
+		const createdAt = typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt) ? raw.createdAt : null;
+		if (createdAt === null) codingFail("metadata_invalid", `coding session ${sessionId} metadata is missing createdAt`);
+		const everSpawned = raw.everSpawned === true || executions.length > 0;
+		const uncertain = raw.uncertain === true || executions.some((e) => e.endedAt === null);
+
+		if (raw.version === undefined || raw.version === 1) {
+			// Refuse version-stripped v2 metadata or v2 session directories masquerading as legacy v1.
+			for (const key of CODING_V2_ONLY_META_KEYS) {
+				if (key in raw) {
+					codingFail("metadata_invalid", `coding session ${sessionId} carries v2 metadata key ${key} without version 2`);
+				}
+			}
+			if (existsSync(path.join(actualStateReal, "auth")) || existsSync(path.join(actualStateReal, "gitconfig"))) {
+				codingFail("metadata_invalid", `coding session ${sessionId} has v2 layout on disk but legacy version metadata`);
+			}
+			await assertExactRealEntry(path.join(actualStateReal, "work"), "dir", false, "metadata_invalid", `legacy session ${sessionId} work dir`);
+			await assertExactRealEntry(path.join(actualStateReal, "home"), "dir", false, "metadata_invalid", `legacy session ${sessionId} home dir`);
+			await assertExactRealEntry(path.join(actualStateReal, "tmp"), "dir", true, "metadata_invalid", `legacy session ${sessionId} tmp dir`);
+			return { version: 1, createdAt, frozen, executions, everSpawned, uncertain };
+		}
+
+		if (raw.version !== 2) {
+			codingFail("metadata_invalid", `coding session ${sessionId} has unsupported metadata version ${String(raw.version)}`);
+		}
+
+		if (raw.sessionId !== sessionId) codingFail("metadata_invalid", `coding session ${sessionId} metadata sessionId mismatch`);
+		if (!isCanonicalAbsolutePath(raw.stateDir) || raw.stateDir !== actualStateReal) {
+			codingFail("metadata_invalid", `coding session ${sessionId} stateDir does not match current state path (possible copy or tamper)`);
+		}
+		if (raw.sourceOwnership !== "pim_owned_worktree" && raw.sourceOwnership !== "pim_owned_dir" && raw.sourceOwnership !== "attached_user_path") {
+			codingFail("metadata_invalid", `coding session ${sessionId} has invalid sourceOwnership`);
+		}
+		const expectedAuthDir = path.join(actualStateReal, "auth");
+		const expectedGitConfigPath = path.join(actualStateReal, "gitconfig");
+		const expectedTmpDir = path.join(actualStateReal, "tmp");
+		if (!isCanonicalAbsolutePath(raw.authDir) || raw.authDir !== expectedAuthDir) {
+			codingFail("metadata_invalid", `coding session ${sessionId} has invalid authDir`);
+		}
+		if (!isCanonicalAbsolutePath(raw.gitConfigPath) || raw.gitConfigPath !== expectedGitConfigPath) {
+			codingFail("metadata_invalid", `coding session ${sessionId} has invalid gitConfigPath`);
+		}
+		if (!isCanonicalAbsolutePath(raw.tmpDir) || raw.tmpDir !== expectedTmpDir) {
+			codingFail("metadata_invalid", `coding session ${sessionId} has invalid tmpDir`);
+		}
+		await assertExactRealEntry(expectedAuthDir, "dir", false, "metadata_invalid", `session ${sessionId} authDir`);
+		await assertExactRealEntry(expectedGitConfigPath, "file", true, "metadata_invalid", `session ${sessionId} gitConfigPath`);
+		await assertExactRealEntry(expectedTmpDir, "dir", true, "metadata_invalid", `session ${sessionId} tmpDir`);
+
+		if (!isCanonicalAbsolutePath(raw.sourcePath)) {
+			codingFail("metadata_invalid", `coding session ${sessionId} has non-canonical or invalid sourcePath`);
+		}
+		const ephemeral = raw.ephemeral === true;
+		let projectsRoot: string | null = null;
+		let projectsRootReal: string | null = null;
+		if (raw.sourceOwnership === "attached_user_path") {
+			if (ephemeral) codingFail("metadata_invalid", `attached session ${sessionId} cannot be ephemeral`);
+			if (raw.projectsRoot !== null && raw.projectsRoot !== undefined) codingFail("metadata_invalid", `attached session ${sessionId} cannot set projectsRoot`);
+			if (raw.projectsRootReal !== null && raw.projectsRootReal !== undefined) codingFail("metadata_invalid", `attached session ${sessionId} cannot set projectsRootReal`);
+			if (existsSync(raw.sourcePath)) {
+				await assertExactRealEntry(raw.sourcePath, "dir", false, "ownership_mismatch", `attached session ${sessionId} sourcePath`);
+			}
+		} else if (ephemeral) {
+			const expectedEphemeralSource = path.join(actualStateReal, "work", "repo");
+			if (raw.sourcePath !== expectedEphemeralSource) {
+				codingFail("ownership_mismatch", `ephemeral session ${sessionId} sourcePath does not match expected state path`);
+			}
+			if (raw.projectsRootReal !== null && raw.projectsRootReal !== undefined) {
+				codingFail("metadata_invalid", `ephemeral session ${sessionId} cannot set projectsRootReal`);
+			}
+			await assertNoSymlinkBetween(actualStateReal, raw.sourcePath, true);
+		} else {
+			if (!isCanonicalAbsolutePath(raw.projectsRootReal)) {
+				codingFail("metadata_invalid", `coding session ${sessionId} has invalid projectsRootReal`);
+			}
+			projectsRootReal = raw.projectsRootReal;
+			projectsRoot = typeof raw.projectsRoot === "string" && isCanonicalAbsolutePath(raw.projectsRoot) ? raw.projectsRoot : projectsRootReal;
+			const relSource = path.relative(projectsRootReal, raw.sourcePath);
+			if (!relSource || relSource === "." || relSource.startsWith("..") || path.isAbsolute(relSource)) {
+				codingFail("ownership_mismatch", `coding session ${sessionId} sourcePath is outside recorded projectsRootReal`);
+			}
+			if (existsSync(projectsRootReal)) {
+				await assertExactRealEntry(projectsRootReal, "dir", false, "ownership_mismatch", `session ${sessionId} projectsRootReal`);
+				await assertNoSymlinkBetween(projectsRootReal, raw.sourcePath, true);
+			}
+		}
+
+		const sourceIdentity =
+			raw.sourceIdentity &&
+			typeof raw.sourceIdentity === "object" &&
+			typeof (raw.sourceIdentity as CodingSourceIdentity).dev === "number" &&
+			Number.isFinite((raw.sourceIdentity as CodingSourceIdentity).dev) &&
+			typeof (raw.sourceIdentity as CodingSourceIdentity).ino === "number" &&
+			Number.isFinite((raw.sourceIdentity as CodingSourceIdentity).ino)
+				? { dev: (raw.sourceIdentity as CodingSourceIdentity).dev, ino: (raw.sourceIdentity as CodingSourceIdentity).ino }
+				: null;
+
+		let worktree: CodingWorktreeBinding | null = null;
+		if (raw.worktree !== null && raw.worktree !== undefined) {
+			if (raw.sourceOwnership !== "pim_owned_worktree") {
+				codingFail("metadata_invalid", `coding session ${sessionId} has worktree binding without pim_owned_worktree ownership`);
+			}
+			const w = raw.worktree as Partial<CodingWorktreeBinding>;
+			if (
+				typeof w !== "object" ||
+				!isCanonicalAbsolutePath(w.mirrorPath) ||
+				!isCanonicalAbsolutePath(w.gitDir) ||
+				typeof w.worktreeName !== "string" ||
+				!CODING_WORKTREE_NAME.test(w.worktreeName) ||
+				w.worktreeName === "." ||
+				w.worktreeName === ".."
+			) {
+				codingFail("metadata_invalid", `coding session ${sessionId} has malformed worktree binding`);
+			}
+			const mirrorsReal = await this.#canonicalMirrorsDir();
+			const mirrorBase = path.basename(w.mirrorPath);
+			if (!CODING_MIRROR_DIR_NAME.test(mirrorBase) || w.mirrorPath !== path.join(mirrorsReal, mirrorBase)) {
+				codingFail("ownership_mismatch", `coding session ${sessionId} worktree mirrorPath escapes Pim's mirrors directory`);
+			}
+			if (w.gitDir !== path.join(w.mirrorPath, "worktrees", w.worktreeName)) {
+				codingFail("ownership_mismatch", `coding session ${sessionId} worktree gitDir does not match mirrorPath/worktrees/worktreeName`);
+			}
+			if (existsSync(mirrorsReal)) {
+				await assertNoSymlinkBetween(mirrorsReal, w.mirrorPath, true);
+				if (existsSync(w.mirrorPath)) {
+					await assertNoSymlinkBetween(w.mirrorPath, w.gitDir, true);
+				}
+			}
+			worktree = { mirrorPath: w.mirrorPath, worktreeName: w.worktreeName, gitDir: w.gitDir };
+		} else if (raw.sourceOwnership === "pim_owned_worktree") {
+			codingFail("metadata_invalid", `coding session ${sessionId} declares pim_owned_worktree without a worktree binding`);
+		}
+
+		return {
+			version: 2,
+			sessionId,
+			createdAt,
+			projectsRoot,
+			projectsRootReal,
+			sourcePath: raw.sourcePath,
+			sourceOwnership: raw.sourceOwnership,
+			sourceIdentity,
+			ephemeral,
+			stateDir: raw.stateDir,
+			authDir: raw.authDir,
+			gitConfigPath: raw.gitConfigPath,
+			tmpDir: raw.tmpDir,
+			worktree,
+			frozen,
+			executions,
+			everSpawned,
+			uncertain,
+		};
+	}
+
+	/** Loads a session's state from cache or validates it from disk fail-closed. */
 	async #load(sessionId: string): Promise<CodingSessionState> {
-		this.#dir(sessionId);
 		const cached = this.#sessions.get(sessionId);
 		if (cached) return cached;
-		const metaFile = path.join(this.#dir(sessionId), "meta.json");
-		if (!existsSync(metaFile)) codingFail("session_not_found", `no such coding session ${sessionId}`);
-		const raw = JSON.parse(await fs.readFile(metaFile, "utf8")) as Partial<CodingMeta>;
-		const executions = Array.isArray(raw.executions) ? raw.executions : [];
-		const meta: CodingMeta = {
-			createdAt: typeof raw.createdAt === "number" ? raw.createdAt : Date.now(),
-			frozen: raw.frozen ?? null,
-			executions,
-			everSpawned: raw.everSpawned === true || executions.length > 0,
-			uncertain: raw.uncertain === true || executions.some((e) => e.endedAt === null),
-		};
-		const fresh = { meta, execs: new Set<CodingRunningExec>(), writes: 0 };
+		const meta = await this.#readMetaFromDisk(sessionId);
+		const fresh: CodingSessionState = { meta, execs: new Set<CodingRunningExec>(), writes: 0 };
 		this.#sessions.set(sessionId, fresh);
 		return fresh;
 	}
@@ -574,7 +1355,7 @@ export class CodingWorkspaceEngine {
 	async #save(sessionId: string, meta: CodingMeta): Promise<void> {
 		const dir = this.#dir(sessionId);
 		const tmp = path.join(dir, `meta-${randomUUID()}.tmp`);
-		await fs.writeFile(tmp, JSON.stringify(meta));
+		await fs.writeFile(tmp, JSON.stringify(meta), { mode: 0o600 });
 		await fs.rename(tmp, path.join(dir, "meta.json"));
 	}
 
@@ -585,79 +1366,403 @@ export class CodingWorkspaceEngine {
 		if (!token || token !== frozen.token) codingFail("session_frozen", "the coding session is frozen for verified teardown");
 	}
 
-	async create(sessionId: string): Promise<CodingSessionInfo> {
+	/** Picks a unique, clean source path under `projectsRootReal` for a new personal Outpost session. */
+	#pickProjectSourcePath(projectsRootReal: string, sessionId: string, repo?: CodingCreateOptions["repo"]): string {
+		const repoSlug = codingRepoSlug(repo?.url);
+		const branchSlug = codingSlug(repo?.branch ?? "", 32);
+		const shortId = sessionId.slice(-8);
+		if (repoSlug) {
+			const wtName = branchSlug ? `${branchSlug}-${shortId}` : sessionId;
+			const preferred = path.join(projectsRootReal, repoSlug, wtName);
+			if (!existsSync(preferred)) return preferred;
+			return path.join(projectsRootReal, repoSlug, sessionId);
+		}
+		return path.join(projectsRootReal, sessionId);
+	}
+
+	/**
+	 * Reads and strictly validates a Pim-managed Git worktree `.git` pointer on `meta.sourcePath`,
+	 * including canonical containment inside `<stateDir>/mirrors/<repo>.git/worktrees/<name>`,
+	 * symlink checks, reverse `<gitDir>/gitdir` -> `<sourcePath>/.git` and `<gitDir>/commondir` -> `<mirrorPath>`
+	 * verification, and exact agreement with any already-recorded `meta.worktree` binding.
+	 */
+	async #inspectBoundWorktree(meta: CodingMetaV2, errorCode: string): Promise<CodingWorktreeBinding> {
+		if (meta.sourceOwnership === "attached_user_path") {
+			codingFail(errorCode, "attached user repositories do not expose a Pim mirror worktree binding");
+		}
+		const dotGit = path.join(meta.sourcePath, ".git");
+		let st: Awaited<ReturnType<typeof fs.lstat>>;
+		try {
+			st = await fs.lstat(dotGit);
+		} catch (error) {
+			if (codingCodeOf(error) === "ENOENT") codingFail(errorCode === "EACCES" ? "ENOENT" : errorCode, "worktree .git pointer does not exist");
+			throw error;
+		}
+		if (st.isSymbolicLink() || !st.isFile()) {
+			codingFail(errorCode, "worktree .git must be a regular file pointing to Pim's mirror");
+		}
+		const content = (await fs.readFile(dotGit, "utf8")).slice(0, 4096);
+		const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
+		if (!match?.[1]) codingFail(errorCode, "worktree .git file is malformed");
+		const rawTarget = path.resolve(meta.sourcePath, match[1]);
+		const mirrorsDir = this.#mirrorsDir();
+		if (!existsSync(mirrorsDir)) codingFail(errorCode, "worktree gitdir escapes Pim's mirrors directory");
+		const mirrorsReal = await this.#canonicalMirrorsDir();
+		if (!rawTarget.startsWith(`${mirrorsReal}${path.sep}`)) {
+			codingFail(errorCode, "worktree gitdir points outside Pim's mirrors directory");
+		}
+		await assertNoSymlinkBetween(mirrorsReal, rawTarget, false).catch((err) => {
+			if (err instanceof CodingWorkspaceError) codingFail(errorCode, err.message);
+			throw err;
+		});
+		const targetStat = await fs.lstat(rawTarget).catch(() => null);
+		if (!targetStat || targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+			codingFail(errorCode, "worktree gitdir target is missing or not a real directory");
+		}
+		const targetReal = await fs.realpath(rawTarget);
+		if (targetReal !== rawTarget || !targetReal.startsWith(`${mirrorsReal}${path.sep}`)) {
+			codingFail(errorCode, "worktree gitdir points outside Pim's mirrors directory");
+		}
+		const relFromMirrors = path.relative(mirrorsReal, targetReal).split(path.sep);
+		// Expected structure: <repoHash>.git / worktrees / <worktreeName>
+		if (
+			relFromMirrors.length !== 3 ||
+			!CODING_MIRROR_DIR_NAME.test(relFromMirrors[0]!) ||
+			relFromMirrors[1] !== "worktrees" ||
+			!CODING_WORKTREE_NAME.test(relFromMirrors[2]!) ||
+			relFromMirrors[2] === "." ||
+			relFromMirrors[2] === ".."
+		) {
+			codingFail(errorCode, "worktree gitdir does not match a Pim mirror worktree admin directory");
+		}
+		const mirrorPath = path.join(mirrorsReal, relFromMirrors[0]!);
+		const worktreeName = relFromMirrors[2]!;
+		await verifyWorktreeReverseBinding(targetReal, meta.sourcePath, mirrorPath, errorCode);
+		if (meta.worktree !== null || meta.sourceOwnership === "pim_owned_worktree") {
+			if (
+				!meta.worktree ||
+				meta.worktree.gitDir !== targetReal ||
+				meta.worktree.mirrorPath !== mirrorPath ||
+				meta.worktree.worktreeName !== worktreeName
+			) {
+				codingFail(errorCode, "worktree .git target does not match this session's bound worktree gitdir");
+			}
+		}
+		return { mirrorPath, worktreeName, gitDir: targetReal };
+	}
+
+	/**
+	 * Reads and strictly validates a Pim-managed Git worktree `.git` pointer on `meta.sourcePath`.
+	 * Transitions an unbound `pim_owned_dir` to `pim_owned_worktree` on first verified bind;
+	 * once bound, refuses any mismatched `.git` pointer fail-closed.
+	 */
+	async #resolveWorktreeGitDir(session: CodingSessionState): Promise<string> {
+		if (session.meta.version !== 2) codingFail("EACCES", "legacy v1 session has no separated worktree gitdir");
+		const meta = session.meta;
+		const binding = await this.#inspectBoundWorktree(meta, "EACCES");
+		if (meta.sourceOwnership === "pim_owned_dir" && meta.worktree === null) {
+			session.meta = {
+				...meta,
+				sourceOwnership: "pim_owned_worktree",
+				worktree: binding,
+			};
+			await this.#save(meta.sessionId, session.meta);
+		}
+		return binding.gitDir;
+	}
+
+	/**
+	 * Returns verified Pim-owned sibling worktrees sharing the same Pim bare mirror as `sessionId`,
+	 * or `null` when `sessionId` is not a verified v2 Pim-mirror linked worktree.
+	 * Only sibling sessions with valid on-disk v2 metadata, matching directory inode, and valid
+	 * bidirectional `.git` <-> mirror `gitdir`/`commondir` bindings are included.
+	 */
+	async verifiedSiblingWorktrees(sessionId: string, token?: string): Promise<CodingVerifiedSiblingWorktrees | null> {
+		return this.#withSession(sessionId, async () => {
+			const session = await this.#load(sessionId);
+			this.#checkFrozen(session, token);
+			if (session.meta.version !== 2) return null;
+			const meta = session.meta;
+			if (meta.ephemeral || meta.sourceOwnership === "attached_user_path") return null;
+			const selfBinding = await this.#inspectBoundWorktree(meta, "EACCES").catch(() => null);
+			if (!selfBinding) return null;
+
+			const siblings: { sessionId: string; sourcePath: string; gitDir: string }[] = [];
+			const entries = await fs.readdir(this.#stateDir).catch(() => [] as string[]);
+			for (const otherId of entries) {
+				if (otherId === sessionId || otherId === "mirrors" || !CODING_SESSION_ID.test(otherId)) continue;
+				let otherMeta: CodingMeta;
+				try {
+					otherMeta = await this.#readMetaFromDisk(otherId);
+				} catch {
+					continue;
+				}
+				if (otherMeta.version !== 2 || otherMeta.ephemeral || otherMeta.sourceOwnership === "attached_user_path") continue;
+				if (!otherMeta.projectsRootReal || !otherMeta.sourceIdentity) continue;
+				try {
+					await assertNoSymlinkBetween(otherMeta.projectsRootReal, otherMeta.sourcePath, false);
+					const st = await fs.lstat(otherMeta.sourcePath);
+					if (st.isSymbolicLink() || !st.isDirectory()) continue;
+					if (st.dev !== otherMeta.sourceIdentity.dev || st.ino !== otherMeta.sourceIdentity.ino) continue;
+					if ((await fs.realpath(otherMeta.sourcePath)) !== otherMeta.sourcePath) continue;
+					const otherBinding = await this.#inspectBoundWorktree(otherMeta, "ownership_mismatch");
+					if (otherBinding.mirrorPath !== selfBinding.mirrorPath) continue;
+					if (otherBinding.gitDir === selfBinding.gitDir) continue;
+					siblings.push({ sessionId: otherId, sourcePath: otherMeta.sourcePath, gitDir: otherBinding.gitDir });
+				} catch {
+					continue;
+				}
+			}
+			return { mirrorPath: selfBinding.mirrorPath, selfSourcePath: meta.sourcePath, siblings };
+		});
+	}
+
+	/** Verifies v2 ownership metadata, containment, absence of symlinks, inode identity, and exact worktree bindings before destructive operations. */
+	async #verifyV2SourceForDestroy(meta: CodingMetaV2): Promise<{ exists: boolean; mirrorPath: string | null }> {
+		const actualStateReal = await fs.realpath(this.#dir(meta.sessionId));
+		if (meta.stateDir !== actualStateReal) {
+			codingFail("ownership_mismatch", "session state directory does not match recorded metadata");
+		}
+		if (meta.sourceOwnership === "attached_user_path") {
+			return { exists: false, mirrorPath: null };
+		}
+		const container = meta.ephemeral ? meta.stateDir : meta.projectsRootReal;
+		if (!container || !isCanonicalAbsolutePath(container)) {
+			codingFail("ownership_mismatch", "session metadata is missing its owning container root");
+		}
+		if (!meta.ephemeral) {
+			await validateCodingProjectsRoot(container, { homeDir: this.#homeDir, stateDir: this.#stateDir }).catch((err) => {
+				codingFail("ownership_mismatch", `recorded projects root is unsafe for cleanup: ${err instanceof Error ? err.message : String(err)}`);
+			});
+		}
+		const containerReal = await fs.realpath(container).catch(() => null);
+		if (!containerReal || containerReal !== container) {
+			codingFail("ownership_mismatch", "recorded projects root no longer matches its canonical path");
+		}
+		const relSource = path.relative(containerReal, meta.sourcePath);
+		if (!relSource || relSource === "." || relSource.startsWith("..") || path.isAbsolute(relSource)) {
+			codingFail("ownership_mismatch", "recorded sourcePath is outside its owning container root");
+		}
+		const present = await assertNoSymlinkBetween(containerReal, meta.sourcePath, true);
+		if (!present) {
+			// Source folder is already absent: never prune an arbitrary metadata mirrorPath without verifying a bound worktree admin dir pointing back to this exact sourcePath.
+			if (!meta.worktree) return { exists: false, mirrorPath: null };
+			const mirrorsReal = await this.#canonicalMirrorsDir();
+			const mirrorBase = path.basename(meta.worktree.mirrorPath);
+			if (
+				!CODING_MIRROR_DIR_NAME.test(mirrorBase) ||
+				meta.worktree.mirrorPath !== path.join(mirrorsReal, mirrorBase) ||
+				meta.worktree.gitDir !== path.join(meta.worktree.mirrorPath, "worktrees", meta.worktree.worktreeName)
+			) {
+				codingFail("ownership_mismatch", "recorded worktree binding escapes Pim's mirrors directory; refusing cleanup");
+			}
+			if (!existsSync(meta.worktree.mirrorPath)) return { exists: false, mirrorPath: null };
+			await assertNoSymlinkBetween(mirrorsReal, meta.worktree.mirrorPath, false);
+			const adminPresent = await assertNoSymlinkBetween(meta.worktree.mirrorPath, meta.worktree.gitDir, true);
+			if (!adminPresent) return { exists: false, mirrorPath: null };
+			const adminStat = await fs.lstat(meta.worktree.gitDir);
+			if (adminStat.isSymbolicLink() || !adminStat.isDirectory()) {
+				codingFail("ownership_mismatch", "bound worktree admin dir is invalid; refusing cleanup");
+			}
+			await verifyWorktreeReverseBinding(meta.worktree.gitDir, meta.sourcePath, meta.worktree.mirrorPath, "ownership_mismatch");
+			return { exists: false, mirrorPath: meta.worktree.mirrorPath };
+		}
+		const st = await fs.lstat(meta.sourcePath);
+		if (st.isSymbolicLink() || !st.isDirectory()) {
+			codingFail("ownership_mismatch", "sourcePath is no longer a real directory; refusing to delete");
+		}
+		if (!meta.sourceIdentity || st.dev !== meta.sourceIdentity.dev || st.ino !== meta.sourceIdentity.ino) {
+			codingFail("ownership_mismatch", "sourcePath inode identity does not match the directory Pim created; refusing to delete");
+		}
+		const sourceReal = await fs.realpath(meta.sourcePath);
+		if (sourceReal !== meta.sourcePath || !sourceReal.startsWith(`${containerReal}${path.sep}`)) {
+			codingFail("ownership_mismatch", "sourcePath resolved outside its owning container root; refusing to delete");
+		}
+		let mirrorPath: string | null = null;
+		const dotGit = path.join(meta.sourcePath, ".git");
+		if (existsSync(dotGit)) {
+			const gitStat = await fs.lstat(dotGit);
+			if (gitStat.isSymbolicLink()) codingFail("ownership_mismatch", "sourcePath .git is a symlink; refusing to delete");
+			if (gitStat.isFile()) {
+				const verifiedBinding = await this.#inspectBoundWorktree(meta, "ownership_mismatch");
+				mirrorPath = verifiedBinding.mirrorPath;
+			} else if (meta.sourceOwnership === "pim_owned_worktree") {
+				codingFail("ownership_mismatch", "expected Pim-owned worktree .git file, found directory; refusing to delete");
+			}
+		} else if (meta.sourceOwnership === "pim_owned_worktree") {
+			codingFail("ownership_mismatch", "expected Pim-owned worktree .git file is missing; refusing to delete");
+		}
+		return { exists: true, mirrorPath };
+	}
+
+	async create(sessionId: string, options: CodingCreateOptions = {}): Promise<CodingSessionInfo> {
 		return this.#withSession(sessionId, async () => {
 			const dir = this.#dir(sessionId);
-			await fs.mkdir(path.join(dir, "work"), { recursive: true });
-			await fs.mkdir(path.join(dir, "home"), { recursive: true });
-			await fs.mkdir(path.join(dir, "tmp"), { recursive: true });
-			if (!existsSync(path.join(dir, "meta.json"))) {
-				const meta: CodingMeta = { createdAt: Date.now(), frozen: null, executions: [], everSpawned: false, uncertain: false };
-				await this.#save(sessionId, meta);
-				this.#sessions.set(sessionId, { meta, execs: new Set(), writes: 0 });
-			} else {
-				// Idempotent reconciliation keeps the live session object: its running commands stay tracked.
-				await this.#load(sessionId);
+			if (existsSync(path.join(dir, "meta.json"))) {
+				// Idempotent reconciliation keeps the live session object and preserves its original layout/paths (v1 or v2).
+				const existing = await this.#load(sessionId);
+				return {
+					sessionId,
+					createdAt: existing.meta.createdAt,
+					layoutVersion: existing.meta.version,
+					...(existing.meta.version === 2 ? { sourcePath: existing.meta.sourcePath, sourceOwnership: existing.meta.sourceOwnership } : {}),
+				};
 			}
-			const session = this.#sessions.get(sessionId)!;
-			return { sessionId, createdAt: session.meta.createdAt };
+			if (existsSync(dir)) {
+				codingFail("metadata_invalid", `coding session directory ${sessionId} already exists without meta.json`);
+			}
+			await fs.mkdir(this.#stateDir, { recursive: true, mode: 0o700 });
+			await fs.mkdir(this.#mirrorsDir(), { recursive: true, mode: 0o700 });
+			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+			const stateReal = await fs.realpath(dir);
+			const authDir = path.join(stateReal, "auth");
+			const tmpDir = path.join(stateReal, "tmp");
+			const gitConfigPath = path.join(stateReal, "gitconfig");
+			await fs.mkdir(authDir, { recursive: true, mode: 0o700 });
+			await fs.mkdir(tmpDir, { recursive: true, mode: 0o700 });
+			await fs.writeFile(gitConfigPath, "", { mode: 0o600 });
+
+			const isAttached = typeof options.attachedPath === "string" && options.attachedPath.trim() !== "";
+			const ephemeral = !isAttached && (options.ephemeral === true || (options.repo !== undefined && !options.repo.url) || /^(?:login|quota)-/.test(sessionId));
+
+			let projectsRoot: string | null = null;
+			let projectsRootReal: string | null = null;
+			let sourcePath: string;
+			let sourceOwnership: CodingSourceOwnership;
+			let sourceIdentity: CodingSourceIdentity | null = null;
+
+			try {
+				if (isAttached) {
+					const rawAttached = expandHomeDir(options.attachedPath!, this.#homeDir);
+					if (!path.isAbsolute(rawAttached)) codingFail("EINVAL", "attachedPath must be an absolute path");
+					const attachedReal = await fs.realpath(rawAttached);
+					const st = await fs.lstat(attachedReal);
+					if (!st.isDirectory()) codingFail("ENOTDIR", "attachedPath is not a directory");
+					const homeReal = await fs.realpath(this.#homeDir).catch(() => this.#homeDir);
+					if (attachedReal === path.sep || attachedReal === homeReal) {
+						codingFail("EINVAL", "attachedPath cannot be / or your home directory");
+					}
+					sourcePath = attachedReal;
+					sourceOwnership = "attached_user_path";
+					sourceIdentity = { dev: st.dev, ino: st.ino };
+				} else if (ephemeral) {
+					sourcePath = path.join(stateReal, "work", "repo");
+					await fs.mkdir(sourcePath, { recursive: true, mode: 0o700 });
+					const st = await fs.lstat(sourcePath);
+					sourceOwnership = "pim_owned_dir";
+					sourceIdentity = { dev: st.dev, ino: st.ino };
+				} else {
+					const validatedRoot = await validateCodingProjectsRoot(this.#projectsRoot, { homeDir: this.#homeDir, stateDir: this.#stateDir });
+					await fs.mkdir(validatedRoot, { recursive: true });
+					projectsRoot = validatedRoot;
+					projectsRootReal = await fs.realpath(validatedRoot);
+					const chosen = this.#pickProjectSourcePath(projectsRootReal, sessionId, options.repo);
+					const parent = path.dirname(chosen);
+					if (parent !== projectsRootReal) {
+						if (existsSync(parent)) {
+							await assertNoSymlinkBetween(projectsRootReal, parent, false);
+						} else {
+							await fs.mkdir(parent, { recursive: true });
+						}
+					}
+					await fs.mkdir(chosen);
+					await assertNoSymlinkBetween(projectsRootReal, chosen, false);
+					const st = await fs.lstat(chosen);
+					sourcePath = await fs.realpath(chosen);
+					if (!sourcePath.startsWith(`${projectsRootReal}${path.sep}`)) {
+						codingFail("EACCES", "created project workspace resolved outside projectsRoot");
+					}
+					sourceOwnership = "pim_owned_dir";
+					sourceIdentity = { dev: st.dev, ino: st.ino };
+				}
+			} catch (error) {
+				await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+				throw error;
+			}
+
+			const meta: CodingMetaV2 = {
+				version: 2,
+				sessionId,
+				createdAt: Date.now(),
+				projectsRoot,
+				projectsRootReal,
+				sourcePath,
+				sourceOwnership,
+				sourceIdentity,
+				ephemeral,
+				stateDir: stateReal,
+				authDir,
+				gitConfigPath,
+				tmpDir,
+				worktree: null,
+				frozen: null,
+				executions: [],
+				everSpawned: false,
+				uncertain: false,
+			};
+			await this.#save(sessionId, meta);
+			this.#sessions.set(sessionId, { meta, execs: new Set(), writes: 0 });
+			return { sessionId, createdAt: meta.createdAt, layoutVersion: 2, sourcePath: meta.sourcePath, sourceOwnership: meta.sourceOwnership };
 		});
 	}
 
 	async listSessions(): Promise<CodingSessionInfo[]> {
-		await fs.mkdir(this.#baseDir, { recursive: true, mode: 0o700 });
+		await fs.mkdir(this.#stateDir, { recursive: true, mode: 0o700 });
 		const out: CodingSessionInfo[] = [];
-		for (const name of (await fs.readdir(this.#baseDir)).sort()) {
+		for (const name of (await fs.readdir(this.#stateDir)).sort()) {
 			if (!CODING_SESSION_ID.test(name)) continue;
+			if (name === "mirrors") continue;
 			try {
-				const meta = JSON.parse(await fs.readFile(path.join(this.#baseDir, name, "meta.json"), "utf8")) as Partial<CodingMeta>;
-				if (typeof meta.createdAt === "number") out.push({ sessionId: name, createdAt: meta.createdAt });
+				const raw = JSON.parse(await fs.readFile(path.join(this.#stateDir, name, "meta.json"), "utf8")) as Record<string, unknown>;
+				if (typeof raw.createdAt === "number") {
+					const isV2 = raw.version === 2;
+					out.push({
+						sessionId: name,
+						createdAt: raw.createdAt,
+						layoutVersion: isV2 ? 2 : 1,
+						...(isV2 && typeof raw.sourcePath === "string" ? { sourcePath: raw.sourcePath } : {}),
+						...(isV2 && typeof raw.sourceOwnership === "string" ? { sourceOwnership: raw.sourceOwnership as CodingSourceOwnership } : {}),
+					});
+				}
 			} catch {
-				// A half-made session directory is not a session.
+				// A half-made or non-session directory is not a session.
 			}
 		}
 		return out;
 	}
 
-	/** The real folder a relative path names, refusing anything that leaves the session through a symlink. The root itself is inside. */
-	async #resolve(sessionId: string, rel: string, followFinal: boolean): Promise<string> {
-		if (typeof rel !== "string" || rel.includes("\0")) codingFail("EINVAL", "invalid path");
-		let r = rel;
-		if (r === "/workspace") r = "";
-		else if (r.startsWith("/workspace/")) r = r.slice("/workspace/".length);
-		else if (r.startsWith("/")) codingFail("EACCES", `${rel} is outside the coding workspace`);
-		const parts = r.split("/").filter((p) => p !== "" && p !== ".");
-		const work = this.#work(sessionId);
-		const candidate = path.resolve(work, ...parts);
-		if (candidate !== work && !candidate.startsWith(`${work}${path.sep}`)) codingFail("EACCES", `${rel} is outside the coding workspace`);
-		const workReal = await fs.realpath(work).catch(() => work);
-		if (candidate === work) return candidate;
-		let existing = candidate;
-		for (;;) {
-			try {
-				const real = followFinal || existing !== candidate ? await fs.realpath(existing) : await fs.realpath(path.dirname(existing));
-				if (real !== workReal && !real.startsWith(`${workReal}${path.sep}`)) codingFail("EACCES", `${rel} escapes the coding workspace through a symlink`);
-				return candidate;
-			} catch (error) {
-				if (error instanceof CodingWorkspaceError) throw error;
-				if (codingCodeOf(error) !== "ENOENT") throw error;
-				const parent = path.dirname(existing);
-				if (parent === existing) return candidate;
-				existing = parent;
-			}
+	async #resolveForSession(sessionId: string, session: CodingSessionState, rel: string, followFinal: boolean): Promise<string> {
+		const parts = normalizeCodingRel(rel);
+		if (session.meta.version === 1) {
+			return resolveWithinRoot(this.#v1Work(sessionId), parts, rel, followFinal);
 		}
+		const meta = session.meta;
+		if (parts.length === 0) return meta.authDir;
+		if (parts[0] === "repo") {
+			if (!meta.ephemeral && meta.sourceOwnership !== "attached_user_path" && meta.projectsRootReal) {
+				await assertNoSymlinkBetween(meta.projectsRootReal, meta.sourcePath, false);
+			}
+			return resolveWithinRoot(meta.sourcePath, parts.slice(1), rel, followFinal);
+		}
+		if (parts[0] === ".pim-gitdir") {
+			const gitDir = await this.#resolveWorktreeGitDir(session);
+			return resolveWithinRoot(gitDir, parts.slice(1), rel, followFinal);
+		}
+		return resolveWithinRoot(meta.authDir, parts, rel, followFinal);
 	}
 
-	async #statOf(file: string): Promise<CodingDeviceStat> {
+	async #statOf(file: string, nameOverride?: string): Promise<CodingDeviceStat> {
 		const link = await fs.lstat(file);
-		return { name: path.basename(file), type: link.isSymbolicLink() ? "symlink" : link.isDirectory() ? "dir" : "file", size: link.size, mode: link.mode, mtimeMs: link.mtimeMs };
+		return { name: nameOverride ?? path.basename(file), type: link.isSymbolicLink() ? "symlink" : link.isDirectory() ? "dir" : "file", size: link.size, mode: link.mode, mtimeMs: link.mtimeMs };
 	}
 
 	stat(sessionId: string, rel: string, token?: string): Promise<CodingDeviceStat> {
 		return this.#withSession(sessionId, async () => {
 			const session = await this.#load(sessionId);
 			this.#checkFrozen(session, token);
-			return this.#statOf(await this.#resolve(sessionId, rel, false));
+			const parts = normalizeCodingRel(rel);
+			const target = await this.#resolveForSession(sessionId, session, rel, false);
+			return this.#statOf(target, parts.length === 1 && parts[0] === "repo" ? "repo" : undefined);
 		});
 	}
 
@@ -665,10 +1770,22 @@ export class CodingWorkspaceEngine {
 		return this.#withSession(sessionId, async () => {
 			const session = await this.#load(sessionId);
 			this.#checkFrozen(session, token);
-			const dir = await this.#resolve(sessionId, rel, true);
+			const parts = normalizeCodingRel(rel);
+			const dir = await this.#resolveForSession(sessionId, session, rel, true);
 			if (!(await fs.stat(dir)).isDirectory()) codingFail("ENOTDIR", `${rel} is not a directory`);
 			const out: CodingDeviceStat[] = [];
-			for (const name of (await fs.readdir(dir)).sort()) out.push(await this.#statOf(path.join(dir, name)));
+			const seen = new Set<string>();
+			for (const name of (await fs.readdir(dir)).sort()) {
+				seen.add(name);
+				out.push(await this.#statOf(path.join(dir, name)));
+			}
+			if (session.meta.version === 2 && parts.length === 0 && !seen.has("repo") && existsSync(session.meta.sourcePath)) {
+				const st = await fs.lstat(session.meta.sourcePath).catch(() => null);
+				if (st && !st.isSymbolicLink() && st.isDirectory()) {
+					out.push({ name: "repo", type: "dir", size: st.size, mode: st.mode, mtimeMs: st.mtimeMs });
+					out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+				}
+			}
 			return out;
 		});
 	}
@@ -677,7 +1794,7 @@ export class CodingWorkspaceEngine {
 		return this.#withSession(sessionId, async () => {
 			const session = await this.#load(sessionId);
 			this.#checkFrozen(session, token);
-			const file = await this.#resolve(sessionId, rel, true);
+			const file = await this.#resolveForSession(sessionId, session, rel, true);
 			const handle = await fs.open(file, "r");
 			try {
 				if (!(await handle.stat()).isFile()) codingFail("EISDIR", `${rel} is not a file`);
@@ -696,10 +1813,14 @@ export class CodingWorkspaceEngine {
 		return this.#withSession(sessionId, async () => {
 			const session = await this.#load(sessionId);
 			this.#checkFrozen(session, options.token, true);
-			if (rel === "" || rel === "/workspace") codingFail("EISDIR", `${rel} is the workspace directory`);
+			const parts = normalizeCodingRel(rel);
+			if (parts.length === 0) codingFail("EISDIR", `${rel} is the workspace directory`);
+			if (session.meta.version === 2 && parts.length === 1 && (parts[0] === "repo" || parts[0] === ".pim-gitdir")) {
+				codingFail("EISDIR", `${rel} is a workspace root directory`);
+			}
 			session.writes += 1;
 			try {
-				const file = await this.#resolve(sessionId, rel, true);
+				const file = await this.#resolveForSession(sessionId, session, rel, true);
 				const data = Buffer.from(dataB64, "base64");
 				await fs.mkdir(path.dirname(file), { recursive: true });
 				const mode = options.mode === undefined ? undefined : options.mode & 0o777;
@@ -725,10 +1846,14 @@ export class CodingWorkspaceEngine {
 		return this.#withSession(sessionId, async () => {
 			const session = await this.#load(sessionId);
 			this.#checkFrozen(session, token, true);
-			if (rel === "" || rel === "/workspace") codingFail("EPERM", "the workspace root itself cannot be removed");
+			const parts = normalizeCodingRel(rel);
+			if (parts.length === 0) codingFail("EPERM", "the workspace root itself cannot be removed");
+			if (session.meta.version === 2 && parts.length === 1 && (parts[0] === "repo" || parts[0] === ".pim-gitdir")) {
+				codingFail("EPERM", `${rel} cannot be removed directly`);
+			}
 			session.writes += 1;
 			try {
-				const file = await this.#resolve(sessionId, rel, false);
+				const file = await this.#resolveForSession(sessionId, session, rel, false);
 				await fs.rm(file, { recursive: true });
 			} finally {
 				session.writes -= 1;
@@ -736,7 +1861,7 @@ export class CodingWorkspaceEngine {
 		});
 	}
 
-	/** Alive processes the ledger and a directory scan can still see; `scanned` false means the platform could not say. */
+	/** Alive processes the ledger and directory scans can still see; `scanned` false means the platform could not say. */
 	async #scanAlive(sessionId: string, meta: CodingMeta): Promise<{ alive: number; scanned: boolean }> {
 		let alive = 0;
 		for (const entry of meta.executions) {
@@ -744,10 +1869,15 @@ export class CodingWorkspaceEngine {
 			else if (entry.pid !== undefined && codingAlive(entry.pid)) alive += 1;
 			for (const pid of entry.descendants) if (codingAlive(pid)) alive += 1;
 		}
-		const workReal = await fs.realpath(this.#work(sessionId)).catch(() => this.#work(sessionId));
-		const inside = await codingProcessesInDir(workReal);
-		if (!inside) return { alive, scanned: false };
-		for (const pid of inside) if (pid !== process.pid) alive += 1;
+		const dirs = meta.version === 2 ? [meta.sourcePath, meta.authDir] : [this.#v1Work(sessionId)];
+		const seenPids = new Set<number>();
+		for (const d of dirs) {
+			const real = await fs.realpath(d).catch(() => d);
+			const inside = await codingProcessesInDir(real);
+			if (!inside) return { alive, scanned: false };
+			for (const pid of inside) if (pid !== process.pid) seenPids.add(pid);
+		}
+		alive += seenPids.size;
 		return { alive, scanned: true };
 	}
 
@@ -789,27 +1919,65 @@ export class CodingWorkspaceEngine {
 
 	async destroy(sessionId: string, options: { force?: boolean; safe?: boolean; token?: string; instanceId?: string } = {}): Promise<void> {
 		return this.#withSession(sessionId, async () => {
-			this.#dir(sessionId);
 			const dir = this.#dir(sessionId);
-			if (!existsSync(path.join(dir, "meta.json"))) return;
-			const session = await this.#load(sessionId);
+			if (!existsSync(dir)) return;
+			// Always re-read and revalidate disk metadata before any destructive operation — never rely solely on cached in-memory state.
+			const diskMeta = await this.#readMetaFromDisk(sessionId);
+			const cached = this.#sessions.get(sessionId);
+			if (cached && !metaOwnershipMatches(cached.meta, diskMeta)) {
+				codingFail("metadata_invalid", `on-disk metadata for coding session ${sessionId} changed unexpectedly since load; refusing to delete`);
+			}
+			const session: CodingSessionState = cached ?? { meta: diskMeta, execs: new Set<CodingRunningExec>(), writes: 0 };
 			if (options.safe === true) {
 				const frozen = session.meta.frozen;
-				if (!frozen) codingFail("session_not_frozen", "a safe destroy needs a freeze first");
+				const diskFrozen = diskMeta.frozen;
+				if (!frozen || !diskFrozen || frozen.token !== diskFrozen.token || frozen.instanceId !== diskFrozen.instanceId) {
+					codingFail("session_not_frozen", "a safe destroy needs a matching freeze first");
+				}
 				if (!options.token || options.token !== frozen.token) codingFail("session_freeze_mismatch", "the freeze token does not match this coding session");
 				if (options.instanceId !== undefined && options.instanceId !== frozen.instanceId) codingFail("session_instance_mismatch", "the coding session belongs to another engine instance");
 				if (frozen.instanceId !== this.instanceId) codingFail("session_instance_mismatch", "the coding session was frozen by another engine instance; refusing to delete it");
-				if (session.meta.uncertain || session.meta.everSpawned) codingFail("quiesce_unverifiable", "this coding session cannot be proven free of running commands; refusing to delete it");
+				if (session.meta.uncertain || session.meta.everSpawned || diskMeta.uncertain || diskMeta.everSpawned) {
+					codingFail("quiesce_unverifiable", "this coding session cannot be proven free of running commands; refusing to delete it");
+				}
 				if (session.execs.size > 0 || session.writes > 0) codingFail("session_busy", "the coding session still has running commands or writes");
-				const scan = await this.#scanAlive(sessionId, session.meta);
+				const scan = await this.#scanAlive(sessionId, diskMeta);
 				if (!scan.scanned || scan.alive > 0) codingFail("quiesce_unverifiable", "this coding session cannot be proven free of running commands; refusing to delete it");
 			} else {
+				if (session.writes > 0) codingFail("session_busy", "the coding session still has active file writes");
 				for (const exec of [...session.execs]) this.#kill(exec, "SIGTERM");
 				const deadline = Date.now() + 500;
 				while (session.execs.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
 				for (const exec of [...session.execs]) this.#kill(exec, "SIGKILL");
 				const deadline2 = Date.now() + 300;
 				while (session.execs.size > 0 && Date.now() < deadline2) await new Promise((r) => setTimeout(r, 20));
+				if (session.execs.size > 0) codingFail("session_busy", "the coding session still has running commands that did not exit");
+				const scan = await this.#scanAlive(sessionId, diskMeta);
+				if (scan.alive > 0) codingFail("session_busy", "the coding session still has active processes; stop them before discarding");
+			}
+
+			if (diskMeta.version === 2) {
+				const verified = await this.#verifyV2SourceForDestroy(diskMeta);
+				if (diskMeta.sourceOwnership !== "attached_user_path" && verified.exists) {
+					await fs.rm(diskMeta.sourcePath, { recursive: true, force: false });
+					// Remove an empty repo-slug parent inside projectsRoot, never touching non-empty siblings or projectsRoot itself.
+					if (!diskMeta.ephemeral && diskMeta.projectsRootReal) {
+						const parent = path.dirname(diskMeta.sourcePath);
+						if (parent !== diskMeta.projectsRootReal && parent.startsWith(`${diskMeta.projectsRootReal}${path.sep}`)) {
+							await fs.rmdir(parent).catch(() => {});
+						}
+					}
+				}
+				if (verified.mirrorPath && existsSync(verified.mirrorPath)) {
+					await this.#withMirror(verified.mirrorPath, async () => {
+						await new Promise<void>((resolve) => {
+							execFile("git", ["-C", verified.mirrorPath!, "worktree", "prune"], { timeout: 15_000 }, () => resolve());
+						});
+					});
+				}
+			} else {
+				const dirStat = await fs.lstat(dir);
+				if (dirStat.isSymbolicLink()) codingFail("ownership_mismatch", "legacy session directory is a symlink; refusing to delete");
 			}
 			await fs.rm(dir, { recursive: true, force: true });
 			this.#sessions.delete(sessionId);
@@ -828,21 +1996,79 @@ export class CodingWorkspaceEngine {
 		}
 	}
 
-	#childEnv(sessionId: string, extra?: Record<string, string>): Record<string, string> {
-		const dir = this.#dir(sessionId);
-		const scrubbed = Object.fromEntries(Object.entries(process.env).filter(([k, v]) => v !== undefined && !CODING_INTERNAL_ENV.has(k)));
-		const base = process.platform === "darwin" && this.#darwinChildEnv ? this.#darwinChildEnv(process.env) : scrubbed;
+	/** Maps a virtual `/workspace` path segment to its host path for `session`. */
+	#mapVirtualPath(sessionId: string, session: CodingSessionState, part: string, worktreeGitDir?: string): string {
+		if (session.meta.version === 1) {
+			const work = this.#v1Work(sessionId);
+			return part === WORKSPACE ? work : part.startsWith(`${WORKSPACE}/`) ? work + part.slice(WORKSPACE.length) : part;
+		}
+		const meta = session.meta;
+		if (part === `${WORKSPACE}/repo`) return meta.sourcePath;
+		if (part.startsWith(`${WORKSPACE}/repo/`)) return path.join(meta.sourcePath, part.slice(`${WORKSPACE}/repo/`.length));
+		if (part === `${WORKSPACE}/.pim-gitdir` || part.startsWith(`${WORKSPACE}/.pim-gitdir/`)) {
+			if (!worktreeGitDir) codingFail("EACCES", `${part} requires a verified Pim-owned worktree`);
+			return part === `${WORKSPACE}/.pim-gitdir` ? worktreeGitDir : path.join(worktreeGitDir, part.slice(`${WORKSPACE}/.pim-gitdir/`.length));
+		}
+		if (part === WORKSPACE) return meta.authDir;
+		if (part.startsWith(`${WORKSPACE}/`)) return path.join(meta.authDir, part.slice(`${WORKSPACE}/`.length));
+		return part;
+	}
+
+	#childEnv(sessionId: string, session: CodingSessionState, extra?: Record<string, string>, worktreeGitDir?: string): Record<string, string> {
+		const base = process.platform === "darwin" && this.#darwinChildEnv ? this.#darwinChildEnv(process.env) : buildLinuxCodingChildEnv(process.env);
 		const clean: Record<string, string> = {};
-		// Env values name the workspace too (checkpoint's GIT_INDEX_FILE); each `:`-separated part maps like argv.
-		const work = this.#work(sessionId);
 		const hostValue = (value: string) =>
 			value
 				.split(":")
-				.map((part) => (part === "/workspace" ? work : part.startsWith("/workspace/") ? work + part.slice("/workspace".length) : part))
+				.map((part) => this.#mapVirtualPath(sessionId, session, part, worktreeGitDir))
 				.join(":");
-		for (const [key, value] of Object.entries(extra ?? {}))
-			if (typeof value === "string" && !CODING_INTERNAL_ENV.has(key)) clean[key] = hostValue(value);
-		return { ...base, ...clean, HOME: path.join(dir, "home"), TMPDIR: path.join(dir, "tmp") };
+
+		if (session.meta.version === 1) {
+			const dir = this.#dir(sessionId);
+			const work = this.#v1Work(sessionId);
+			for (const [key, value] of Object.entries(extra ?? {})) {
+				if (typeof value === "string" && !CODING_INTERNAL_ENV.has(key)) clean[key] = hostValue(value);
+			}
+			return {
+				...base,
+				...clean,
+				HOME: path.join(dir, "home"),
+				TMPDIR: path.join(dir, "tmp"),
+				PIM_GIT_HELPER: path.join(work, ".config", "pim", "git", "helper.mjs"),
+			};
+		}
+
+		const meta = session.meta;
+		// Explicit narrow isolated-HOME exception (only for harnesses like Antigravity that hardcode `$HOME/.gemini/antigravity-cli` with no vendor config-dir override).
+		const isolatedHome = extra?.PIM_HARNESS_ISOLATED_HOME === "1" || extra?.HOME === WORKSPACE;
+		for (const [key, value] of Object.entries(extra ?? {})) {
+			if (typeof value !== "string" || CODING_INTERNAL_ENV.has(key)) continue;
+			if (key === "HOME" || key === "PIM_HARNESS_ISOLATED_HOME") continue;
+			clean[key] = hostValue(value);
+		}
+		const env: Record<string, string> = {
+			...base,
+			...clean,
+			HOME: isolatedHome ? meta.authDir : this.#homeDir,
+			PIM_GIT_HELPER: path.join(meta.authDir, ".config", "pim", "git", "helper.mjs"),
+		};
+		// Even under the narrow isolated-HOME exception, let Git keep reading the user's real `~/.gitconfig` without ever mutating it.
+		if (isolatedHome && env.GIT_CONFIG_GLOBAL === undefined) {
+			const userGitConfig = path.join(this.#homeDir, ".gitconfig");
+			if (existsSync(userGitConfig)) env.GIT_CONFIG_GLOBAL = userGitConfig;
+		}
+		// Layer Pim's per-session broker credential config via GIT_CONFIG_COUNT so user ~/.gitconfig is preserved and never mutated.
+		if (existsSync(meta.gitConfigPath)) {
+			const existingCount = Number(env.GIT_CONFIG_COUNT);
+			const idx = Number.isInteger(existingCount) && existingCount > 0 ? existingCount : 0;
+			env.GIT_CONFIG_COUNT = String(idx + 1);
+			env[`GIT_CONFIG_KEY_${idx}`] = "include.path";
+			env[`GIT_CONFIG_VALUE_${idx}`] = meta.gitConfigPath;
+		}
+		if (!meta.ephemeral && meta.sourceOwnership !== "attached_user_path") {
+			env.PIM_OUTPOST_MIRRORS_DIR = this.#mirrorsDir();
+		}
+		return env;
 	}
 
 	#finish(sessionId: string, exec: CodingRunningExec, code: number | null, signal?: string): void {
@@ -886,12 +2112,42 @@ export class CodingWorkspaceEngine {
 		const exec = await this.#withSession(sessionId, async (): Promise<CodingRunningExec> => {
 			const session = await this.#load(sessionId);
 			this.#checkFrozen(session, input.quiesceToken);
-			const cwd = await this.#resolve(sessionId, input.cwd ?? "", true);
+			const cwd = await this.#resolveForSession(sessionId, session, input.cwd ?? "", true);
 			if (!(await fs.stat(cwd)).isDirectory()) codingFail("ENOTDIR", "cwd is not a directory");
-			// argv paths name the workspace (`/workspace/...`), like cwd does; the host process needs its own root. The credential-helper command is a whole argv element Forge generates for `git config`, not a path: it is resolved here, to the session's real helper under its real root, and quoted for the shell Git will run it through later.
-			const work = this.#work(sessionId);
-			const hostArgv = input.cmd.map((a) => (a === CREDENTIAL_HELPER_COMMAND ? `!node ${shellQuote(path.join(work, ".config/pim/git/helper.mjs"))}` : a === "/workspace" ? work : a.startsWith("/workspace/") ? work + a.slice("/workspace".length) : a));
-			const child = spawn(hostArgv[0]!, hostArgv.slice(1), { cwd, env: this.#childEnv(sessionId, input.env), detached: true, stdio: ["pipe", "pipe", "pipe"] });
+
+			// Resolve worktree gitdir eagerly when argv or env references `/workspace/.pim-gitdir`.
+			const needsGitDir =
+				input.cmd.some((a) => a === `${WORKSPACE}/.pim-gitdir` || a.startsWith(`${WORKSPACE}/.pim-gitdir/`)) ||
+				Object.values(input.env ?? {}).some((v) => typeof v === "string" && v.includes(`${WORKSPACE}/.pim-gitdir`));
+			const worktreeGitDir = needsGitDir ? await this.#resolveWorktreeGitDir(session) : undefined;
+
+			const helperHostPath =
+				session.meta.version === 2
+					? path.join(session.meta.authDir, ".config/pim/git/helper.mjs")
+					: path.join(this.#v1Work(sessionId), ".config/pim/git/helper.mjs");
+			const mappedCmd = input.cmd.map((a) => {
+				if (a === CREDENTIAL_HELPER_COMMAND) return `!node ${shellQuote(helperHostPath)}`;
+				if (session.meta.version === 2 && a === CODEX_UNTRUSTED_PROJECT_ARG) {
+					return `projects={${JSON.stringify(session.meta.sourcePath)}={trust_level="untrusted"}}`;
+				}
+				return this.#mapVirtualPath(sessionId, session, a, worktreeGitDir);
+			});
+
+			// On v2 sessions, redirect Forge's `git config --global ... credential.<url>.(helper|useHttpPath)` writes into Pim's per-session overlay file so user `~/.gitconfig` is never mutated.
+			let hostArgv = mappedCmd;
+			if (
+				session.meta.version === 2 &&
+				mappedCmd[0] === "git" &&
+				mappedCmd[1] === "config" &&
+				mappedCmd[2] === "--global" &&
+				mappedCmd.some((a) => /^credential\..+\.(?:helper|useHttpPath)$/.test(a)) &&
+				!mappedCmd.some((a) => a === "--get" || a === "--get-all" || a === "--list" || a === "-l")
+			) {
+				if (!existsSync(session.meta.gitConfigPath)) await fs.writeFile(session.meta.gitConfigPath, "", { mode: 0o600 });
+				hostArgv = ["git", "config", "--file", session.meta.gitConfigPath, ...mappedCmd.slice(3)];
+			}
+
+			const child = spawn(hostArgv[0]!, hostArgv.slice(1), { cwd, env: this.#childEnv(sessionId, session, input.env, worktreeGitDir), detached: true, stdio: ["pipe", "pipe", "pipe"] });
 			const entry: CodingLedgerEntry = { pid: child.pid, pgid: child.pid, startedAt: Date.now(), endedAt: null, descendants: [] };
 			const running: CodingRunningExec = {
 				child,
@@ -1221,10 +2477,30 @@ export class Link {
 		const instanceId = typeof args.instanceId === "string" ? args.instanceId : undefined;
 		try {
 			switch (op) {
-				case "coding_ws_create":
-					return await engine.create(sessionId);
+				case "coding_ws_create": {
+					const repo = args.repo && typeof args.repo === "object" && !Array.isArray(args.repo)
+						? {
+								...(typeof (args.repo as Record<string, unknown>).url === "string" ? { url: (args.repo as Record<string, unknown>).url as string } : {}),
+								...(typeof (args.repo as Record<string, unknown>).ref === "string" ? { ref: (args.repo as Record<string, unknown>).ref as string } : {}),
+								...(typeof (args.repo as Record<string, unknown>).branch === "string" ? { branch: (args.repo as Record<string, unknown>).branch as string } : {}),
+							}
+						: undefined;
+					return await engine.create(sessionId, {
+						...(repo ? { repo } : {}),
+						...(args.ephemeral === true ? { ephemeral: true } : {}),
+						...(typeof args.attachedPath === "string" && args.attachedPath.trim() ? { attachedPath: args.attachedPath } : {}),
+					});
+				}
+				case "coding_ws_config_get":
+					return engine.getConfig();
+				case "coding_ws_config_set": {
+					const nextRoot = typeof args.projectsRoot === "string" ? args.projectsRoot : "";
+					return await engine.setProjectsRoot(nextRoot);
+				}
 				case "coding_ws_list_sessions":
 					return await engine.listSessions();
+				case "coding_ws_verified_siblings":
+					return await engine.verifiedSiblingWorktrees(sessionId, token);
 				case "coding_ws_stat":
 					return await engine.stat(sessionId, rel, token);
 				case "coding_ws_list":
@@ -4868,12 +6144,16 @@ async function install(values: Record<string, string | boolean | undefined>): Pr
 	const program = path.join(dir, "pim-computer.ts");
 	const self = realpathSync(process.argv[1]!);
 	if (self !== program) await fs.copyFile(self, program);
+	const codingRoot = values["coding-root"]
+		? await validateCodingProjectsRoot(String(values["coding-root"]), { homeDir: os.homedir(), stateDir: env.PIM_CODING_STATE_DIR ?? env.PIM_CODING_WORKSPACE_DIR ?? defaultCodingStateDir(os.homedir()) })
+		: undefined;
 	const settings: [string, string | undefined][] = [
 		["PIM_URL", url],
 		["PIM_COMPUTER_TOKEN_FILE", tokenFile],
 		// Commands run with the PATH of whoever installed it, as in their terminal, not the service manager's short one.
 		["PATH", env.PATH],
 		["PIM_COMPUTER_ROOT", values.root ? path.resolve(values.root as string) : undefined],
+		["PIM_CODING_PROJECTS_DIR", codingRoot],
 		["PIM_CHROME", values.chrome as string | undefined],
 		["PIM_BROWSER_HEADFUL", values.headful ? "1" : undefined],
 		["PIM_SPACESD_URL", values.spacesd as string | undefined],
@@ -5208,20 +6488,22 @@ const USAGE = `pim-computer ${VERSION}: connects this machine to your Pim, for y
 
 installs it as your service, which keeps it running, and a pim-computer command:
 
-  pim-computer status      Whether it's running, and for which Pim
-  pim-computer logs        What it did lately
-  pim-computer update      Restart it with your Pim's newest pim-computer
-  pim-computer uninstall   Stop it and remove it (your files stay)
+  pim-computer status               Whether it's running, and for which Pim
+  pim-computer logs                 What it did lately
+  pim-computer coding-root [folder] Show or set the coding projects folder (default ~/Developer/Pim)
+  pim-computer update               Restart it with your Pim's newest pim-computer
+  pim-computer uninstall            Stop it and remove it (your files stay)
 
 Or run it yourself:
 
   PIM_URL=https://pim.example.com PIM_COMPUTER_TOKEN=pimc_… node pim-computer.ts
 
 Options (or the environment variables in brackets):
-  --url <address>   Your Pim's address (PIM_URL)
-  --token <token>   The token from Settings → Computer (PIM_COMPUTER_TOKEN, or a file named by PIM_COMPUTER_TOKEN_FILE)
-  --root <folder>   The folder your files are kept in (PIM_COMPUTER_ROOT; ~/pim unless set)
-  --chrome <path>   The Chrome or Chromium your agents browse with (PIM_CHROME; found where it usually is unless set)
+  --url <address>        Your Pim's address (PIM_URL)
+  --token <token>        The token from Settings → Computer (PIM_COMPUTER_TOKEN, or a file named by PIM_COMPUTER_TOKEN_FILE)
+  --root <folder>        The folder your files are kept in (PIM_COMPUTER_ROOT; ~/pim unless set)
+  --coding-root <folder> The visible folder for coding thread worktrees (PIM_CODING_PROJECTS_DIR; ~/Developer/Pim unless set)
+  --chrome <path>        The Chrome or Chromium your agents browse with (PIM_CHROME; found where it usually is unless set)
   --headful         Show the browser's windows rather than running it headless (PIM_BROWSER_HEADFUL=1)
   --spacesd <url>   Where Cua's cua-spacesd streams this computer's desktop (PIM_SPACESD_URL; http://127.0.0.1:3211),
                     with its token in the file PIM_SPACESD_TOKEN_FILE names (/run/cua-env/env-token or /run/cua/env-token)
@@ -5321,6 +6603,7 @@ async function main(): Promise<void> {
 			url: { type: "string" },
 			token: { type: "string" },
 			root: { type: "string" },
+			"coding-root": { type: "string" },
 			chrome: { type: "string" },
 			headful: { type: "boolean" },
 			spacesd: { type: "string" },
@@ -5337,6 +6620,20 @@ async function main(): Promise<void> {
 			install: () => install(values),
 			status,
 			logs: async () => showLog(await computerService()),
+			"coding-root": async () => {
+				const home = os.homedir();
+				const stateDir = process.env.PIM_CODING_STATE_DIR ?? process.env.PIM_CODING_WORKSPACE_DIR ?? defaultCodingStateDir(home);
+				const configFile = defaultCodingConfigFile(home);
+				const target = positionals[1] ?? (typeof values["coding-root"] === "string" ? values["coding-root"] : undefined);
+				if (!target) {
+					const saved = await readCodingConfigFile(configFile);
+					console.log(saved?.projectsRoot ?? process.env.PIM_CODING_PROJECTS_DIR ?? defaultCodingProjectsDir(home));
+					return;
+				}
+				const validated = await validateCodingProjectsRoot(target, { homeDir: home, stateDir });
+				await writeCodingConfigFile(validated, configFile);
+				console.log(`Coding projects folder set to ${validated} for new sessions (existing sessions are not moved or deleted).`);
+			},
 			update: async () => {
 				if (!(await restartService(await computerService()))) throw new Error("pim-computer isn't installed here.");
 				console.log("pim-computer restarted with your Pim's newest copy.");
@@ -5368,6 +6665,7 @@ async function main(): Promise<void> {
 	let token = values.token ?? env.PIM_COMPUTER_TOKEN ?? (tokenFile ? (await fs.readFile(tokenFile, "utf8")).trim() : undefined);
 	let ipcOutpostId: string | undefined;
 	let ipcGrantedRoots: string[] = [];
+	let ipcCodingProjectsDir: string | undefined;
 	const macosModule = isDarwin ? await import("./macos-outpost.ts").catch(() => null) : null;
 	if (values["credential-stdin"] === true && macosModule) {
 		try {
@@ -5377,6 +6675,7 @@ async function main(): Promise<void> {
 				token ??= bootstrap.token;
 				ipcOutpostId = bootstrap.outpostId;
 				ipcGrantedRoots = bootstrap.grantedRoots ?? [];
+				ipcCodingProjectsDir = bootstrap.codingProjectsDir;
 				if (bootstrap.helperBin) macosModule.setMacOSHelperBin(bootstrap.helperBin);
 			}
 		} catch (error) {
@@ -5617,8 +6916,36 @@ async function main(): Promise<void> {
 	// The built-in skills are fetched from the Pim and written into /workspace/skills whenever this connects, and the folder is watched for the index agents read.
 	const skills = new Skills(root, () => fetchShippedSkills(url!));
 	if (grantedRoots.length > 0) void skills.start();
-	// Coding sessions live beside this user (never inside a guest a managed computer delegates exec to), under a folder only this engine writes.
-	const codingWorkspaces = managed ? undefined : new CodingWorkspaceEngine({ baseDir: process.env.PIM_CODING_WORKSPACE_DIR ?? path.join(os.homedir(), ".pim", "coding-workspaces"), ...(controlModule ? { darwinChildEnv: (source: Record<string, string | undefined>) => controlModule.buildDarwinChildEnv(source) } : {}) });
+	// Personal Outpost coding workspaces keep visible per-thread worktrees in a configurable projects folder (default ~/Developer/Pim)
+	// and Pim app state / harness auth separately in ~/.pim/coding-workspaces. Managed guests delegate exec elsewhere.
+	const codingStateDir = env.PIM_CODING_STATE_DIR ?? env.PIM_CODING_WORKSPACE_DIR ?? defaultCodingStateDir(os.homedir());
+	const codingConfigFile = defaultCodingConfigFile(os.homedir());
+	const persistedCodingConfig = await readCodingConfigFile(codingConfigFile);
+	const rawCodingProjectsDir =
+		(typeof values["coding-root"] === "string" && values["coding-root"].trim() ? values["coding-root"].trim() : undefined) ??
+		ipcCodingProjectsDir ??
+		(env.PIM_CODING_PROJECTS_DIR?.trim() || undefined) ??
+		persistedCodingConfig?.projectsRoot ??
+		defaultCodingProjectsDir(os.homedir());
+	let resolvedCodingProjectsDir = defaultCodingProjectsDir(os.homedir());
+	if (!managed) {
+		try {
+			resolvedCodingProjectsDir = await validateCodingProjectsRoot(rawCodingProjectsDir, { homeDir: os.homedir(), stateDir: codingStateDir });
+		} catch (error) {
+			log(`Refused invalid coding projects folder ${rawCodingProjectsDir} (${error instanceof Error ? error.message : String(error)}); falling back to ${resolvedCodingProjectsDir}.`);
+		}
+	}
+	let sendCapabilitiesUpdate: (() => void) | undefined;
+	const codingWorkspaces = managed
+		? undefined
+		: new CodingWorkspaceEngine({
+				stateDir: codingStateDir,
+				projectsRoot: resolvedCodingProjectsDir,
+				configFile: codingConfigFile,
+				homeDir: os.homedir(),
+				...(controlModule ? { darwinChildEnv: (source: Record<string, string | undefined>) => controlModule.buildDarwinChildEnv(source) } : {}),
+				onConfigChange: () => sendCapabilitiesUpdate?.(),
+			});
 	codingWorkspacesOnExitHolder.current = codingWorkspaces;
 	const machine: Machine = {
 		root,
@@ -5673,6 +7000,7 @@ async function main(): Promise<void> {
 					epoch: control.epoch,
 				}
 			: {}),
+		...(codingWorkspaces ? { codingProjectsDir: codingWorkspaces.projectsRoot } : {}),
 		capabilities: {
 			...(control ? control.capabilities() : {}),
 			coding_ws: codingWorkspaces ? { status: "enabled" } : { status: "unsupported", reason: "Coding workspaces run in the host pim-computer, not in a managed guest" },
@@ -5695,6 +7023,20 @@ async function main(): Promise<void> {
 		const link = new Link(machine, (message) => {
 			if (socket.readyState === WebSocket.OPEN) socket.send(message);
 		});
+		sendCapabilitiesUpdate = () => {
+			if (socket.readyState !== WebSocket.OPEN) return;
+			socket.send(
+				JSON.stringify({
+					type: "capabilities_update",
+					...(control ? { availability: control.availability() } : {}),
+					...(codingWorkspaces ? { codingProjectsDir: codingWorkspaces.projectsRoot } : {}),
+					capabilities: {
+						...(control ? control.capabilities() : {}),
+						coding_ws: codingWorkspaces ? { status: "enabled" } : { status: "unsupported", reason: "Coding workspaces run in the host pim-computer, not in a managed guest" },
+					},
+				}),
+			);
+		};
 		activeLink = link;
 		socket.addEventListener("open", () => {
 			wait = 1_000;

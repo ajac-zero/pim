@@ -45,5 +45,13 @@ export function outpostDestinationInfo(record: OutpostRecord): OutpostDestinatio
 	else if (coding?.status !== "enabled") blockedReason = coding?.reason ?? "this outpost does not offer coding workspaces; update pim-computer there";
 	else if (record.info?.availability && record.info.availability !== "online") blockedReason = record.info.availability;
 	else if (record.info?.capabilities?.exec && record.info.capabilities.exec.status !== "enabled") blockedReason = record.info.capabilities.exec.reason ?? `exec is ${record.info.capabilities.exec.status} on this outpost`;
-	return { computerId: record.id, name: record.name, online: record.online, platform: record.info?.platform ?? record.machine ?? "", supportsCoding, blockedReason };
+	return {
+		computerId: record.id,
+		name: record.name,
+		online: record.online,
+		platform: record.info?.platform ?? record.machine ?? "",
+		supportsCoding,
+		blockedReason,
+		codingProjectsDir: record.info?.codingProjectsDir ?? null,
+	};
 }

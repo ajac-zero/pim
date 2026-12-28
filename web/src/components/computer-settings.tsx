@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { CopyButton, Section } from "~/components/account-settings";
 import { useI18n } from "~/components/i18n";
 import { AlertCircle, Loader2, Server, Trash2 } from "~/components/icons";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
 import { admin, type ComputerStatus, pim } from "~/lib/pim-api";
 import { computerHostQuery, computerQuery } from "~/lib/queries";
 import { cn } from "~/lib/utils";
@@ -80,6 +81,35 @@ export function ComputerSection() {
     onSuccess: (next) => {
       setToken(null);
       settle(next);
+    },
+    onError: (error) => toast.error(error.message),
+  });
+  const currentCodingRoot = status?.computer?.codingProjectsDir ?? "";
+  const [codingRootDraft, setCodingRootDraft] = useState(currentCodingRoot);
+  useEffect(() => {
+    setCodingRootDraft(currentCodingRoot);
+  }, [currentCodingRoot]);
+  const saveCodingRoot = useMutation({
+    mutationFn: (nextRoot: string) => pim.setComputerCodingRoot(nextRoot),
+    onSuccess: (updated) => {
+      setCodingRootDraft(updated.projectsRoot);
+      queryClient.setQueryData<ComputerStatus | undefined>(
+        ["computer"],
+        (prev) =>
+          prev?.computer
+            ? {
+                ...prev,
+                computer: {
+                  ...prev.computer,
+                  codingProjectsDir: updated.projectsRoot,
+                },
+              }
+            : prev,
+      );
+      void queryClient.invalidateQueries({
+        queryKey: ["coding", "destinations"],
+      });
+      toast.success(t("computerCodingRootSaved"));
     },
     onError: (error) => toast.error(error.message),
   });
@@ -172,6 +202,58 @@ export function ComputerSection() {
           )}
         </div>
       )}
+      {!status.managed &&
+        status.state === "online" &&
+        machine?.codingProjectsDir && (
+          <form
+            className="space-y-2 rounded-2xl border bg-muted/10 px-4 py-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const trimmed = codingRootDraft.trim();
+              if (!trimmed || trimmed === currentCodingRoot) return;
+              saveCodingRoot.mutate(trimmed);
+            }}
+          >
+            <label
+              htmlFor="computer-coding-root"
+              className="block font-medium text-sm"
+            >
+              {t("computerCodingRootLabel")}
+            </label>
+            <p className="text-[13px] text-muted-foreground">
+              {t("computerCodingRootHint")}
+            </p>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Input
+                id="computer-coding-root"
+                value={codingRootDraft}
+                onChange={(event) => setCodingRootDraft(event.target.value)}
+                placeholder="~/Developer/Pim"
+                className="font-mono text-xs"
+              />
+              <Button
+                type="submit"
+                variant="secondary"
+                size="sm"
+                disabled={
+                  saveCodingRoot.isPending ||
+                  !codingRootDraft.trim() ||
+                  codingRootDraft.trim() === currentCodingRoot
+                }
+              >
+                {saveCodingRoot.isPending && (
+                  <Loader2 className="animate-spin" />
+                )}
+                {t("computerCodingRootSave")}
+              </Button>
+            </div>
+            {saveCodingRoot.error && (
+              <p role="alert" className="text-destructive text-xs">
+                {saveCodingRoot.error.message}
+              </p>
+            )}
+          </form>
+        )}
       {status.error && (
         <div
           role="alert"

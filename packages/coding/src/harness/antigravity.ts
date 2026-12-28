@@ -33,16 +33,16 @@ export const antigravityLogFile = (sessionId: string) => `/tmp/pim-agy-${session
 
 /**
  * Points `agy` at the login the vault restored, where the run's `HOME` is
- * not the workspace's root: on a native Outpost `HOME` is the session's own
- * `home/` (which holds the `.gitconfig` naming the broker's credential
- * helper), while the vault restores under the workspace root in `work/`.
+ * not the workspace's root: on a legacy v1 Outpost `HOME` is the session's own
+ * `home/` while the vault restores under `work/`; on a v2 personal Outpost,
+ * `antigravity` uses the narrow `requiresIsolatedHome` exception so `HOME` is
+ * already the session's Pim-owned `authDir` (where `$target` equals `$src`,
+ * leaving the user's real `~/.gemini/antigravity-cli` completely untouched).
  * `agy` has no config-directory variable and reads strictly under
- * `$HOME/.gemini/antigravity-cli/`, so that path becomes a symlink to `$1`,
- * the restored directory, passed as an argv element under the workspace
- * root so the device maps it onto `work/`. Where `HOME` already is the
- * root, or its `.gemini` already reaches the restored directory (`-ef`),
- * nothing is replaced. `exec`, so the process `signalCommand` finds by its
- * log file is `agy`'s own, with no wrapper left in front of it.
+ * `$HOME/.gemini/antigravity-cli/`, so only when `$target` and `$src` differ
+ * (and never on a real user home) does it link `$target` to `$src`.
+ * `exec`, so the process `signalCommand` finds by its log file is `agy`'s own,
+ * with no wrapper left in front of it.
  */
 const START =
 	'src=$1; home=${HOME%/}; target="$home/.gemini/antigravity-cli"; if [ -n "$home" ] && [ "$target" != "$src" ] && [ ! "$target" -ef "$src" ]; then mkdir -p "$home/.gemini" "$src" && rm -rf "$target" && ln -s "$src" "$target"; fi; shift; exec "$@"';
@@ -104,6 +104,9 @@ export const antigravity: CliHarness = {
 	// A refresh the vendor refuses makes `agy` offer a browser sign-in and, in a headless run, fail after a minute with the message below: the vault's newest login is then tried (`refreshFailure`).
 	concurrentLogin: true,
 	refreshFailure: /authentication (?:failed|required)|URL to log in/i,
+	// Narrow explicit isolated-HOME exception on personal Outpost: `agy` has no config-dir override and reads strictly under `$HOME/.gemini/antigravity-cli/`.
+	// Running `agy` with the user's real `HOME` would risk overwriting their personal Antigravity login, so Outpost runs `agy` with a Pim-owned isolated `HOME` (`authDir`) instead of claiming full real-HOME support.
+	requiresIsolatedHome: true,
 	env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true", SSH_CONNECTION: "1" },
 	// Google's sign-in and token endpoints, the Cloud Code backends the models are served from, and the Gemini and Vertex APIs.
 	egress: [

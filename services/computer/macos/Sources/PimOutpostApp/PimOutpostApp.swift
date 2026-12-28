@@ -528,6 +528,21 @@ private struct SettingsWindowView: View {
 					))
 				}
 
+				Section("Coding Projects Folder") {
+					Text(cfg.effectiveCodingProjectsDir())
+						.font(.caption.monospaced())
+						.textSelection(.enabled)
+					Text("New coding threads create per-thread Git worktrees here (default ~/Developer/Pim). Changing this folder applies to new threads only and never moves or deletes existing sessions.")
+						.font(.caption)
+						.foregroundStyle(.secondary)
+					HStack {
+						Button("Choose Folder…") { controller.chooseCodingProjectsFolder() }
+						if cfg.codingProjectsDir != nil {
+							Button("Reset to Default") { controller.resetCodingProjectsFolder() }
+						}
+					}
+				}
+
 				Section("Granted Folder Roots") {
 					if cfg.grantedRoots.isEmpty {
 						Text("No folders granted. Files capability is blocked until you choose a folder.")

@@ -48,7 +48,15 @@ export async function stack(o: { ampConfigured?: boolean; now?: number } = {}) {
 	} finally {
 		await admin.end();
 	}
+	let closing = false;
 	const pool = new pg.Pool({ connectionString: pgUrl.replace(/\/postgres$/, `/${name}`), max: 20 });
+	// `pool.end()` followed immediately by `DROP DATABASE ... WITH (FORCE)` can race PostgreSQL's backend
+	// shutdown and deliver SQLSTATE 57P01 to an already-ending client; ignore that expected teardown
+	// termination while still letting unexpected mid-test pool errors fail loudly.
+	pool.on("error", (error: Error & { code?: string }) => {
+		if (closing && error.code === "57P01") return;
+		throw error;
+	});
 	const db = pool as unknown as Db;
 	const drop = async () => {
 		const admin = new pg.Client(pgUrl);
@@ -104,6 +112,7 @@ export async function stack(o: { ampConfigured?: boolean; now?: number } = {}) {
 		forgeWith = (changes: Partial<ForgeConfig>) => new Forge({ ...config, ...changes });
 		await scheduler.upsertPool({ poolId: "default", provider: "local", size: 50 });
 	} catch (error) {
+		closing = true;
 		await pool.end().catch(() => undefined);
 		await drop().catch(() => undefined);
 		if (dir) rmSync(dir, { recursive: true, force: true });
@@ -145,6 +154,7 @@ export async function stack(o: { ampConfigured?: boolean; now?: number } = {}) {
 	 * first failure is thrown once all three have been attempted.
 	 */
 	const close = async () => {
+		closing = true;
 		let failure: unknown;
 		try {
 			await pool.end();

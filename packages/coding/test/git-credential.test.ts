@@ -11,15 +11,35 @@ import { expect, it } from "vitest";
 import { workspaceCredentialHelper } from "../src/git-broker/workspace-credential";
 
 const exec = promisify(execFile);
+const redactSecrets = (text: string): string => text.replace(/pimgit_[A-Za-z0-9_.-]+/g, "[REDACTED]").replace(/(password=).*/g, "$1[REDACTED]");
+const shQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+
+function isolatedGitEnv(home: string): Record<string, string> {
+	// Never spread process.env: CI runners or developer shells can export GIT_ASKPASS, GIT_CONFIG,
+	// GIT_CONFIG_KEY_n, ALL_PROXY, SSL_CERT_FILE, NODE_OPTIONS or NODE_USE_ENV_PROXY. Keep only
+	// the minimal runtime paths plus explicit isolated git config overrides.
+	const env: Record<string, string> = {
+		PATH: process.env.PATH ?? "",
+		HOME: home,
+		XDG_CONFIG_HOME: join(home, ".config"),
+		NO_PROXY: "127.0.0.1",
+		no_proxy: "127.0.0.1",
+		GIT_CONFIG_GLOBAL: join(home, ".gitconfig"),
+		GIT_CONFIG_SYSTEM: "/dev/null",
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_COUNT: "0",
+		GIT_CONFIG_PARAMETERS: "",
+		GIT_TERMINAL_PROMPT: "0",
+	};
+	if (process.env.TMPDIR) env.TMPDIR = process.env.TMPDIR;
+	return env;
+}
 
 it.each(["http", "https"])("fetches and pulls through an %s broker and proxy, renews credentials, and refuses expired grants", async (protocol) => {
 	const root = await mkdtemp(join(tmpdir(), "pim-git-"));
 	const home = join(root, "home");
 	await mkdir(home);
-	// The spread inherits any GIT_CONFIG_* the developer's shell exported, including config injection
-	// (GIT_CONFIG_KEY_n/GIT_CONFIG_PARAMETERS can set credential.helper from the environment), so each one is
-	// deliberately overridden: no env-injected pairs, no parameters, no system file, global under the temp home.
-	const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_CONFIG_PARAMETERS: "", GIT_TERMINAL_PROMPT: "0" };
+	const env = isolatedGitEnv(home);
 	const git = (cwd: string, ...args: string[]) => exec("git", args, { cwd, env });
 	const source = join(root, "source");
 	await mkdir(source);
@@ -35,24 +55,33 @@ it.each(["http", "https"])("fetches and pulls through an %s broker and proxy, re
 	let renewals = 0;
 	let expired = false;
 	const requests: string[] = [];
+	const requestLog: string[] = [];
+	const startedAt = Date.now();
 	const handler: RequestListener = async (req, res) => {
 		const requestUrl = new URL(req.url!, "http://broker.test");
 		const requestPath = requestUrl.pathname + requestUrl.search;
 		requests.push(requestPath);
 		const auth = req.headers.authorization;
 		if (expired || (auth !== `Bearer ${token}` && auth !== `Basic ${Buffer.from("pim:" + token).toString("base64")}`)) {
+			requestLog.push(`${Date.now() - startedAt}ms ${req.method} ${requestPath} -> 401 (auth=${auth ? auth.split(" ")[0] : "none"}, renewals=${renewals})`);
+			req.resume();
 			res.writeHead(401, { "www-authenticate": 'Basic realm="Pim git broker"' }).end();
 			return;
 		}
 		if (requestPath === "/demo.git/credential") {
+			req.resume();
 			token = `pimgit_renewed${++renewals}.grant`;
+			requestLog.push(`${Date.now() - startedAt}ms ${req.method} ${requestPath} -> 200 (renewals=${renewals})`);
 			res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token }));
 			return;
 		}
 		if (requestPath.includes("receive-pack")) {
+			requestLog.push(`${Date.now() - startedAt}ms ${req.method} ${requestPath} -> 403`);
+			req.resume();
 			res.writeHead(403).end();
 			return;
 		}
+		requestLog.push(`${Date.now() - startedAt}ms ${req.method} ${requestPath} -> 200`);
 		// Real Git's smart HTTP backend, behind the same credential challenge as the broker.
 		const url = requestUrl;
 		const backend = spawn("git", ["http-backend"], { env: {
@@ -81,26 +110,49 @@ it.each(["http", "https"])("fetches and pulls through an %s broker and proxy, re
 	const server = createServer(handler);
 	let tlsServer;
 	const tunnels = new Set<Duplex>();
+	let connectCount = 0;
 	if (protocol === "https") {
 		const cert = join(root, "cert.pem");
 		const key = join(root, "key.pem");
-		await exec("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=broker.test",
+		await exec("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=broker.test",
 			"-addext", "subjectAltName=DNS:broker.test", "-keyout", key, "-out", cert, "-days", "1"]);
 		tlsServer = createHttpsServer({ key: await readFile(key), cert: await readFile(cert) }, handler);
+		tlsServer.on("tlsClientError", (err) => {
+			requestLog.push(`${Date.now() - startedAt}ms tlsClientError code=${(err as NodeJS.ErrnoException).code ?? "none"} msg=${redactSecrets(err.message)}`);
+		});
+		tlsServer.on("clientError", (err) => {
+			requestLog.push(`${Date.now() - startedAt}ms tlsHttpClientError code=${(err as NodeJS.ErrnoException).code ?? "none"} msg=${redactSecrets(err.message)}`);
+		});
 		await new Promise<void>(resolve => tlsServer!.listen(0, "127.0.0.1", resolve));
 		Object.assign(env, { NODE_EXTRA_CA_CERTS: cert, GIT_SSL_CAINFO: cert });
 		server.on("connect", (req, socket, head) => {
 			expect(req.headers.authorization).toBeUndefined();
+			const id = ++connectCount;
+			requestLog.push(`${Date.now() - startedAt}ms CONNECT#${id} ${req.url} ua=${req.headers["user-agent"] ?? "none"} head=${head.length}`);
 			tunnels.add(socket);
 			const target = connect((tlsServer!.address() as { port: number }).port, "127.0.0.1", () => {
+				if (socket.destroyed) {
+					requestLog.push(`${Date.now() - startedAt}ms CONNECT#${id} clientDestroyedBeforeTarget`);
+					target.destroy();
+					return;
+				}
 				socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
 				if (head.length) target.write(head);
 				socket.pipe(target);
 				target.pipe(socket);
 			});
 			tunnels.add(target);
-			socket.on("error", () => target.destroy());
-			target.on("error", () => socket.destroy());
+			const closeBoth = (side: string) => (err: NodeJS.ErrnoException) => {
+				requestLog.push(`${Date.now() - startedAt}ms CONNECT#${id} ${side}Err=${err.code ?? err.message}`);
+				tunnels.delete(socket);
+				tunnels.delete(target);
+				if (!socket.destroyed) socket.destroy();
+				if (!target.destroyed) target.destroy();
+			};
+			socket.on("error", closeBoth("client"));
+			target.on("error", closeBoth("target"));
+			socket.on("close", () => { tunnels.delete(socket); });
+			target.on("close", () => { tunnels.delete(target); });
 		});
 	}
 	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -109,24 +161,91 @@ it.each(["http", "https"])("fetches and pulls through an %s broker and proxy, re
 		// Git and the helper must both use the workspace's proxy; broker.test cannot resolve.
 		Object.assign(env, { http_proxy: `http://127.0.0.1:${address.port}`, HTTP_PROXY: `http://127.0.0.1:${address.port}`, https_proxy: `http://127.0.0.1:${address.port}`, HTTPS_PROXY: `http://127.0.0.1:${address.port}`, NO_PROXY: "", no_proxy: "" });
 		const url = tlsServer ? `https://broker.test:${(tlsServer.address() as { port: number }).port}/demo.git` : "http://broker.test/demo.git";
-		await writeFile(join(home, "helper.mjs"), workspaceCredentialHelper);
+		const helperPath = join(home, "helper.mjs");
+		const probePath = join(home, "probe.mjs");
+		const helperLogPath = join(root, "helper-events.ndjson");
+		await writeFile(helperPath, workspaceCredentialHelper);
 		await writeFile(join(home, "credential.json"), JSON.stringify({ url, token }), { mode: 0o600 });
+		// Thin test-only wrapper that runs the exact unmodified workspaceCredentialHelper, forwards stdin/stdout
+		// untouched in memory, and records redacted invocation metadata (never tokens) if CI fails.
+		await writeFile(probePath, [
+			`import { spawn } from "node:child_process";`,
+			`import { appendFile } from "node:fs/promises";`,
+			`const startedAt = ${startedAt};`,
+			`const helperPath = ${JSON.stringify(helperPath)};`,
+			`const logPath = ${JSON.stringify(helperLogPath)};`,
+			`const redact = (s) => s.replace(/pimgit_[A-Za-z0-9_.-]+/g, "[REDACTED]").replace(/(password=).*/g, "$1[REDACTED]");`,
+			`let stdin = "";`,
+			`for await (const c of process.stdin) stdin += c;`,
+			`const child = spawn(process.execPath, [helperPath, ...process.argv.slice(2)], { env: process.env, stdio: ["pipe", "pipe", "pipe"] });`,
+			`child.stdin.end(stdin);`,
+			`let stdout = "", stderr = "";`,
+			`child.stdout.on("data", (d) => { stdout += d; });`,
+			`child.stderr.on("data", (d) => { stderr += d; });`,
+			`const done = await new Promise((resolve) => child.on("close", (code, signal) => resolve({ code, signal })));`,
+			`const stdinSanitized = stdin.split("\\n").filter(Boolean).map((line) => line.startsWith("password=") ? "password=[REDACTED]" : redact(line));`,
+			`await appendFile(logPath, JSON.stringify({ atMs: Date.now() - startedAt, argv: process.argv.slice(2), stdin: stdinSanitized, code: done.code, signal: done.signal, stdoutBytes: Buffer.byteLength(stdout), hasPassword: stdout.includes("password="), stderr: redact(stderr) }) + "\\n");`,
+			`if (stdout) process.stdout.write(stdout);`,
+			`if (stderr) process.stderr.write(stderr);`,
+			`process.exit(done.code ?? 1);`,
+		].join("\n"));
+		// Clear any lower-precedence credential helpers for this broker URL first, matching production writeCredentialConfig,
+		// and pin the helper to process.execPath rather than bare `node`.
+		await git(root, "config", "--global", "--replace-all", `credential.${url}.helper`, "");
+		await git(root, "config", "--global", "--add", `credential.${url}.helper`, `!${shQuote(process.execPath)} ${shQuote(probePath)}`);
 		await git(root, "config", "--global", `credential.${url}.useHttpPath`, "true");
-		await git(root, "config", "--global", `credential.${url}.helper`, `!node ${join(home, "helper.mjs")}`);
-		await git(root, "clone", url, "checkout");
+		const configuredHelpers = (await git(root, "config", "--list", "--show-origin")).stdout;
+		expect(configuredHelpers).toContain(`credential.${url}.helper=!${shQuote(process.execPath)} ${shQuote(probePath)}`);
+		const runGit = async (cwd: string, ...args: string[]) => {
+			try {
+				return await git(cwd, ...args);
+			} catch (error) {
+				const detail = redactSecrets(error instanceof Error ? error.message : String(error));
+				const gitVer = await git(root, "--version").then((r) => r.stdout.trim(), () => "unknown");
+				const gitCfg = redactSecrets(await git(cwd, "config", "--list", "--show-origin").then((r) => r.stdout.trim(), () => "unavailable"));
+				const helperEvents = redactSecrets(await readFile(helperLogPath, "utf8").catch(() => "(no helper invocations recorded)"));
+				let probeErr = "(not probed)";
+				if (!expired) {
+					const diagHelperPath = join(home, "diag-helper.mjs");
+					const diagSource = workspaceCredentialHelper.replace(
+						" } catch {\n  // Git reports",
+						` } catch (err) {\n  const msg = String(err?.code ?? "") + " " + String(err?.message ?? err) + (err?.cause ? " cause=" + String(err.cause.code ?? err.cause.message ?? err.cause) : "");\n  process.stderr.write("DIAG_CATCH: " + msg.replace(/pimgit_[A-Za-z0-9_.-]+/g, "[REDACTED]") + "\\n");\n  // Git reports`,
+					);
+					await writeFile(diagHelperPath, diagSource);
+					const u = new URL(url);
+					const diag = await new Promise<{ code: number | null; outBytes: number; err: string }>((resolve) => {
+						const p = spawn(process.execPath, [diagHelperPath, "get"], { env, stdio: ["pipe", "pipe", "pipe"] });
+						p.stdin.end(`protocol=${u.protocol.slice(0, -1)}\nhost=${u.host}\npath=${u.pathname.slice(1)}\n\n`);
+						let o = "", e = "";
+						p.stdout.on("data", (d) => { o += d; });
+						p.stderr.on("data", (d) => { e += d; });
+						p.on("close", (code) => resolve({ code, outBytes: Buffer.byteLength(o), err: redactSecrets(e.trim()) }));
+					});
+					probeErr = JSON.stringify(diag);
+				}
+				throw new Error(
+					`${detail}\n[git-credential diagnostic] protocol=${protocol} renewals=${renewals} connects=${connectCount} elapsed=${Date.now() - startedAt}ms node=${process.version} git=${gitVer}\n` +
+					`requestLog:\n${requestLog.join("\n")}\n` +
+					`helperEvents:\n${helperEvents.trim()}\n` +
+					`diagProbe: ${probeErr}\n` +
+					`gitConfig:\n${gitCfg}`,
+				);
+			}
+		};
+		await runGit(root, "clone", url, "checkout");
 		const checkout = join(root, "checkout");
 		await git(source, "checkout", "-b", "topic");
 		await writeFile(join(source, "b.txt"), "new branch");
 		await git(source, "add", ".");
 		await git(source, "commit", "-m", "Topic");
 		await git(source, "push", bare, "topic");
-		const fetched = await git(checkout, "fetch", "origin", "topic");
+		const fetched = await runGit(checkout, "fetch", "origin", "topic");
 		expect(fetched.stderr).not.toContain("pimgit_");
 		await git(source, "checkout", "main");
 		await writeFile(join(source, "a.txt"), "second");
 		await git(source, "commit", "-am", "Update");
 		await git(source, "push", bare, "main");
-		await git(checkout, "pull", "--ff-only", "origin", "main");
+		await runGit(checkout, "pull", "--ff-only", "origin", "main");
 		expect(await readFile(join(checkout, "a.txt"), "utf8")).toBe("second");
 		expect(renewals).toBeGreaterThanOrEqual(3);
 		expect(JSON.stringify(env)).not.toContain("pimgit_");
@@ -247,6 +366,87 @@ it("surfaces the broker's sanitized `details` on a 422 pull-request refusal, wit
 	} finally {
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+it("verifies TLS certificates on proxied HTTPS credential renewal and fails closed without trusting the broker CA", async () => {
+	const root = await mkdtemp(join(tmpdir(), "pim-git-tls-"));
+	const home = join(root, "home");
+	await mkdir(home);
+	const cert = join(root, "cert.pem");
+	const key = join(root, "key.pem");
+	await exec("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=broker.test",
+		"-addext", "subjectAltName=DNS:broker.test", "-keyout", key, "-out", cert, "-days", "1"]);
+	let renewals = 0;
+	let token = "pimgit_tls_initial.grant";
+	const tlsServer = createHttpsServer({ key: await readFile(key), cert: await readFile(cert) }, (req, res) => {
+		req.resume();
+		if (req.url === "/demo.git/credential" && req.headers.authorization === `Bearer ${token}`) {
+			token = `pimgit_tls_renewed${++renewals}.grant`;
+			res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token }));
+			return;
+		}
+		res.writeHead(401).end();
+	});
+	await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", resolve));
+	const tunnels = new Set<Duplex>();
+	const proxy = createServer((_req, res) => { res.writeHead(404).end(); });
+	proxy.on("connect", (_req, socket, head) => {
+		tunnels.add(socket);
+		const target = connect((tlsServer.address() as { port: number }).port, "127.0.0.1", () => {
+			if (socket.destroyed) return void target.destroy();
+			socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+			if (head.length) target.write(head);
+			socket.pipe(target);
+			target.pipe(socket);
+		});
+		tunnels.add(target);
+		socket.on("error", () => target.destroy());
+		target.on("error", () => socket.destroy());
+		socket.on("close", () => { tunnels.delete(socket); });
+		target.on("close", () => { tunnels.delete(target); });
+	});
+	await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+	try {
+		const proxyUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+		const tlsPort = (tlsServer.address() as { port: number }).port;
+		const url = `https://broker.test:${tlsPort}/demo.git`;
+		const helperPath = join(home, "helper.mjs");
+		await writeFile(helperPath, workspaceCredentialHelper);
+		await writeFile(join(home, "credential.json"), JSON.stringify({ url, token }), { mode: 0o600 });
+		const invoke = (extraEnv: Record<string, string>) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+			const child = spawn(process.execPath, [helperPath, "get"], {
+				env: { ...isolatedGitEnv(home), http_proxy: proxyUrl, HTTP_PROXY: proxyUrl, https_proxy: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: "", no_proxy: "", ...extraEnv },
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+			child.stdin.end(`protocol=https\nhost=broker.test:${tlsPort}\npath=demo.git\n\n`);
+			let stdout = "", stderr = "";
+			child.stdout.on("data", (d) => { stdout += d; });
+			child.stderr.on("data", (d) => { stderr += d; });
+			child.on("close", (code) => resolve({ code, stdout, stderr }));
+		});
+		// Without NODE_EXTRA_CA_CERTS, TLS verification rejects the self-signed broker cert and fails closed without leaking tokens.
+		const untrusted = await invoke({});
+		expect(untrusted.code).toBe(0);
+		expect(untrusted.stdout).toBe("");
+		expect(untrusted.stderr).not.toContain("pimgit_");
+		expect(renewals).toBe(0);
+		// With NODE_EXTRA_CA_CERTS trusting the broker CA, repeated proxied HTTPS renewals succeed reliably
+		// without tripping Node's onSocketNT hasPendingRead guard during TLS handshake.
+		for (let i = 1; i <= 10; i++) {
+			const trusted = await invoke({ NODE_EXTRA_CA_CERTS: cert });
+			expect(trusted.code).toBe(0);
+			expect(trusted.stdout).toBe(`username=pim\npassword=${token}\n\n`);
+			expect(trusted.stderr).toBe("");
+			expect(renewals).toBe(i);
+		}
+	} finally {
+		for (const socket of tunnels) socket.destroy();
+		tlsServer.closeAllConnections();
+		proxy.closeAllConnections();
+		await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
+		await new Promise<void>((resolve) => proxy.close(() => resolve()));
 		await rm(root, { recursive: true, force: true });
 	}
 });

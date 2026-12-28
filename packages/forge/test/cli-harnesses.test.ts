@@ -19,15 +19,34 @@ import { Seeded } from "./seeded";
 import { ada, startReq, stack } from "./stack";
 
 /** A latch n arrivals must reach before any of them goes on, so a race test forces the overlap it means to exercise
- * (both runs holding the same old login) instead of hoping a sleep creates it on whatever machine runs the suite. */
-const barrier = (n: number) => {
+ * (both runs active at once or holding the same old login) instead of hoping a sleep creates it on whatever machine runs the suite. */
+const barrier = (n: number, timeoutMs = 10_000) => {
 	let arrived = 0;
 	let open!: () => void;
-	const gate = new Promise<void>((resolve) => (open = resolve));
+	let fail!: (error: Error) => void;
+	const gate = new Promise<void>((resolve, reject) => {
+		open = resolve;
+		fail = reject;
+	});
+	let timer: ReturnType<typeof setTimeout> | null = null;
 	return async () => {
-		if (++arrived === n) open();
+		if (!timer) {
+			timer = setTimeout(() => fail(new Error(`barrier(${n}) timed out after ${timeoutMs}ms (${arrived}/${n} arrived)`)), timeoutMs);
+			timer.unref?.();
+		}
+		if (++arrived === n) {
+			if (timer) clearTimeout(timer);
+			open();
+		}
 		await gate;
 	};
+};
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Waits for what a sync step does, however long a loaded machine takes over it; gives up after a while, so the assertion that follows says what is missing. */
+const until = async (done: () => Promise<boolean>, timeoutMs = 5_000) => {
+	for (const deadline = Date.now() + timeoutMs; !(await done()) && Date.now() < deadline; ) await pause(10);
 };
 
 describe("codex and mistral-vibe turns", () => {
@@ -367,7 +386,7 @@ describe("codex threads of one person at once", () => {
 		reset();
 		await setLogin(login("R1", "fresh-R1", "2026-01-01T00:00:00.000Z"));
 		const before = await vaulted();
-		work = { ms: 150 };
+		work = { ms: 0, during: barrier(2) };
 		const [a, b] = await Promise.all([start("par-a"), start("par-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
 		expect(peak).toBe(2);
@@ -409,7 +428,7 @@ describe("codex threads of one person at once", () => {
 			ms: 0,
 			during: async () => {
 				work = { ms: 0 };
-				await new Promise((resolve) => setTimeout(resolve, 120));
+				await until(async () => (await vaulted()).login.tokens.refresh_token === "R2");
 				late = await start("early-b");
 				expect(await late.step()).toBe("done");
 			},
@@ -432,8 +451,10 @@ describe("codex threads of one person at once", () => {
 			ms: 0,
 			during: async () => {
 				await setLogin(newer);
-				await new Promise((resolve) => setTimeout(resolve, 150));
-				seen = JSON.parse(new TextDecoder().decode(await (await agent.workspace((await s.store.get(t.threadId))!.workspaceRef)).readFile(AUTH)));
+				const readWorkspaceLogin = async () =>
+					JSON.parse(new TextDecoder().decode(await (await agent.workspace((await s.store.get(t.threadId))!.workspaceRef)).readFile(AUTH))) as Login;
+				await until(async () => (await readWorkspaceLogin()).tokens.refresh_token === newer.tokens.refresh_token);
+				seen = await readWorkspaceLogin();
 			},
 		};
 		expect(await t.step()).toBe("done");
@@ -558,7 +579,7 @@ describe("muse threads of one person at once", () => {
 	it("runs two threads of one person together, with no lock and no waiting, on the unmodified CLI with contributor mode off, and leaves the login as it was", async () => {
 		await reset();
 		const before = await vaulted();
-		work = { ms: 150 };
+		work = { ms: 0, during: barrier(2) };
 		const [a, b] = await Promise.all([start("par-a"), start("par-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
 		expect(peak).toBe(2);
@@ -604,7 +625,7 @@ describe("muse threads of one person at once", () => {
 			ms: 0,
 			during: async () => {
 				await setLogin(again);
-				await new Promise((resolve) => setTimeout(resolve, 150));
+				await until(async () => (await workspaceLogin(t.threadId)) === again);
 				seen = await workspaceLogin(t.threadId);
 			},
 		};
@@ -618,14 +639,14 @@ describe("muse threads of one person at once", () => {
 		await reset({ access: "A2", keys: [] });
 		const t = await start("renew");
 		const again = museAuth({ access: "A2", refresh: "R2", key: "LLM_1_key0", expiresAt: 1799999999 });
-		// The person signs in again while the first try is refused and the runner waits for a newer login. Wait
-		// for the first run to have started (it reads the old login then), not a fixed delay a slower machine
-		// could miss by provisioning past it.
-		void (async () => {
-			for (let i = 0; i < 400 && runs < 1; i++) await new Promise((r) => setTimeout(r, 5));
-			await new Promise((r) => setTimeout(r, 50));
-			await setLogin(again);
-		})();
+		// The person signs in again after the first run has read the old login from the workspace and right
+		// before Meta refuses it, so the runner picks up the renewed login without relying on a timer race.
+		work = {
+			ms: 0,
+			beforeMint: async () => {
+				if (runs === 1) await setLogin(again);
+			},
+		};
 		expect(await t.step()).toBe("done");
 		// The first run was refused, the second minted a key from the new token.
 		expect(meta).toMatchObject({ refused: 1, mints: 1 });
@@ -728,7 +749,7 @@ describe("antigravity threads of one person at once", () => {
 	it("runs two threads of one person together, with no lock and no waiting, and leaves the login as it was", async () => {
 		await reset(antigravityToken({ expiry: expiryOf(0) }));
 		const before = await vaulted();
-		work = { ms: 150 };
+		work = { ms: 0, during: barrier(2) };
 		const [a, b] = await Promise.all([start("agy-par-a"), start("agy-par-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
 		expect(peak).toBe(2);
@@ -775,7 +796,7 @@ describe("antigravity threads of one person at once", () => {
 			during: async (write) => {
 				// What #2098 leaves, written in place; the run goes on, and the next sync finds it still so a moment later.
 				await write('{"token":null}');
-				await new Promise((resolve) => setTimeout(resolve, 700));
+				await until(async () => (await workspaceLogin(t.threadId)) === good);
 				seen = await workspaceLogin(t.threadId);
 			},
 		};
@@ -813,7 +834,7 @@ describe("antigravity threads of one person at once", () => {
 				midWrite = await workspaceLogin(t.threadId);
 				await new Promise((resolve) => setTimeout(resolve, 40));
 				await write(next);
-				await new Promise((resolve) => setTimeout(resolve, 500));
+				await until(async () => (await vaulted()).text === next);
 			},
 		};
 		expect(await t.step()).toBe("done");
@@ -879,11 +900,6 @@ describe("claude-code threads of one person at once", () => {
 		return { version: entry.version, login: parse(text(".credentials.json")), state: text(".claude.json") };
 	};
 	const workspaceOf = async (threadId: string) => agent.workspace((await s.store.get(threadId))!.workspaceRef);
-	const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-	/** Waits for what a sync step does, however long a loaded machine takes over it; gives up after a while, so the assertion that follows says what is missing. */
-	const until = async (done: () => Promise<boolean>) => {
-		for (const deadline = Date.now() + 3000; !(await done()) && Date.now() < deadline; ) await pause(10);
-	};
 
 	beforeAll(async () => {
 		s = await stack();

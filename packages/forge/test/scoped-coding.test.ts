@@ -2,9 +2,54 @@
 // registration path, a thread started on it is pinned to that computer (replays make no duplicate), a
 // vendor-cloud harness is refused there instead of falling back, explicit checks record structured command
 // telemetry with real durations, and interrupt/archive/discard each mean exactly one thing.
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { WorkspaceBusyError } from "@pim/coding/workspace/types";
 import { ada, ScriptedPort, startReq, stack } from "./stack";
 import { outpostPoolId, type OutpostDestinationInfo } from "../src/forge";
+import { LocalSandboxProvider, type LocalSandboxProcFs } from "../src/local-sandbox";
+
+const waitFor = async (check: () => Promise<boolean> | boolean, label: string, timeoutMs = 10_000) => {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await check()) return;
+		await new Promise((r) => setTimeout(r, 15));
+	}
+	throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+};
+
+const processAlive = (pid: number): boolean => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+};
+
+/** A deterministic file-latched shell check: signals readiness once running, stays alive until explicitly
+ * released (with a bounded safety timeout so a failed test never leaks a child), and records its PID. */
+const createGate = (dir: string, name: string) => {
+	const ready = join(dir, `${name}.ready`);
+	const release = join(dir, `${name}.release`);
+	const pidFile = join(dir, `${name}.pid`);
+	return {
+		command: (afterRelease: string) => [
+			"sh",
+			"-c",
+			`printf '%s' "$$" > "$1"; : > "$2"; i=0; while [ ! -f "$3" ] && [ "$i" -lt 750 ]; do sleep 0.02; i=$((i + 1)); done; [ -f "$3" ] || exit 124; ${afterRelease}`,
+			"sh",
+			pidFile,
+			ready,
+			release,
+		],
+		waitReady: () => waitFor(() => existsSync(ready), `gate ${name} ready`),
+		release: () => writeFileSync(release, "go"),
+		pid: () => Number(readFileSync(pidFile, "utf8").trim()),
+	};
+};
 
 const bob = { ownerId: "bob", role: "member" } as const;
 
@@ -179,84 +224,126 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 		expect(await s.scheduler.slots("ops-pool")).toEqual([]);
 		const running = async (threadId: string) => (await s.forge.commands(ada, threadId, { status: "running", limit: 10 })).total;
 		const untilRunning = async (threadId: string, want: number) => {
-			for (let i = 0; i < 100 && (await running(threadId)) < want; i++) await new Promise((r) => setTimeout(r, 20));
+			await waitFor(async () => (await running(threadId)) >= want, `${want} running checks on ${threadId}`);
 			expect(await running(threadId)).toBe(want);
 		};
+		const gateDir = mkdtempSync(join(tmpdir(), "pim-scoped-ops-"));
+		const gates: ReturnType<typeof createGate>[] = [];
+		const inFlight: Promise<unknown>[] = [];
+		const makeGate = (name: string) => {
+			const g = createGate(gateDir, name);
+			gates.push(g);
+			return g;
+		};
 
-		// Two overlapping checks on A: the first finishing must not free the only slot while the second runs.
-		const first = s.forge.runCheck(ada, a.threadId, ["sh", "-c", "sleep 0.35; printf one > one.txt"]);
-		const second = s.forge.runCheck(ada, a.threadId, ["sh", "-c", "sleep 0.8; printf two > two.txt"]);
-		await untilRunning(a.threadId, 2);
-		expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
-		expect(await first).toMatchObject({ status: "completed" });
-		expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
-		const b = await s.forge.start(ada, startReq(`ops-b-${++n}`, { harness: "claude-code", pool: "ops-pool" }));
-		expect(await w.step(b.threadId)).toBe("queued");
-		expect(await second).toMatchObject({ status: "completed" });
-		// Last operation released: B is promoted into the freed slot.
-		expect(await s.scheduler.slots("ops-pool")).toEqual([b.threadId]);
-		await w.step(b.threadId);
-		expect(await s.scheduler.slots("ops-pool")).toEqual([]);
+		try {
+			// Two overlapping checks on A: the first finishing must not free the only slot while the second runs.
+			const g1 = makeGate("first");
+			const g2 = makeGate("second");
+			const first = s.forge.runCheck(ada, a.threadId, g1.command("printf one > one.txt"));
+			const second = s.forge.runCheck(ada, a.threadId, g2.command("printf two > two.txt"));
+			inFlight.push(first, second);
+			await Promise.all([g1.waitReady(), g2.waitReady(), untilRunning(a.threadId, 2)]);
+			expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
+			g1.release();
+			expect(await first).toMatchObject({ status: "completed" });
+			expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
+			const b = await s.forge.start(ada, startReq(`ops-b-${++n}`, { harness: "claude-code", pool: "ops-pool" }));
+			expect(await w.step(b.threadId)).toBe("queued");
+			g2.release();
+			expect(await second).toMatchObject({ status: "completed" });
+			// Last operation released: B is promoted into the freed slot.
+			expect(await s.scheduler.slots("ops-pool")).toEqual([b.threadId]);
+			await w.step(b.threadId);
+			expect(await s.scheduler.slots("ops-pool")).toEqual([]);
 
-		// A turn ending while its thread's check still runs must not free the slot either.
-		await s.forge.steer(ada, a.threadId, "again", `ops-a-steer-${++n}`);
-		const longCheck = s.forge.runCheck(ada, a.threadId, ["sh", "-c", "sleep 0.7; printf three > three.txt"]);
-		await untilRunning(a.threadId, 1);
-		await w.step(a.threadId);
-		expect((await s.store.get(a.threadId))!.state).toBe("idle");
-		expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
-		expect(await longCheck).toMatchObject({ status: "completed" });
-		expect(await s.scheduler.slots("ops-pool")).toEqual([]);
+			// A turn ending while its thread's check still runs must not free the slot either.
+			await s.forge.steer(ada, a.threadId, "again", `ops-a-steer-${++n}`);
+			const g3 = makeGate("long");
+			const longCheck = s.forge.runCheck(ada, a.threadId, g3.command("printf three > three.txt"));
+			inFlight.push(longCheck);
+			await Promise.all([g3.waitReady(), untilRunning(a.threadId, 1)]);
+			await w.step(a.threadId);
+			expect((await s.store.get(a.threadId))!.state).toBe("idle");
+			expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
+			g3.release();
+			expect(await longCheck).toMatchObject({ status: "completed" });
+			expect(await s.scheduler.slots("ops-pool")).toEqual([]);
 
-		// The orphan sweep must not free a live long check (its workspace pin is unexpired), however old it looks.
-		const live = s.forge.runCheck(ada, a.threadId, ["sh", "-c", "sleep 0.5; printf four > four.txt"]);
-		await untilRunning(a.threadId, 1);
-		s.advance(10 * 60_000);
-		await s.scheduler.releaseStaleExecutions();
-		expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
-		expect(await live).toMatchObject({ status: "completed" });
+			// The orphan sweep must not free a live long check (its workspace pin is unexpired), however old it looks.
+			const g4 = makeGate("live");
+			const live = s.forge.runCheck(ada, a.threadId, g4.command("printf four > four.txt"));
+			inFlight.push(live);
+			await Promise.all([g4.waitReady(), untilRunning(a.threadId, 1)]);
+			s.advance(10 * 60_000);
+			await s.scheduler.releaseStaleExecutions();
+			expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
+			g4.release();
+			expect(await live).toMatchObject({ status: "completed" });
 
-		// A genuinely dead operation (old, no pin, nothing pending, no lease) is swept and its slot freed.
-		await s.scheduler.admit(a.threadId, "ops-pool", "ada");
-		await s.pool.query("insert into pim_forge.forge_execution_ops (operation_id, thread_id, pool_id, owner_id, kind, created_ms) values ('dead-op', $1, 'ops-pool', 'ada', 'check', $2)", [a.threadId, s.clock() - 600_000]);
-		await s.pool.query("update pim_forge.forge_execution_ops set created_ms = $2 where thread_id = $1", [a.threadId, s.clock() - 600_000]);
-		await s.pool.query("update pim_forge.forge_threads set lease_expires_at = now() - interval '1 second' where thread_id = $1", [a.threadId]);
-		await s.pool.query("update pim_forge.forge_slots set acquired_at = $2 where thread_id = $1", [a.threadId, new Date(s.clock() - 600_000)]);
-		await s.scheduler.releaseStaleExecutions();
-		expect(await s.scheduler.slots("ops-pool")).toEqual([]);
+			// A genuinely dead operation (old, no pin, nothing pending, no lease) is swept and its slot freed.
+			await s.scheduler.admit(a.threadId, "ops-pool", "ada");
+			await s.pool.query("insert into pim_forge.forge_execution_ops (operation_id, thread_id, pool_id, owner_id, kind, created_ms) values ('dead-op', $1, 'ops-pool', 'ada', 'check', $2)", [a.threadId, s.clock() - 600_000]);
+			await s.pool.query("update pim_forge.forge_execution_ops set created_ms = $2 where thread_id = $1", [a.threadId, s.clock() - 600_000]);
+			await s.pool.query("update pim_forge.forge_threads set lease_expires_at = now() - interval '1 second' where thread_id = $1", [a.threadId]);
+			await s.pool.query("update pim_forge.forge_slots set acquired_at = $2 where thread_id = $1", [a.threadId, new Date(s.clock() - 600_000)]);
+			await s.scheduler.releaseStaleExecutions();
+			expect(await s.scheduler.slots("ops-pool")).toEqual([]);
+		} finally {
+			for (const g of gates) g.release();
+			await Promise.allSettled(inFlight);
+			rmSync(gateDir, { recursive: true, force: true });
+		}
 	});
 
 	it("stops an explicit check on interrupt: the process tree dies, cancellation is terminal, pin and admission are released", async () => {
 		const { threadId } = await s.forge.start(ada, startReq(`cancel-check-${++n}`, { harness: "claude-code" }));
 		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "ok" }]) } }).step(threadId);
 		const ws = (await s.store.get(threadId))!.workspaceRef;
-		const untilRunning = async () => {
-			for (let i = 0; i < 100 && (await s.forge.commands(ada, threadId, { status: "running" })).total < 1; i++) await new Promise((r) => setTimeout(r, 20));
-		};
-		const check = s.forge.runCheck(ada, threadId, ["sh", "-c", "sleep 0.5; printf late > late.txt"]);
-		await untilRunning();
-		await s.forge.interrupt(ada, threadId);
-		expect(await check).toMatchObject({ status: "cancelled", exitCode: null });
-		// Give the would-be printf its moment: the killed tree never writes it, and the cancelled row is not overwritten.
-		await new Promise((r) => setTimeout(r, 700));
-		expect((await s.sandboxes.exec(ws, ["test", "-e", "late.txt"])).code).not.toBe(0);
-		const cancelled = await s.forge.commands(ada, threadId, { status: "cancelled" });
-		expect(cancelled.total).toBe(1);
-		expect(cancelled.commands[0]).toMatchObject({ kind: "check", exit_code: null });
-		expect((await s.forge.commands(ada, threadId, { status: "completed" })).total).toBe(0);
-		expect((await s.pool.query("select count(*) c from pim_forge.forge_workspace_pins where thread_id = $1 and expires_at > now()", [threadId])).rows[0].c).toBe("0");
-		expect(await s.scheduler.slots("default")).not.toContain(threadId);
+		const untilRunning = () => waitFor(async () => (await s.forge.commands(ada, threadId, { status: "running" })).total >= 1, `running check on ${threadId}`);
+		const gateDir = mkdtempSync(join(tmpdir(), "pim-scoped-cancel-"));
+		const g1 = createGate(gateDir, "cancel1");
+		const g2 = createGate(gateDir, "cancel2");
+		const inFlight: Promise<unknown>[] = [];
+		try {
+			const check = s.forge.runCheck(ada, threadId, g1.command("printf late > late.txt"));
+			inFlight.push(check);
+			await Promise.all([g1.waitReady(), untilRunning()]);
+			const pid1 = g1.pid();
+			await s.forge.interrupt(ada, threadId);
+			expect(await check).toMatchObject({ status: "cancelled", exitCode: null });
+			await waitFor(() => !processAlive(pid1), `check process ${pid1} to exit`);
+			// Releasing the gate after kill must not produce late output or overwrite the cancelled record.
+			g1.release();
+			await new Promise((r) => setTimeout(r, 100));
+			expect((await s.sandboxes.exec(ws, ["test", "-e", "late.txt"])).code).not.toBe(0);
+			const cancelled = await s.forge.commands(ada, threadId, { status: "cancelled" });
+			expect(cancelled.total).toBe(1);
+			expect(cancelled.commands[0]).toMatchObject({ kind: "check", exit_code: null });
+			expect((await s.forge.commands(ada, threadId, { status: "completed" })).total).toBe(0);
+			expect((await s.pool.query("select count(*) c from pim_forge.forge_workspace_pins where thread_id = $1 and expires_at > now()", [threadId])).rows[0].c).toBe("0");
+			expect(await s.scheduler.slots("default")).not.toContain(threadId);
 
-		// Another Forge instance (a different process in production): its in-process signal cannot arrive, so the
-		// durable cancel-state poll is what stops its check.
-		const other = s.forgeWith({});
-		const check2 = other.runCheck(ada, threadId, ["sh", "-c", "sleep 0.5; printf late2 > late2.txt"]);
-		await untilRunning();
-		await s.forge.interrupt(ada, threadId);
-		expect(await check2).toMatchObject({ status: "cancelled", exitCode: null });
-		await new Promise((r) => setTimeout(r, 700));
-		expect((await s.sandboxes.exec(ws, ["test", "-e", "late2.txt"])).code).not.toBe(0);
-		expect((await s.forge.commands(ada, threadId, { status: "cancelled" })).total).toBe(2);
+			// Another Forge instance (a different process in production): its in-process signal cannot arrive, so the
+			// durable cancel-state poll is what stops its check.
+			const other = s.forgeWith({});
+			const check2 = other.runCheck(ada, threadId, g2.command("printf late2 > late2.txt"));
+			inFlight.push(check2);
+			await Promise.all([g2.waitReady(), untilRunning()]);
+			const pid2 = g2.pid();
+			await s.forge.interrupt(ada, threadId);
+			expect(await check2).toMatchObject({ status: "cancelled", exitCode: null });
+			await waitFor(() => !processAlive(pid2), `check process ${pid2} to exit`);
+			g2.release();
+			await new Promise((r) => setTimeout(r, 100));
+			expect((await s.sandboxes.exec(ws, ["test", "-e", "late2.txt"])).code).not.toBe(0);
+			expect((await s.forge.commands(ada, threadId, { status: "cancelled" })).total).toBe(2);
+		} finally {
+			g1.release();
+			g2.release();
+			await Promise.allSettled(inFlight);
+			rmSync(gateDir, { recursive: true, force: true });
+		}
 	});
 
 	it("refuses a scoped operation whose bound outpost does not match the thread's placement, with no mutation", async () => {
@@ -328,25 +415,34 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 		// generation connects them (the archiver cannot abort the checker's signal directly).
 		const checker = s.forgeWith({});
 		const archiver = s.forgeWith({});
-		const check = checker.runCheck(ada, threadId, ["sh", "-c", "sleep 3 && printf done > marker.txt"]);
-		const running = async () => (await checker.commands(ada, threadId, { status: "running" })).commands.some((c) => c.kind === "check");
-		const deadline = Date.now() + 10_000;
-		while (!(await running())) {
-			if (Date.now() > deadline) throw new Error("check never started running");
-			await new Promise((r) => setTimeout(r, 50));
+		const gateDir = mkdtempSync(join(tmpdir(), "pim-scoped-archive-"));
+		const gate = createGate(gateDir, "archive");
+		const check = checker.runCheck(ada, threadId, gate.command("printf done > marker.txt"));
+		try {
+			await Promise.all([
+				gate.waitReady(),
+				waitFor(async () => (await checker.commands(ada, threadId, { status: "running" })).commands.some((c) => c.kind === "check"), "check running before archive"),
+			]);
+			const pid = gate.pid();
+			await archiver.archive(ada, threadId);
+			// Archive returned only after the check actually stopped: its ownership and the slot are gone, the
+			// process is dead (releasing the gate never creates marker.txt), and the record says cancelled.
+			expect((await s.pool.query("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [threadId])).rows[0].c).toBe("0");
+			expect((await s.pool.query("select count(*) c from pim_forge.forge_slots where thread_id = $1", [threadId])).rows[0].c).toBe("0");
+			expect((await checker.commands(ada, threadId, { status: "cancelled" })).commands.some((c) => c.kind === "check")).toBe(true);
+			await check.catch(() => {});
+			await waitFor(() => !processAlive(pid), `archived check process ${pid} to exit`);
+			gate.release();
+			await new Promise((r) => setTimeout(r, 100));
+			expect((await s.sandboxes.exec(row.workspaceRef, ["test", "-f", "marker.txt"])).code).not.toBe(0);
+			// The workspace itself is retained untouched, source and all.
+			expect((await s.sandboxes.exec(row.workspaceRef, ["cat", "keep.txt"])).stdout).toBe("precious");
+			expect((await s.store.get(threadId))!.state).toBe("archived");
+		} finally {
+			gate.release();
+			await check.catch(() => {});
+			rmSync(gateDir, { recursive: true, force: true });
 		}
-		await archiver.archive(ada, threadId);
-		// Archive returned only after the check actually stopped: its ownership and the slot are gone, the
-		// process is dead (the marker it would write at t+3s never appears), and the record says cancelled.
-		expect((await s.pool.query("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [threadId])).rows[0].c).toBe("0");
-		expect((await s.pool.query("select count(*) c from pim_forge.forge_slots where thread_id = $1", [threadId])).rows[0].c).toBe("0");
-		expect((await checker.commands(ada, threadId, { status: "cancelled" })).commands.some((c) => c.kind === "check")).toBe(true);
-		await check.catch(() => {});
-		await new Promise((r) => setTimeout(r, 3_200));
-		expect((await s.sandboxes.exec(row.workspaceRef, ["test", "-f", "marker.txt"])).code).not.toBe(0);
-		// The workspace itself is retained untouched, source and all.
-		expect((await s.sandboxes.exec(row.workspaceRef, ["cat", "keep.txt"])).stdout).toBe("precious");
-		expect((await s.store.get(threadId))!.state).toBe("archived");
 	});
 
 	it("a cancel stamped while a check is being prepared rejects it at admission: the command never runs", async () => {
@@ -361,7 +457,18 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 			await client.query("select pg_advisory_xact_lock(hashtext($1))", [`forge_pool:${poolId}`]);
 			const check = s.forge.runCheck(ada, threadId, ["sh", "-c", "printf ran > ran.txt"]);
 			const verdict = expect(check).rejects.toThrow(/cancelled while the operation was being prepared/);
-			await new Promise((r) => setTimeout(r, 400));
+			// Wait until runCheck has taken its workspace pin and is blocked on our pool advisory lock.
+			await waitFor(
+				async () => {
+					const pin = await s.pool.query("select count(*) c from pim_forge.forge_workspace_pins where thread_id = $1", [threadId]);
+					if (Number(pin.rows[0].c) < 1) return false;
+					const waiting = await s.pool.query(
+						"select count(*) c from pg_locks where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())",
+					);
+					return Number(waiting.rows[0].c) >= 1;
+				},
+				"runCheck blocked on pool advisory lock after workspace pin",
+			);
 			// The same durable stamp abort/archive write, landed mid-preparation.
 			await s.db.query("update pim_forge.forge_threads set provisioning = coalesce(provisioning, '{}'::jsonb) || jsonb_build_object('cancelRequestedAt', $2::text) where thread_id = $1", [threadId, "prep-test-stamp"]);
 			await client.query("commit");
@@ -388,5 +495,340 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 	it("says what a thread waits on without guessing: queued is capacity, provisioning is provisioning, a running turn is unknown", async () => {
 		const { threadId } = await s.forge.start(ada, startReq(`scoped-wait-${++n}`, { harness: "pi" }));
 		expect((await s.forge.status(ada, threadId)).waiting).toEqual({ kind: "provisioning" });
+	});
+
+	it("retries transient /proc EACCES deterministically while failing closed on persistent EACCES, catching matching live PIDs, and handling gone/zombie/fd-close cases", async () => {
+		if (process.platform !== "linux") return;
+		const root = mkdtempSync(join(tmpdir(), "pim-local-proc-eacces-"));
+		const myUid = process.getuid?.() ?? 0;
+		const errno = (code: string) => Object.assign(new Error(code), { code });
+		const makeProc = (handlers: {
+			pids?: string[];
+			stat?: (pid: string, calls: number) => string;
+			cwd?: (pid: string, calls: number) => string;
+			environ?: (pid: string, calls: number) => string;
+			fds?: (pid: string, calls: number) => string[];
+			fdTarget?: (pid: string, fd: string, calls: number) => string;
+		}) => {
+			const counts = new Map<string, number>();
+			const hit = (key: string) => {
+				const next = (counts.get(key) ?? 0) + 1;
+				counts.set(key, next);
+				return next;
+			};
+			const procFs: LocalSandboxProcFs = {
+				readdir: async (p) => {
+					if (p === "/fake-proc") return handlers.pids ?? ["999999"];
+					const m = /^\/fake-proc\/(\d+)\/fd$/.exec(p);
+					if (m) return handlers.fds ? handlers.fds(m[1]!, hit(`fds:${m[1]}`)) : [];
+					throw errno("ENOENT");
+				},
+				lstat: async () => ({ uid: myUid }),
+				readFile: async (p) => {
+					const statMatch = /^\/fake-proc\/(\d+)\/stat$/.exec(p);
+					if (statMatch) {
+						const pid = statMatch[1]!;
+						return handlers.stat ? handlers.stat(pid, hit(`stat:${pid}`)) : `${pid} (node) R 1 1 1 0 -1 0\n`;
+					}
+					const commMatch = /^\/fake-proc\/(\d+)\/comm$/.exec(p);
+					if (commMatch) return "node\n";
+					const envMatch = /^\/fake-proc\/(\d+)\/environ$/.exec(p);
+					if (envMatch) {
+						const pid = envMatch[1]!;
+						return handlers.environ ? handlers.environ(pid, hit(`env:${pid}`)) : "HOME=/tmp/unrelated\0";
+					}
+					throw errno("ENOENT");
+				},
+				readlink: async (p) => {
+					const cwdMatch = /^\/fake-proc\/(\d+)\/cwd$/.exec(p);
+					if (cwdMatch) {
+						const pid = cwdMatch[1]!;
+						return handlers.cwd ? handlers.cwd(pid, hit(`cwd:${pid}`)) : "/tmp/unrelated";
+					}
+					const fdMatch = /^\/fake-proc\/(\d+)\/fd\/(.+)$/.exec(p);
+					if (fdMatch) {
+						const [, pid, fd] = fdMatch;
+						if (handlers.fdTarget) return handlers.fdTarget(pid!, fd!, hit(`fd:${pid}:${fd}`));
+						return "/dev/null";
+					}
+					throw errno("ENOENT");
+				},
+			};
+			return { procFs, counts };
+		};
+
+		try {
+			// 1. Persistent live EACCES on cwd must exhaust retries and fail closed (`quiesce_unverifiable`).
+			const persist = makeProc({
+				cwd: () => {
+					throw errno("EACCES");
+				},
+			});
+			const sbPersist = new LocalSandboxProvider(join(root, "sb-persist"), {
+				procRoot: "/fake-proc",
+				procFs: persist.procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hPersist = await sbPersist.create("persist-tag");
+			await expect(sbPersist.quiesce(hPersist)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "quiesce_unverifiable",
+			);
+			expect(persist.counts.get("cwd:999999")).toBe(4);
+
+			// 2. Transient EACCES on cwd: fails immediately without retries (`procRetryDelaysMs: []`), and succeeds with retries once it clears onto an unrelated live PID.
+			const noRetry = makeProc({
+				cwd: (_pid, call) => {
+					if (call === 1) throw errno("EACCES");
+					return "/tmp/unrelated";
+				},
+			});
+			const sbNoRetry = new LocalSandboxProvider(join(root, "sb-no-retry"), {
+				procRoot: "/fake-proc",
+				procFs: noRetry.procFs,
+				procRetryDelaysMs: [],
+			});
+			const hNoRetry = await sbNoRetry.create("no-retry-tag");
+			await expect(sbNoRetry.quiesce(hNoRetry)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "quiesce_unverifiable",
+			);
+			expect(noRetry.counts.get("cwd:999999")).toBe(1);
+
+			const unrelated = makeProc({
+				cwd: (_pid, call) => {
+					if (call <= 2) throw errno("EACCES");
+					return "/tmp/unrelated";
+				},
+			});
+			const sbUnrelated = new LocalSandboxProvider(join(root, "sb-unrelated"), {
+				procRoot: "/fake-proc",
+				procFs: unrelated.procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hUnrelated = await sbUnrelated.create("unrelated-tag");
+			const qUnrelated = await sbUnrelated.quiesce(hUnrelated);
+			await sbUnrelated.unfreeze(hUnrelated, qUnrelated);
+			expect(unrelated.counts.get("cwd:999999")).toBe(3);
+
+			// 3. Transient EACCES on cwd that clears onto a live PID inside this workspace MUST reject as `session_busy`.
+			const sbCwdBusy = new LocalSandboxProvider(join(root, "sb-cwd-busy"), {
+				procRoot: "/fake-proc",
+				procFs: makeProc({
+					cwd: (_pid, call) => {
+						if (call === 1) throw errno("EACCES");
+						return sbCwdBusy.workdir(hCwdBusy);
+					},
+				}).procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hCwdBusy = await sbCwdBusy.create("cwd-busy-tag");
+			await expect(sbCwdBusy.quiesce(hCwdBusy)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "session_busy",
+			);
+
+			// 4. Transient EACCES on environ that clears onto a live PID holding this sandbox's HOME MUST reject as `session_busy`.
+			const sbEnvBusy = new LocalSandboxProvider(join(root, "sb-env-busy"), {
+				procRoot: "/fake-proc",
+				procFs: makeProc({
+					environ: (_pid, call) => {
+						if (call === 1) throw errno("EACCES");
+						return `PATH=/usr/bin\0HOME=${join(hEnvBusy.id, "home")}\0`;
+					},
+				}).procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hEnvBusy = await sbEnvBusy.create("env-busy-tag");
+			await expect(sbEnvBusy.quiesce(hEnvBusy)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "session_busy",
+			);
+
+			// 5. Gone (ENOENT on retry) and zombie (state=Z on retry) PIDs are skipped cleanly without false failure.
+			const goneAndZombie = makeProc({
+				pids: ["111111", "222222"],
+				cwd: (pid, call) => {
+					if (pid === "111111") {
+						if (call === 1) throw errno("EACCES");
+						throw errno("ENOENT");
+					}
+					throw errno("EACCES");
+				},
+				stat: (pid, call) => {
+					if (pid === "222222" && call >= 2) return "222222 (node) Z 1 1 1 0 -1 0\n";
+					return `${pid} (node) R 1 1 1 0 -1 0\n`;
+				},
+			});
+			const sbGone = new LocalSandboxProvider(join(root, "sb-gone"), {
+				procRoot: "/fake-proc",
+				procFs: goneAndZombie.procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hGone = await sbGone.create("gone-tag");
+			const qGone = await sbGone.quiesce(hGone);
+			await sbGone.unfreeze(hGone, qGone);
+
+			// 6. Single fd close (ENOENT on fd 3) on a live PID must NOT skip remaining fds: fd 4 pointing into workspace still rejects `session_busy`.
+			const sbFdClose = new LocalSandboxProvider(join(root, "sb-fd-close"), {
+				procRoot: "/fake-proc",
+				procFs: makeProc({
+					fds: () => ["3", "4"],
+					fdTarget: (_pid, fd, call) => {
+						if (fd === "3") throw errno("ENOENT");
+						if (call === 1) throw errno("EACCES");
+						return join(sbFdClose.workdir(hFdClose), "open-file.txt");
+					},
+				}).procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hFdClose = await sbFdClose.create("fd-close-tag");
+			await expect(sbFdClose.quiesce(hFdClose)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "session_busy",
+			);
+
+			// 7. PID exiting mid-fd-scan (ENOENT on fd 3 and stat now ENOENT) breaks out cleanly and succeeds.
+			const pidExitMidFd = makeProc({
+				fds: () => ["3", "4"],
+				stat: (_pid, call) => {
+					if (call >= 2) throw errno("ENOENT");
+					return "999999 (node) R 1 1 1 0 -1 0\n";
+				},
+				fdTarget: (_pid, fd) => {
+					if (fd === "3") throw errno("ENOENT");
+					throw new Error("should not read fd 4 after PID exited");
+				},
+			});
+			const sbMidExit = new LocalSandboxProvider(join(root, "sb-mid-exit"), {
+				procRoot: "/fake-proc",
+				procFs: pidExitMidFd.procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hMidExit = await sbMidExit.create("mid-exit-tag");
+			const qMidExit = await sbMidExit.quiesce(hMidExit);
+			await sbMidExit.unfreeze(hMidExit, qMidExit);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("serializes >=3 overlapping mandatory credential refreshes per thread via a FIFO queue, skips periodic ticks while busy, logs rejections redacted, rechecks archived/cancel state, and drains queued work completely", async () => {
+		const { threadId } = await s.forge.start(ada, startReq(`refresh-queue-${++n}`, { harness: "claude-code" }));
+		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "ok" }]) } }).step(threadId);
+
+		const deferred = () => {
+			let resolve!: () => void;
+			let reject!: (err: Error) => void;
+			const promise = new Promise<void>((res, rej) => {
+				resolve = res;
+				reject = rej;
+			});
+			return { promise, resolve, reject };
+		};
+
+		let active = 0;
+		let peak = 0;
+		let callCount = 0;
+		const trace: string[] = [];
+		const entered: ReturnType<typeof deferred>[] = [deferred(), deferred(), deferred(), deferred(), deferred()];
+		const release: ReturnType<typeof deferred>[] = [deferred(), deferred(), deferred(), deferred(), deferred()];
+
+		const w = s.worker({
+			turns: { "claude-code": new ScriptedPort([]) },
+			refreshCredentials: async () => {
+				const idx = callCount++;
+				active++;
+				peak = Math.max(peak, active);
+				trace.push(`start:${idx + 1}`);
+				entered[idx]?.resolve();
+				try {
+					await release[idx]?.promise;
+				} finally {
+					trace.push(`end:${idx + 1}`);
+					active--;
+				}
+			},
+		});
+		const internals = w as unknown as {
+			refresh: (id: string, o?: { skipIfInFlight?: boolean }) => Promise<void>;
+			drainRefresh: (id: string) => Promise<void>;
+		};
+
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			// Launch 4 overlapping mandatory refreshes simultaneously on the same thread.
+			const r1 = internals.refresh(threadId);
+			const r2 = internals.refresh(threadId);
+			const r3 = internals.refresh(threadId);
+			const r4 = internals.refresh(threadId);
+
+			await entered[0]!.promise;
+			expect(active).toBe(1);
+			expect(peak).toBe(1);
+			expect(trace).toEqual(["start:1"]);
+
+			// Periodic tick while refreshes are active/queued must skip immediately without queuing.
+			await internals.refresh(threadId, { skipIfInFlight: true });
+			expect(callCount).toBe(1);
+
+			// Start draining while r1..r4 are active/queued: drain must NOT resolve until the entire queue (including later enqueued work) finishes.
+			let drained = false;
+			const drainPromise = internals.drainRefresh(threadId).then(() => {
+				drained = true;
+			});
+			await Promise.resolve();
+			expect(drained).toBe(false);
+
+			// Finish r1 -> strictly starts r2 (never r3 or r4 concurrently).
+			release[0]!.resolve();
+			await entered[1]!.promise;
+			await r1;
+			expect(peak).toBe(1);
+			expect(trace).toEqual(["start:1", "end:1", "start:2"]);
+			expect(drained).toBe(false);
+
+			// Reject r2 with a secret-bearing error -> logged redacted, never stalls r3.
+			release[1]!.reject(new Error("git config failed Bearer pimgw_topsecret_token_999"));
+			await entered[2]!.promise;
+			await r2;
+			expect(peak).toBe(1);
+			expect(trace).toEqual(["start:1", "end:1", "start:2", "end:2", "start:3"]);
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+			const logged = String(warnSpy.mock.calls[0]?.[0] ?? "");
+			expect(logged).toContain("pim.forge.credential_refresh_failed");
+			expect(logged).toContain("[redacted]");
+			expect(logged).not.toContain("pimgw_topsecret_token_999");
+
+			// Queue a 5th mandatory refresh while drainPromise is ALREADY waiting on the earlier tail (r4).
+			const r5 = internals.refresh(threadId);
+			release[2]!.resolve();
+			await entered[3]!.promise;
+			await r3;
+			expect(peak).toBe(1);
+			expect(trace).toEqual(["start:1", "end:1", "start:2", "end:2", "start:3", "end:3", "start:4"]);
+			expect(drained).toBe(false);
+
+			// Cancel the thread before r5 reaches the head of the queue -> r5 must re-check DB state and skip invoking refreshCredentials.
+			await s.pool.query("update pim_forge.forge_threads set cancel_state = 'requested' where thread_id = $1", [threadId]);
+			release[3]!.resolve();
+			await Promise.all([r4, r5, drainPromise]);
+			expect(drained).toBe(true);
+			expect(peak).toBe(1);
+			expect(callCount).toBe(4);
+			expect(trace).toEqual(["start:1", "end:1", "start:2", "end:2", "start:3", "end:3", "start:4", "end:4"]);
+
+			// Clear cancel_state and confirm queue map cleaned up so a fresh periodic tick executes cleanly once idle.
+			await s.pool.query("update pim_forge.forge_threads set cancel_state = 'none' where thread_id = $1", [threadId]);
+			const r6 = internals.refresh(threadId, { skipIfInFlight: true });
+			await entered[4]!.promise;
+			release[4]!.resolve();
+			await r6;
+			expect(callCount).toBe(5);
+			expect(peak).toBe(1);
+
+			// Archive thread and verify subsequent mandatory refresh also skips cleanly.
+			await s.forge.archive(ada, threadId);
+			await internals.refresh(threadId);
+			expect(callCount).toBe(5);
+		} finally {
+			warnSpy.mockRestore();
+			for (const g of release) g.resolve();
+		}
 	});
 });

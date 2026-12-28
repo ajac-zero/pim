@@ -4,7 +4,8 @@
 // reads as no quota and keeps the cached one, so a vendor outage never erases a known allowance.
 import { cliHarness } from "@pim/coding/harness/index";
 import { runHarnessQuotaProbe } from "@pim/coding/harness/quota";
-import { harnessEnv, restoreHarnessCredentials, writeBackHarnessCredentials } from "@pim/coding/vault/inject";
+import { harnessExecEnv } from "@pim/coding/harness/runner";
+import { restoreHarnessCredentials, writeBackHarnessCredentials } from "@pim/coding/vault/inject";
 import { type WorkspaceProvider, workspaceRoot } from "@pim/coding/workspace/types";
 import { isApiKeyHarness, isHarness, isLoginHarness } from "@pim/shared/harnesses";
 import type { HarnessQuotaSnapshot } from "@pim/shared/quota";
@@ -50,7 +51,7 @@ export class HarnessQuotaRefresh implements QuotaRefresh {
 			const workspace = await provider.get(ref);
 			if (!workspace) throw new Error("The workspace provider lost the workspace it just made");
 			const home = workspaceRoot(workspace);
-			const env: Record<string, string> = { HOME: home, ...harnessEnv(cli.id, home), ...cli.env, ...cli.homeEnv?.(home) };
+			const env: Record<string, string> = harnessExecEnv(cli, workspace, home);
 			const secrets: string[] = [];
 			// The person's own sign-in puts the login in this workspace alone (and a login wins over a key, as a run does); with none, their key goes in the environment instead.
 			let restored = null as Awaited<ReturnType<typeof restoreHarnessCredentials>> | null;

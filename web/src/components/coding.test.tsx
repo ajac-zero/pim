@@ -3368,4 +3368,35 @@ describe("live coding activity", () => {
     expect(screen.getByText(/command=vitest run/)).toBeTruthy();
     expect(screen.getByText(/Last activity:/)).toBeTruthy();
   });
+
+  it("shows a personal Outpost's visible projects folder when selected as destination", async () => {
+    const { api } = fakeApi();
+    const withDestinations = {
+      ...api,
+      destinations: vi.fn(async () => ({
+        pools: [],
+        outposts: [
+          {
+            computerId: "pc1",
+            name: "Studio Mac",
+            online: true,
+            availability: "online",
+            platform: "darwin",
+            codingProjectsDir: "/Users/ada/Developer/Pim",
+            supportsCoding: true,
+            blockedReason: null,
+            poolId: "outpost-ada-pc1",
+          },
+        ],
+      })),
+    };
+    renderWith(withDestinations, CodingPage);
+    const select = await screen.findByRole("combobox", {
+      name: /Runs on/i,
+    });
+    fireEvent.change(select, { target: { value: "outpost-ada-pc1" } });
+    expect(
+      await screen.findByText(/Projects folder: \/Users\/ada\/Developer\/Pim/),
+    ).toBeTruthy();
+  });
 });

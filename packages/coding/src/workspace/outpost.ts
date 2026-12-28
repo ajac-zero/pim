@@ -1,15 +1,19 @@
-// Coding workspaces on a paired Outpost: a session directory on the person's own Linux or native macOS machine, reached over the Relay
-// connection (`coding_ws_*` calls and streamed exec frames; the engine in services/computer/pim-computer.ts is the device side). Per-session HOME and
-// TMPDIR are hygiene, not security isolation: every session runs as the machine's user, who owns the machine. That is the honest
-// trusted-owner model, and the UI says so. Files move in 256 KiB chunks (base64), so a file over the bus's 1 MiB message limit still fits;
-// exec output streams with pause-based backpressure, stdin frames go up as they are written, and abort kills the command's process group
-// on the device. A workspace refuses to be made or run where the device cannot supervise it safely (see the device engine), and quiesce
-// fails closed there: Forge then keeps the workspace instead of deleting unproven work.
+// Coding workspaces on a paired Outpost: visible per-thread Git worktrees under the person's configured
+// projects folder (default ~/Developer/Pim), separated from Pim app state and harness auth under ~/.pim/coding-workspaces,
+// reached over the Relay connection (`coding_ws_*` calls and streamed exec frames; the engine in services/computer/pim-computer.ts
+// is the device side). Commands retain the person's real HOME, toolchain PATH, and Git settings (only harnesses that lack
+// vendor config-dir overrides, such as Antigravity, use a narrow isolated-HOME exception). Neither a normal folder nor an
+// alternate HOME is security isolation: every session runs as the machine's user, who owns the machine. That is the honest
+// trusted-owner model, and the UI says so. Files move in 256 KiB chunks (base64), so a file over the bus's 1 MiB message limit
+// still fits; exec output streams with pause-based backpressure, stdin frames go up as they are written, and abort kills the
+// command's process group on the device. A workspace refuses to be made or run where the device cannot supervise it safely
+// (see the device engine), and quiesce fails closed there: Forge then keeps the workspace instead of deleting unproven work.
 import { createHash } from "node:crypto";
 import {
 	type ExecEvent,
 	type ExecOptions,
 	type FileStat,
+	type VerifiedSiblingWorktrees,
 	type Workspace,
 	WorkspaceBusyError,
 	WorkspaceFileError,
@@ -96,7 +100,7 @@ const errorCode = (error: unknown): string | undefined => {
 	if (typeof e.remote?.code === "string") return e.remote.code;
 	if (typeof e.code === "string") return e.code;
 	const message = typeof e.message === "string" ? e.message : "";
-	const known = /^(ENOENT|ENOTDIR|EISDIR|EACCES|EPERM|EINVAL|ENOSYS|EPAUSED|EAGAIN|ESTALE|ECANCELED|session_busy|session_frozen|session_not_frozen|session_instance_mismatch|session_freeze_mismatch|quiesce_unverifiable)\b/.exec(message);
+	const known = /^(ENOENT|ENOTDIR|EISDIR|EACCES|EPERM|EINVAL|ENOSYS|EPAUSED|EAGAIN|ESTALE|ECANCELED|ownership_mismatch|metadata_invalid|session_busy|session_frozen|session_not_frozen|session_instance_mismatch|session_freeze_mismatch|quiesce_unverifiable)\b/.exec(message);
 	return known?.[1];
 };
 
@@ -118,7 +122,8 @@ function failure(error: unknown, path: string): Error {
 			return new WorkspaceFileError(message);
 		case "EACCES":
 		case "EPERM":
-			return /outside|escapes|not owned/i.test(message) ? new WorkspacePathError(path) : new WorkspaceFileError(message);
+		case "ownership_mismatch":
+			return code === "ownership_mismatch" || /outside|escapes|not owned|symlink/i.test(message) ? new WorkspacePathError(path) : new WorkspaceFileError(message);
 		case "ENOSPC":
 		case "EDQUOT":
 			return new WorkspaceLimitError(message);
@@ -149,6 +154,8 @@ function devicePath(p: string): string {
 
 class OutpostWorkspace implements Workspace {
 	readonly root = WORKSPACE_ROOT;
+	readonly preserveUserHome = true;
+	readonly gitHelperCommand = 'node "$PIM_GIT_HELPER"';
 
 	constructor(
 		private readonly transport: OutpostTransport,
@@ -294,6 +301,15 @@ class OutpostWorkspace implements Workspace {
 		if (rel === "") throw new WorkspaceFileError("The workspace root itself cannot be removed");
 		await this.call("coding_ws_remove", { path: rel });
 	}
+
+	async verifiedSiblingWorktrees(): Promise<VerifiedSiblingWorktrees | null> {
+		try {
+			return await this.call<VerifiedSiblingWorktrees | null>("coding_ws_verified_siblings", {});
+		} catch (error) {
+			if (error instanceof WorkspaceUnsupportedError) return null;
+			throw error;
+		}
+	}
 }
 
 /** The provider for a paired Outpost: one session directory per coding session on the device, made only where the device can supervise it. */
@@ -320,7 +336,13 @@ export class OutpostWorkspaceProvider implements WorkspaceProvider {
 
 	async create(spec: WorkspaceSpec): Promise<WorkspaceRef> {
 		const sessionId = deviceSession(spec.sessionId);
-		await this.call("coding_ws_create", { sessionId });
+		const hasRepo = Boolean(spec.repo?.url);
+		const ephemeral = !hasRepo && (spec.sessionId.startsWith("login-") || spec.sessionId.startsWith("quota-"));
+		await this.call("coding_ws_create", {
+			sessionId,
+			...(hasRepo ? { repo: { url: spec.repo.url, ref: spec.repo.ref, branch: spec.repo.branch } } : {}),
+			...(ephemeral ? { ephemeral: true } : {}),
+		});
 		return this.#ref(spec.sessionId);
 	}
 

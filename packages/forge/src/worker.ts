@@ -100,11 +100,21 @@ export class ForgeWorker {
 	readonly holder: string;
 	private readonly provisioner: Provisioner | null;
 	private readonly clock: () => number;
+	private readonly refreshInFlight = new Map<string, Promise<void>>();
 
 	constructor(private readonly d: WorkerDeps) {
 		this.holder = d.holder ?? `worker-${randomUUID()}`;
 		this.clock = d.clock ?? Date.now;
-		this.provisioner = d.compute ? new Provisioner(d.store, (t) => d.computeForThread?.(t) ?? this.threadCompute(t), this.clock, undefined, (t) => ({ ...(d.computeSpec?.(t) ?? {}), ...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}) })) : null;
+		this.provisioner = d.compute
+			? new Provisioner(d.store, (t) => d.computeForThread?.(t) ?? this.threadCompute(t), this.clock, undefined, (t) => {
+					const base = d.computeSpec?.(t) ?? {};
+					return {
+						...(base.repo ? {} : t.repo ? { repo: { url: t.repo, ref: t.ref ?? "HEAD", branch: t.branch ?? "" } } : {}),
+						...base,
+						...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}),
+					};
+				})
+			: null;
 	}
 
 	/** How long the sandbox of a thread being provisioned may run, as its admission gave it (the session limit, or the month's minutes left); the sandbox host stops it then. */
@@ -1153,15 +1163,40 @@ export class ForgeWorker {
 		return null;
 	}
 
-	/** Gives a live sandbox a fresh host-authorized git grant (before turns, periodically during long turns, and before autopush). Refuses archived or cancelled threads and never prints secrets. */
-	private async refresh(threadId: string): Promise<void> {
+	/**
+	 * Gives a live sandbox a fresh host-authorized git grant (before turns, periodically during long turns, and before autopush).
+	 * Serialized via a per-thread tail-chained promise queue so overlapping mandatory refreshes execute strictly one at a time,
+	 * periodic ticks skip while any refresh is active or queued, and callers can drain the full queue cleanly. Re-checks
+	 * archived/cancelled state before each run and logs failures redacted without blocking subsequent queued callers.
+	 */
+	private async refresh(threadId: string, o: { skipIfInFlight?: boolean } = {}): Promise<void> {
 		if (!this.d.refreshCredentials) return;
-		const t = await this.d.store.get(threadId);
-		if (!t?.workspaceRef || t.state === "archived" || t.archivedAt || t.cancelState !== "none") return;
+		const prev = this.refreshInFlight.get(threadId);
+		if (prev && o.skipIfInFlight) return;
+		// Chain synchronously before any await so concurrent mandatory callers form a strict FIFO queue.
+		const run = (prev ?? Promise.resolve()).then(async () => {
+			try {
+				const t = await this.d.store.get(threadId);
+				if (!t?.workspaceRef || t.state === "archived" || t.archivedAt || t.cancelState !== "none") return;
+				await this.d.refreshCredentials!(t, t.workspaceRef);
+			} catch (error) {
+				console.warn(JSON.stringify({ event: "pim.forge.credential_refresh_failed", thread: threadId, error: redactError(error) }));
+			}
+		});
+		this.refreshInFlight.set(threadId, run);
 		try {
-			await this.d.refreshCredentials(t, t.workspaceRef);
-		} catch (error) {
-			console.warn(JSON.stringify({ event: "pim.forge.credential_refresh_failed", thread: threadId, error: redactError(error) }));
+			await run;
+		} finally {
+			if (this.refreshInFlight.get(threadId) === run) this.refreshInFlight.delete(threadId);
+		}
+	}
+
+	/** Drains every active and queued refresh for `threadId`, looping if new work queues while waiting. */
+	private async drainRefresh(threadId: string): Promise<void> {
+		for (;;) {
+			const pending = this.refreshInFlight.get(threadId);
+			if (!pending) return;
+			await pending.catch(() => {});
 		}
 	}
 
@@ -1273,7 +1308,7 @@ export class ForgeWorker {
 		const credRefresh =
 			this.d.refreshCredentials && refreshMs > 0
 				? setInterval(() => {
-						if (!abort.signal.aborted) void this.refresh(threadId);
+						if (!abort.signal.aborted) void this.refresh(threadId, { skipIfInFlight: true });
 					}, refreshMs)
 				: null;
 		let result: TurnResult;
@@ -1288,6 +1323,7 @@ export class ForgeWorker {
 			clearInterval(watch);
 			if (credRefresh) clearInterval(credRefresh);
 			this.turns.delete(threadId);
+			await this.drainRefresh(threadId);
 		}
 		if (result.outcome === "busy") {
 			await store.fenced(threadId, epoch, async (q, t) => {

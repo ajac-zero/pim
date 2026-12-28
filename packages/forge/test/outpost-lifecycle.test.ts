@@ -7,7 +7,10 @@ import { CodingWorkspaceEngine, CodingWorkspaceError, Link, type Machine } from 
 import { restoreHarnessCredentials } from "@pim/coding/vault/inject";
 import { WorkspaceFileError, WorkspacePathError } from "@pim/coding/workspace/types";
 import { RoutingComputeProvider, type ComputeProvider } from "../src/compute";
+import { AutosaveError, inspectWorkspaceState } from "../src/checkpoint";
+import { CHECKOUT_READY_FILE, prepareCheckout, unverifiedLinkedWorktrees, verifiedSiblingWorktreeBranches } from "../src/git-checkout";
 import { WorkspaceAgentComputeProvider } from "../src/workspace-agent";
+import type { TurnPort } from "../src/ports";
 import { execFileSync } from "node:child_process";
 import { ada, ScriptedPort, stack, startReq } from "./stack";
 
@@ -20,10 +23,20 @@ const engineTransport = (engine: CodingWorkspaceEngine): OutpostTransport => ({
 			const token = typeof args.quiesceToken === "string" ? args.quiesceToken : undefined;
 			const instanceId = typeof args.instanceId === "string" ? args.instanceId : undefined;
 			switch (op) {
-				case "coding_ws_create":
-					return engine.create(sessionId);
+				case "coding_ws_create": {
+					const repo =
+						args.repo && typeof args.repo === "object" && !Array.isArray(args.repo)
+							? (args.repo as { url?: string; ref?: string; branch?: string })
+							: undefined;
+					return engine.create(sessionId, {
+						...(repo ? { repo } : {}),
+						...(args.ephemeral === true ? { ephemeral: true } : {}),
+					});
+				}
 				case "coding_ws_list_sessions":
 					return engine.listSessions();
+				case "coding_ws_verified_siblings":
+					return engine.verifiedSiblingWorktrees(sessionId, token);
 				case "coding_ws_stat":
 					return engine.stat(sessionId, rel, token);
 				case "coding_ws_list":
@@ -94,7 +107,7 @@ describe("an executed Outpost thread's retained workspace", () => {
 			turns: { "claude-code": port },
 			// The assembly's checkout step, against the routed compute: clone into the workspace's repo directory through the device.
 			prepareWorkspace: async (_thread, handle) => {
-				const r = await routing.exec(handle, ["git", "clone", "-q", bareRepo, "repo"], { cwd: "/workspace", timeoutMs: 60_000 });
+				const r = await routing.exec(handle, ["git", "clone", "-q", bareRepo, "/workspace/repo"], { cwd: "/workspace", timeoutMs: 60_000 });
 				if (r.code !== 0) throw new Error(`clone failed: ${r.stderr.slice(-300)}`);
 			},
 			compute: routing,
@@ -269,7 +282,7 @@ describe("an executed Outpost thread's retained workspace", () => {
 					await routing.exec(handle, ["true"], { cwd: "/workspace", timeoutMs: 60_000 });
 					throw new Error("clone failed (simulated)");
 				}
-				const r = await routing.exec(handle, ["git", "clone", "-q", bareRepo, "repo"], { cwd: "/workspace", timeoutMs: 60_000 });
+				const r = await routing.exec(handle, ["git", "clone", "-q", bareRepo, "/workspace/repo"], { cwd: "/workspace", timeoutMs: 60_000 });
 				if (r.code !== 0) throw new Error(`clone failed: ${r.stderr.slice(-300)}`);
 			},
 			compute: routing,
@@ -289,7 +302,7 @@ describe("an executed Outpost thread's retained workspace", () => {
 		expect(failed.workspaceRef?.provider).toBe("outpost:ada:pc1");
 		expect(prepares).toBe(1);
 		const sessionId = failed.workspaceRef!.id;
-		await expect(engine.stat(sessionId, "repo")).rejects.toThrow();
+		await expect(engine.stat(sessionId, "repo/.git")).rejects.toThrow();
 		// The person's retry: preparation runs again here, before the turn, because the retained workspace has no checkout.
 		await f.steer(ada, threadId, "try again", "oop-retained-retry-1");
 		await w.step(threadId);
@@ -321,7 +334,7 @@ describe("an executed Outpost thread's retained workspace", () => {
 				prepares += 1;
 				if (prepares === 1) {
 					// A command ran and a partial `.git` was left, so the workspace is retained with neither HEAD nor a ready marker.
-					await routing.exec(handle, ["sh", "-c", "mkdir -p repo/.git"], { cwd: "/workspace", timeoutMs: 60_000 });
+					await routing.exec(handle, ["sh", "-c", "mkdir -p .git"], { cwd: "/workspace/repo", timeoutMs: 60_000 });
 					throw new Error("clone failed (simulated)");
 				}
 				// What the canonical preparation proves here: `.git` present, no valid HEAD, no ready marker — an incomplete checkout it must refuse, not a repository to run in.
@@ -403,7 +416,7 @@ describe("an executed Outpost thread's retained workspace", () => {
 				const outside = path.join(dir, "outside");
 				await fs.mkdir(outside);
 				await fs.writeFile(path.join(outside, "auth.json"), "secret");
-				await fs.symlink(outside, path.join(dir, "thread-auth", "work", ".config", "muse"));
+				await fs.symlink(outside, path.join(dir, "thread-auth", "auth", ".config", "muse"));
 				await expect(restoreHarnessCredentials(vault, owns, target, "muse")).rejects.toBeInstanceOf(WorkspacePathError);
 				expect(await fs.readFile(path.join(outside, "auth.json"), "utf8")).toBe("secret");
 			} finally {
@@ -411,6 +424,163 @@ describe("an executed Outpost thread's retained workspace", () => {
 			}
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("runs concurrent threads as independent Git worktrees from one Pim bare mirror in a visible project root, passes checkpoint inspection/autosave, preserves ~/.gitconfig, and discards safely", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pim-outpost-wt-"));
+		const homeDir = path.join(root, "home");
+		const stateDir = path.join(root, "state");
+		const projectsRoot = path.join(homeDir, "Developer", "Pim");
+		await fs.mkdir(homeDir, { recursive: true });
+		const brokerUrl = "https://pim.example.test/api/coding/git/acme/app.git";
+		const userGitConfig = `[user]\n\tname = Ada Real\n\temail = ada.real@example.test\n[url "${bareRepo}"]\n\tinsteadOf = ${brokerUrl}\n`;
+		const userGitConfigPath = path.join(homeDir, ".gitconfig");
+		await fs.writeFile(userGitConfigPath, userGitConfig, "utf8");
+
+		const wtEngine = new CodingWorkspaceEngine({ homeDir, stateDir, projectsRoot });
+		const wtRouting = new RoutingComputeProvider([], (providerId) => {
+			if (!providerId.startsWith("outpost:")) return null;
+			return new WorkspaceAgentComputeProvider(new OutpostWorkspaceProvider({ transport: engineTransport(wtEngine), id: providerId }));
+		});
+		try {
+			const f = s.forgeWith({ compute: wtRouting, repoDir: undefined });
+			const a = await f.start(ada, startReq("wt-thread-a", { harness: "claude-code", pool: "outpost-ada-pc" }));
+			const b = await f.start(ada, startReq("wt-thread-b", { harness: "claude-code", pool: "outpost-ada-pc" }));
+			const labels = new Map([
+				[a.threadId, "a"],
+				[b.threadId, "b"],
+			]);
+			// Dispatch by threadId rather than FIFO order because a and b step concurrently via Promise.all.
+			const port: TurnPort = {
+				run: async (turn) => {
+					const tag = labels.get(turn.threadId);
+					if (!tag) throw new Error(`unexpected threadId: ${turn.threadId}`);
+					const r = await wtRouting.exec(
+						turn.workspace!,
+						["sh", "-c", `printf 'from-${tag}\\n' > ${tag}.txt && git add ${tag}.txt && git commit -qm 'commit ${tag}' && printf 'dirty-${tag}' > scratch-${tag}.txt`],
+						{ cwd: "/workspace/repo" },
+					);
+					if (r.code !== 0) throw new Error(`turn ${tag.toUpperCase()} failed: ${r.stderr}`);
+					return { outcome: "completed", text: `thread ${tag.toUpperCase()} done` };
+				},
+			};
+			const w = s.worker({
+				repoDir: undefined,
+				turns: { "claude-code": port },
+				prepareWorkspace: async (thread, handle) => {
+					await prepareCheckout({ compute: wtRouting, credentials: s.credentials, publicUrl: "https://pim.example.test" }, thread, handle);
+				},
+				compute: wtRouting,
+				computeForThread: (t) => wtRouting.resolve(`outpost:${t.ownerId}:${String(t.placement!.computerId)}`)!,
+				computeForHandle: (h) => wtRouting.resolve(h.provider),
+			});
+
+			await Promise.all([w.step(a.threadId), w.step(b.threadId)]);
+
+			const rowA = (await s.store.get(a.threadId))!;
+			const rowB = (await s.store.get(b.threadId))!;
+			expect(rowA.state, rowA.stateDetail ?? "").toBe("idle");
+			expect(rowB.state, rowB.stateDetail ?? "").toBe("idle");
+			expect(rowA.branch).toBeTruthy();
+			expect(rowB.branch).toBeTruthy();
+			expect(rowA.branch).not.toBe(rowB.branch);
+			expect(await autosaves(a.threadId)).toBeGreaterThan(0);
+			expect(await autosaves(b.threadId)).toBeGreaterThan(0);
+
+			const sessions = await wtEngine.listSessions();
+			const infoA = sessions.find((x) => x.sessionId === rowA.workspaceRef!.id)!;
+			const infoB = sessions.find((x) => x.sessionId === rowB.workspaceRef!.id)!;
+			const projectsReal = await fs.realpath(projectsRoot);
+			expect(infoA.sourcePath?.startsWith(`${projectsReal}${path.sep}`)).toBe(true);
+			expect(infoB.sourcePath?.startsWith(`${projectsReal}${path.sep}`)).toBe(true);
+			expect(infoA.sourcePath).not.toBe(infoB.sourcePath);
+			expect(infoA.sourceOwnership).toBe("pim_owned_worktree");
+			expect(infoB.sourceOwnership).toBe("pim_owned_worktree");
+
+			// Both checkouts are linked worktrees (`.git` is a regular file) sharing one Pim-owned bare mirror.
+			const dotGitA = path.join(infoA.sourcePath!, ".git");
+			const dotGitB = path.join(infoB.sourcePath!, ".git");
+			expect((await fs.lstat(dotGitA)).isFile()).toBe(true);
+			expect((await fs.lstat(dotGitB)).isFile()).toBe(true);
+			const gitdirA = /^gitdir:\s*(.+)$/m.exec(await fs.readFile(dotGitA, "utf8"))?.[1]?.trim()!;
+			const gitdirB = /^gitdir:\s*(.+)$/m.exec(await fs.readFile(dotGitB, "utf8"))?.[1]?.trim()!;
+			expect(path.dirname(path.dirname(gitdirA))).toBe(path.dirname(path.dirname(gitdirB)));
+			const sharedMirror = path.dirname(path.dirname(gitdirA));
+			expect(sharedMirror.startsWith(path.join(await fs.realpath(stateDir), "mirrors") + path.sep)).toBe(true);
+
+			// Ready markers were written safely through `/workspace/.pim-gitdir`.
+			expect(JSON.parse(await fs.readFile(path.join(gitdirA, CHECKOUT_READY_FILE), "utf8")).completed).toBe(true);
+			expect(JSON.parse(await fs.readFile(path.join(gitdirB, CHECKOUT_READY_FILE), "utf8")).completed).toBe(true);
+
+			// User's ~/.gitconfig was preserved untouched and user's real git identity authored both turn commits.
+			expect(await fs.readFile(userGitConfigPath, "utf8")).toBe(userGitConfig);
+			expect(execFileSync("git", ["-C", infoA.sourcePath!, "log", "--grep=commit a", "-1", "--format=%an <%ae>"], { encoding: "utf8" }).trim()).toBe("Ada Real <ada.real@example.test>");
+			expect(execFileSync("git", ["-C", infoB.sourcePath!, "log", "--grep=commit b", "-1", "--format=%an <%ae>"], { encoding: "utf8" }).trim()).toBe("Ada Real <ada.real@example.test>");
+			expect(execFileSync("git", ["-C", infoA.sourcePath!, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim()).toBe(rowA.branch);
+			expect(execFileSync("git", ["-C", infoB.sourcePath!, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim()).toBe(rowB.branch);
+
+			// Checkpoint inspection succeeds on both linked worktrees (including new uncommitted local files) without treating sibling branches as unbacked side branches.
+			await fs.writeFile(path.join(infoA.sourcePath!, "local-a.txt"), "local-dirty-a");
+			await fs.writeFile(path.join(infoB.sourcePath!, "local-b.txt"), "local-dirty-b");
+			const inspectA = await inspectWorkspaceState({ db: s.pool, compute: wtRouting }, rowA.workspaceRef!, rowA);
+			const inspectB = await inspectWorkspaceState({ db: s.pool, compute: wtRouting }, rowB.workspaceRef!, rowB);
+			expect(inspectA.kind).toBe("git");
+			expect(inspectB.kind).toBe("git");
+			if (inspectA.kind !== "git" || inspectB.kind !== "git") throw new Error("expected git inspections");
+			expect(inspectA.gitDir).toBe("/workspace/.pim-gitdir");
+			expect(inspectB.gitDir).toBe("/workspace/.pim-gitdir");
+			expect(inspectA.branch).toBe(rowA.branch);
+			expect(inspectB.branch).toBe(rowB.branch);
+			expect(inspectA.safeUntracked).toContain("local-a.txt");
+			expect(inspectB.safeUntracked).toContain("local-b.txt");
+			expect(inspectA.unbackedLocalRefs).toEqual([]);
+			expect(inspectB.unbackedLocalRefs).toEqual([]);
+
+			// Verified sibling check excludes ONLY legitimate Pim-owned sibling sessions; when verified is null (any arbitrary bare-primary repo), nothing is excluded.
+			const porcelainBoth = execFileSync("git", ["-C", infoB.sourcePath!, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+			const verifiedForB = await wtEngine.verifiedSiblingWorktrees(rowB.workspaceRef!.id);
+			expect(verifiedForB?.siblings.map((x) => x.sourcePath)).toEqual([infoA.sourcePath]);
+			expect([...verifiedSiblingWorktreeBranches(porcelainBoth, verifiedForB)]).toEqual([rowA.branch]);
+			expect(unverifiedLinkedWorktrees(porcelainBoth, verifiedForB)).toEqual([]);
+			expect([...verifiedSiblingWorktreeBranches(porcelainBoth, null)]).toEqual([]);
+			expect(unverifiedLinkedWorktrees(porcelainBoth, null).length).toBeGreaterThan(0);
+
+			// User-created external worktree on the shared mirror with unique commits MUST fail closed (`linked_worktrees_present`) and NEVER have its branch excluded!
+			const userExternalWt = path.join(root, "user-external-wt");
+			execFileSync("git", ["-C", sharedMirror, "worktree", "add", "-q", "-B", "user-external-branch", userExternalWt, "refs/remotes/origin/main"], { encoding: "utf8" });
+			await fs.writeFile(path.join(userExternalWt, "unique-user-work.txt"), "do-not-drop\n");
+			execFileSync("git", ["-C", userExternalWt, "-c", "user.name=Ada", "-c", "user.email=ada@example.test", "add", "unique-user-work.txt"], { encoding: "utf8" });
+			execFileSync("git", ["-C", userExternalWt, "-c", "user.name=Ada", "-c", "user.email=ada@example.test", "commit", "-qm", "unique user commit"], { encoding: "utf8" });
+
+			const verifiedWithExternal = await wtEngine.verifiedSiblingWorktrees(rowB.workspaceRef!.id);
+			expect(verifiedWithExternal?.siblings.map((x) => x.sourcePath)).toEqual([infoA.sourcePath]);
+			const porcelainWithExternal = execFileSync("git", ["-C", infoB.sourcePath!, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+			expect(verifiedSiblingWorktreeBranches(porcelainWithExternal, verifiedWithExternal).has("user-external-branch")).toBe(false);
+			expect(verifiedSiblingWorktreeBranches(porcelainWithExternal, verifiedWithExternal).has(rowA.branch!)).toBe(true);
+			expect(unverifiedLinkedWorktrees(porcelainWithExternal, verifiedWithExternal).map((e) => e.branch)).toEqual(["user-external-branch"]);
+			await expect(inspectWorkspaceState({ db: s.pool, compute: wtRouting }, rowB.workspaceRef!, rowB)).rejects.toSatisfy(
+				(err: unknown) => err instanceof AutosaveError && err.reason === "linked_worktrees_present",
+			);
+
+			// Removing the user-created external worktree (and its branch) restores clean inspection on B, while still leaving A untouched.
+			execFileSync("git", ["-C", sharedMirror, "worktree", "remove", "--force", userExternalWt], { encoding: "utf8" });
+			execFileSync("git", ["-C", sharedMirror, "branch", "-D", "user-external-branch"], { encoding: "utf8" });
+
+			// Archive retains A's worktree; discard removes ONLY A's worktree + state while B and the shared mirror stay intact.
+			await f.archive(ada, a.threadId);
+			expect(await fs.readFile(path.join(infoA.sourcePath!, "a.txt"), "utf8")).toBe("from-a\n");
+			await f.archive(ada, a.threadId, { discardUnsaved: true });
+			await expect(fs.stat(infoA.sourcePath!)).rejects.toThrow();
+			expect(await fs.readFile(path.join(infoB.sourcePath!, "b.txt"), "utf8")).toBe("from-b\n");
+			expect(await fs.readFile(path.join(infoB.sourcePath!, "local-b.txt"), "utf8")).toBe("local-dirty-b");
+			const inspectBAfter = await inspectWorkspaceState({ db: s.pool, compute: wtRouting }, rowB.workspaceRef!, rowB);
+			expect(inspectBAfter.kind).toBe("git");
+			if (inspectBAfter.kind !== "git") throw new Error("expected git inspection for B");
+			expect(inspectBAfter.branch).toBe(rowB.branch);
+		} finally {
+			wtEngine.close();
+			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 });

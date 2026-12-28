@@ -306,6 +306,7 @@ export type CodingDestinationOutpost = {
   platform: string;
   supportsCoding: boolean;
   blockedReason: string | null;
+  codingProjectsDir?: string | null;
   poolId: string | null;
 };
 

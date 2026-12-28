@@ -15,8 +15,8 @@ import { NO_ENVIRONMENT, type CodingEnvironment } from "@pim/coding/environment-
 import { thinkingLevelOf } from "./profile";
 import { rootOperation } from "./worker";
 
-// The helper sits beside the checkout (`<root>/.config/pim/git/`), so from the checkout root it is one relative path on every backend, including a native Outpost whose root is a host directory no absolute workspace path names.
-export const piCodingPrompt = (): string => `You are a coding agent working in a sandboxed checkout of the repository. Make the change the task asks for, run its tests, and commit your work on the branch you are on. When the work is ready and the tests pass, push that branch with \`git push origin HEAD:refs/heads/<branch>\` from bash (fast-forward only: never force; never push or merge main or the default branch, the broker refuses it), then, from the checkout root, open the pull request with \`node ../.config/pim/git/helper.mjs pull-request --title "<title>" --body "<what changed and how you checked it>"\`. The coordinating assistant may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.`;
+// On cloud/sandbox backends the helper sits beside the checkout (`<root>/.config/pim/git/`). On a personal Outpost, Pim separates auth/helper state from the visible project folder and exposes the helper path in `$PIM_GIT_HELPER`.
+export const piCodingPrompt = (helperCommand = "node ../.config/pim/git/helper.mjs"): string => `You are a coding agent working in a checkout of the repository. Make the change the task asks for, run its tests, and commit your work on the branch you are on. When the work is ready and the tests pass, push that branch with \`git push origin HEAD:refs/heads/<branch>\` from bash (fast-forward only: never force; never push or merge main or the default branch, the broker refuses it), then, from the checkout root, open the pull request with \`${helperCommand} pull-request --title "<title>" --body "<what changed and how you checked it>"\`. The coordinating assistant may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.`;
 export const PI_CODING_PROMPT = piCodingPrompt();
 
 /** The tool journal on `forge_tool_journal`: durable by the time `put` returns, since a command starts right after. */
@@ -106,7 +106,8 @@ export class PiTurnPort implements TurnPort {
 		const exact = turn.workspace ? resolveComputeForHandle(this.d.compute, turn.workspace) : null;
 		if (!turn.workspace || !exact?.workspace) return { outcome: "failed", detail: "The thread has no workspace" };
 		const handle = turn.workspace;
-		const prompt = piCodingPrompt();
+		const initialWorkspace = await exact.workspace(handle).catch(() => null);
+		const prompt = piCodingPrompt(initialWorkspace?.gitHelperCommand);
 		const storage = await PgPiStorage.open(store, turn.threadId, turn.epoch);
 		const registry = createRegistry();
 		registry.install(

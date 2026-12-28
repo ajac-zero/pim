@@ -481,11 +481,20 @@ function DestinationField({
         )}
       </Field>
       {chosen && (
-        <p className="text-[13px] text-muted-foreground">
-          {chosen.supportsCoding
-            ? t("codingOutpostTrustedHint", { name: chosen.name })
-            : (chosen.blockedReason ?? "")}
-        </p>
+        <div className="space-y-1 text-[13px] text-muted-foreground">
+          <p>
+            {chosen.supportsCoding
+              ? t("codingOutpostTrustedHint", { name: chosen.name })
+              : (chosen.blockedReason ?? "")}
+          </p>
+          {chosen.supportsCoding && chosen.codingProjectsDir && (
+            <p className="font-mono text-xs">
+              {t("codingOutpostProjectsFolder", {
+                folder: chosen.codingProjectsDir,
+              })}
+            </p>
+          )}
+        </div>
       )}
     </>
   );

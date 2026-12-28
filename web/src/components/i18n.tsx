@@ -2030,7 +2030,13 @@ const translations = {
     codingDestinationAutomatic: "Automatic (first available)",
     codingOutpostReady: "ready",
     codingOutpostTrustedHint:
-      "On {name} the thread runs as your user, in a folder of its own. That folder keeps sessions apart; it is not isolation from your account.",
+      "On {name} the thread runs as your user, using your real HOME and installed tools. A worktree folder keeps threads apart; it is not isolation from your account.",
+    codingOutpostProjectsFolder: "Projects folder: {folder}",
+    computerCodingRootLabel: "Coding projects folder",
+    computerCodingRootHint:
+      "New coding threads create per-thread Git worktrees here (default ~/Developer/Pim). Changing this applies only to new threads; existing sessions stay where they are.",
+    computerCodingRootSaved: "Coding projects folder updated for new threads.",
+    computerCodingRootSave: "Save folder",
     codingTask: "Task",
     codingTaskPlaceholder: "Fix the flaky date test",
     codingTaskMissing: "Say what the thread should do.",
@@ -4318,7 +4324,14 @@ const translations = {
     codingDestinationAutomatic: "Automático (la primera disponible)",
     codingOutpostReady: "listo",
     codingOutpostTrustedHint:
-      "En {name} el hilo se ejecuta como tu usuario, en su propia carpeta. Esa carpeta separa las sesiones; no es aislamiento de tu cuenta.",
+      "En {name} el hilo se ejecuta como tu usuario, usando tu HOME real y tus herramientas instaladas. Una carpeta de worktree separa los hilos; no es aislamiento de tu cuenta.",
+    codingOutpostProjectsFolder: "Carpeta de proyectos: {folder}",
+    computerCodingRootLabel: "Carpeta de proyectos de código",
+    computerCodingRootHint:
+      "Los nuevos hilos de código crean worktrees de Git aquí (por defecto ~/Developer/Pim). Cambiarla solo aplica a nuevos hilos; las sesiones existentes se quedan donde están.",
+    computerCodingRootSaved:
+      "Carpeta de proyectos de código actualizada para nuevos hilos.",
+    computerCodingRootSave: "Guardar carpeta",
     codingTask: "Tarea",
     codingTaskPlaceholder: "Arregla la prueba de fechas inestable",
     codingTaskMissing: "Di qué debe hacer el hilo.",

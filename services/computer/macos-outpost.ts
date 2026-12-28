@@ -72,6 +72,7 @@ export type OneShotBootstrapPayload = {
 	readonly origin?: string;
 	readonly token?: string;
 	readonly grantedRoots?: string[];
+	readonly codingProjectsDir?: string;
 	readonly helperBin?: string;
 };
 
@@ -129,6 +130,7 @@ export async function readOneShotCredentialFromStream(
 						...(typeof parsed.origin === "string" ? { origin: parsed.origin } : {}),
 						...(typeof parsed.token === "string" ? { token: parsed.token } : {}),
 						...(roots ? { grantedRoots: roots } : {}),
+						...(typeof parsed.codingProjectsDir === "string" && parsed.codingProjectsDir.trim() ? { codingProjectsDir: parsed.codingProjectsDir.trim() } : {}),
 						...(typeof parsed.helperBin === "string" ? { helperBin: parsed.helperBin } : {}),
 					});
 				} catch {

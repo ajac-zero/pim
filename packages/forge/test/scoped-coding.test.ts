@@ -462,7 +462,9 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 				async () => {
 					const pin = await s.pool.query("select count(*) c from pim_forge.forge_workspace_pins where thread_id = $1", [threadId]);
 					if (Number(pin.rows[0].c) < 1) return false;
-					const waiting = await s.pool.query("select count(*) c from pg_locks where locktype = 'advisory' and not granted");
+					const waiting = await s.pool.query(
+						"select count(*) c from pg_locks where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())",
+					);
 					return Number(waiting.rows[0].c) >= 1;
 				},
 				"runCheck blocked on pool advisory lock after workspace pin",

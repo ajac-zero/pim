@@ -76,7 +76,7 @@ enum Msg {
     Forget(String),
     Snapshot { topic: String, ask: u64, reason: SnapshotReason, result: Box<Result<Loaded, Error>> },
     SidebarOlder(SidebarPage),
-    Older { chat: String, result: Box<Result<ChatPage, Error>> },
+    Older { chat: String, before: String, result: Box<Result<ChatPage, Error>> },
     Socket(Box<Result<Ws, Error>>),
 }
 
@@ -171,6 +171,8 @@ struct Inner {
     sidebar: SidebarState,
     sidebar_loaded: bool,
     chat: Option<ChatView>,
+    /// The chats with a page of older messages on its way: one at a time each.
+    paging: HashSet<String>,
     cache: ChatCache,
     deleted: HashSet<String>,
     done: bool,
@@ -202,6 +204,7 @@ impl Inner {
             sidebar: SidebarState::default(),
             sidebar_loaded: false,
             chat: None,
+            paging: HashSet::new(),
             cache: ChatCache::new(CHAT_CACHE_SIZE),
             deleted: HashSet::new(),
             done: false,
@@ -381,17 +384,7 @@ impl Inner {
                     self.emit(Event::Sidebar(Arc::new(self.sidebar.clone())));
                 }
             }
-            Msg::Older { chat, result } => match *result {
-                Ok(page) => {
-                    if let Some(view) = self.chat.as_mut().filter(|c| c.id == chat) {
-                        view.prepend(&page);
-                        self.cache.put(&chat, view.to_cache());
-                        let view = Arc::new(view.clone());
-                        self.emit(Event::Chat(view));
-                    }
-                }
-                Err(e) => self.failed(e),
-            },
+            Msg::Older { chat, before, result } => self.older_arrived(&chat, &before, *result),
             Msg::Socket(result) => match *result {
                 Ok(mut socket) => {
                     set_read_timeout(&mut socket, Some(POLL));
@@ -428,13 +421,40 @@ impl Inner {
     }
 
     fn load_earlier(&mut self) {
-        let Some(view) = self.chat.as_ref() else { return };
+        let Some(view) = self.chat.as_mut() else { return };
         let Some(before) = view.next_before.clone() else { return };
+        if !self.paging.insert(view.id.clone()) {
+            return;
+        }
+        view.earlier = Earlier::Loading;
         let (client, tx, chat) = (self.client.clone(), self.tx.clone(), view.id.clone());
+        let view = Arc::new(view.clone());
+        self.emit(Event::Chat(view));
         std::thread::spawn(move || {
             let result = client.chat_page(&chat, CHAT_PAGE, Some(&before));
-            let _ = tx.send(Msg::Older { chat, result: Box::new(result) });
+            let _ = tx.send(Msg::Older { chat, before, result: Box::new(result) });
         });
+    }
+
+    fn older_arrived(&mut self, chat: &str, before: &str, result: Result<ChatPage, Error>) {
+        self.paging.remove(chat);
+        let result = match result {
+            Err(e) if e.is_unauthorized() => return self.failed(e),
+            result => result,
+        };
+        // An answer for a chat no longer open is dropped, and so is one for a place the view has since moved from.
+        let Some(view) = self.chat.as_mut().filter(|c| c.id == chat && c.earlier == Earlier::Loading) else { return };
+        if view.next_before.as_deref() != Some(before) {
+            view.earlier = Earlier::Idle;
+        } else {
+            match result {
+                Ok(page) => view.prepend(&page),
+                Err(_) => view.earlier = Earlier::Failed,
+            }
+        }
+        self.cache.put(chat, view.to_cache());
+        let view = Arc::new(view.clone());
+        self.emit(Event::Chat(view));
     }
 
     fn perform(&mut self, outputs: Vec<Output>) {
@@ -565,7 +585,11 @@ impl Inner {
                 // Another chat was opened while this one loaded: it is not on screen.
                 if self.chat.as_ref().is_some_and(|c| c.id == id) {
                     let busy = self.sidebar.session(id).is_some_and(|s| s.busy);
-                    self.install_chat(ChatView::from_page(id, &page, busy));
+                    let mut view = ChatView::from_page(id, &page, busy);
+                    if let Some(held) = &self.chat {
+                        view.keep_older(held);
+                    }
+                    self.install_chat(view);
                 }
                 SnapshotResult::Loaded { live_cursor: page.live_cursor }
             }
@@ -577,7 +601,11 @@ impl Inner {
         self.perform(out);
     }
 
-    fn install_chat(&mut self, view: ChatView) {
+    fn install_chat(&mut self, mut view: ChatView) {
+        // Left and opened again while a page was still on its way.
+        if self.paging.contains(&view.id) {
+            view.earlier = Earlier::Loading;
+        }
         self.cache.put(&view.id, view.to_cache());
         self.chat = Some(view.clone());
         self.emit(Event::Chat(Arc::new(view)));

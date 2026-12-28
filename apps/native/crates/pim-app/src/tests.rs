@@ -2,7 +2,7 @@
 //! The whole Native Pim v2 app, driven like a person would: Rune's headless runtime runs the real view, key handling
 //! and frame loop, and a fake Pim answers the requests it makes. Nothing here opens a window or a network connection.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use pim_client::api::{HttpRequest, HttpResponse, Transport};
@@ -23,6 +23,7 @@ mod codemode;
 mod coding;
 mod context;
 mod followup;
+mod history;
 mod mcp;
 mod notice;
 mod outpost;
@@ -42,15 +43,22 @@ struct Fake {
     overrides: Mutex<Vec<(&'static str, String, u16, Value)>>,
     /// Paths answered with raw bytes (a picture), newest first.
     bytes: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Requests for paths with this prefix wait until it is cleared.
+    held: (Mutex<Option<String>>, Condvar),
 }
 
 impl Fake {
     fn new() -> Arc<Fake> {
-        Arc::new(Fake { log: Mutex::default(), overrides: Mutex::default(), bytes: Mutex::default() })
+        Arc::new(Fake { log: Mutex::default(), overrides: Mutex::default(), bytes: Mutex::default(), held: Default::default() })
     }
 
     fn answer(&self, method: &'static str, prefix: &str, status: u16, body: Value) {
         self.overrides.lock().unwrap().insert(0, (method, prefix.to_string(), status, body));
+    }
+
+    fn hold(&self, prefix: Option<&str>) {
+        *self.held.0.lock().unwrap() = prefix.map(str::to_string);
+        self.held.1.notify_all();
     }
 
     fn answer_bytes(&self, prefix: &str, bytes: Vec<u8>) {
@@ -81,6 +89,7 @@ impl Transport for Fake {
         let is_pim = request.url.starts_with(SERVER);
         let path = request.url.replace(SERVER, "");
         let method = request.method.as_str();
+        drop(self.held.1.wait_while(self.held.0.lock().unwrap(), |held| held.as_ref().is_some_and(|p| path.starts_with(p.as_str()))).unwrap());
         if is_pim && request.header("authorization") != Some(&format!("Bearer {TOKEN}")) {
             return Ok(HttpResponse::json(401, &json!({ "error": "unauthorized" })));
         }

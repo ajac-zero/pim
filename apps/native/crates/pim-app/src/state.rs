@@ -15,7 +15,7 @@ use pim_client::live::{CanvasNotice, LiveStatus, parse_canvas_notice};
 use pim_client::mcp::ConnectedMcp;
 use pim_client::model::*;
 use pim_client::transcript::ui_turn;
-use pim_client::view::{ChatView, SidebarState};
+use pim_client::view::{ChatView, Earlier, SidebarState};
 use pim_client::{Client, Engine, Error, Event};
 use rune::{AppHandle, NativeView, TextEdit, Tx};
 
@@ -36,6 +36,9 @@ use crate::tabs::{PageKind, TabKind, TabStrip};
 use crate::theme::{AccentColor, Appearance, FontChoice, FontSizeChoice, ResolvedTheme, Tokens, Wallpaper};
 use crate::tree::{ActivitySummary, ConversationTree};
 use crate::ui_host::{UiAction, UiHost};
+
+/// Older messages are read once fewer loaded turns than this stand above the first one in view.
+const EARLIER_AHEAD: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -417,8 +420,8 @@ pub struct Pim {
     pub standalone_canvas: bool,
     /// Continuous 0..1 rotation phase for the native loading spinner.
     pub spin_phase: f32,
-    /// Max transcript turns rendered per frame (expands via Show earlier).
-    pub transcript_window: usize,
+    /// Whether the transcript is near the oldest loaded turn, so the page before it is wanted.
+    pub transcript_top: bool,
     /// Max sidebar chat rows rendered per frame (expands via Show more).
     pub sidebar_limit: usize,
     /// A phone or tablet: touch targets, the platform's pickers, and nothing a computer alone can do.
@@ -556,7 +559,7 @@ impl Pim {
             apps_meta: HashMap::new(),
             standalone_canvas: false,
             spin_phase: 0.0,
-            transcript_window: 24,
+            transcript_top: false,
             sidebar_limit: 36,
             mobile: cfg!(mobile),
             drawer_open: false,
@@ -956,12 +959,20 @@ impl Pim {
                     let on_screen = self.active_chat_id() == Some(c.id.as_str());
                     if on_screen || self.chat.as_ref().is_some_and(|held| held.id == c.id) {
                         let tree = self.trees.entry(c.id.clone()).or_insert_with(|| ConversationTree::new(&c.id));
+                        let turns_before = tree.active_path().len();
                         tree.sync_from_chat(&c);
+                        let turns = tree.active_path().len();
+                        let waited = self.chat.as_ref().is_some_and(|held| held.id == c.id && held.earlier != Earlier::Idle);
                         let auto_open =
                             if on_screen && !self.canvas_open() { pim_client::transcript::latest_canvas_open_in_messages(&c.messages) } else { None };
                         let chat_id = c.id.clone();
                         self.chat = Some(c);
                         self.sync_ui_blocks();
+                        // A page with nothing to draw, such as one of tool calls only, moves no row, so the list has
+                        // nothing to report: the one before it is asked for here.
+                        if on_screen && (turns == 0 || (waited && turns == turns_before && self.transcript_top)) {
+                            self.reach_earlier();
+                        }
                         if let Some((msg_id, path)) = auto_open
                             && self.auto_opened_canvas.insert(format!("{chat_id}:{msg_id}"))
                         {
@@ -1228,7 +1239,6 @@ impl Pim {
     pub fn open_chat(&mut self, id: &str) {
         self.drawer_open = false;
         self.standalone_canvas = false;
-        self.transcript_window = 24;
         self.tabs.open_chat(id);
         self.sync_active_tab();
     }
@@ -1683,6 +1693,21 @@ impl Pim {
     pub fn load_earlier(&self) {
         if let Some(conn) = &self.conn {
             conn.engine.load_earlier();
+        }
+    }
+
+    /// Reads the page before the oldest loaded message, unless that is under way or failed last time.
+    fn reach_earlier(&self) {
+        if self.chat.as_ref().is_some_and(|c| c.next_before.is_some() && c.earlier == Earlier::Idle) {
+            self.load_earlier();
+        }
+    }
+
+    /// The transcript reports the first turn in view, as it scrolls and as turns arrive.
+    pub fn transcript_shows_from(&mut self, first: usize) {
+        self.transcript_top = first < EARLIER_AHEAD;
+        if self.transcript_top {
+            self.reach_earlier();
         }
     }
 

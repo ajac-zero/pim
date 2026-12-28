@@ -1,33 +1,27 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { useI18n } from "~/components/i18n";
-import { ApiError, pim } from "~/lib/pim-api";
+import { type TranslationKey, useI18n } from "~/components/i18n";
+import { ApiError, type MessageSearch, pim } from "~/lib/pim-api";
 
 /** Matching is asked for once typing pauses this long. */
 const PAUSE_MS = 250;
 /** While the index catches up, the answer is asked again this often. */
 const CATCH_UP_MS = 5_000;
 
+type Hit = MessageSearch["hits"][number];
+
 /**
- * Chats whose messages match what is searched for, below the chats whose titles
- * do, where this Pim has a message index (`/api/search`). It says when the
- * answer may be missing something: an index that is behind or unreachable, or
- * older chats it does not cover. Where there is no index, it shows nothing.
+ * Chats whose messages match what is searched for, where this Pim has a message
+ * index (`/api/search`), with a note when the answer may be missing something:
+ * an index that is behind or unreachable, or older chats it does not cover.
+ * Null where there is nothing to say, as on a Pim with no index.
  */
-export function MessageMatches({
-  search,
-  listed,
-  activeId,
-  onNavigate,
-}: {
-  search: string;
+export function useMessageMatches(
+  search: string,
   /** Chats already listed by their title or tags: a match of only their title is not repeated. */
-  listed: ReadonlySet<string>;
-  activeId?: string;
-  onNavigate?: () => void;
-}) {
-  const { t } = useI18n();
+  listed: ReadonlySet<string>,
+): { hits: Hit[]; note: TranslationKey | null } | null {
   const query = usePaused(search.trim(), PAUSE_MS);
   const { data, error } = useQuery({
     queryKey: ["message-search", query],
@@ -36,43 +30,53 @@ export function MessageMatches({
     retry: false,
     staleTime: 0,
     refetchInterval: ({ state }) =>
-      state.data &&
-      (Object.keys(state.data.index.behind).length > 0 ||
-        state.data.index.changesPending)
-        ? CATCH_UP_MS
-        : false,
+      state.data && isBehind(state.data) ? CATCH_UP_MS : false,
   });
-  if (query.length < 2) return null;
+  if (query.length < 2 || search.trim().length < 2) return null;
   // This Pim keeps no index of messages.
   if (error instanceof ApiError && error.status === 501) return null;
   // One row a chat, in the index's order, with a message's snippet where there is one.
-  const hits = new Map<string, NonNullable<typeof data>["hits"][number]>();
+  const hits = new Map<string, Hit>();
   for (const hit of data?.hits ?? []) {
     if (hit.messageId === undefined && listed.has(hit.chatId)) continue;
     const kept = hits.get(hit.chatId);
     if (!kept || (kept.messageId === undefined && hit.messageId !== undefined))
       hits.set(hit.chatId, hit);
   }
-  const behind =
-    data &&
-    (Object.keys(data.index.behind).length > 0 || data.index.changesPending);
-  const note = error
-    ? t("messageSearchUnavailable")
-    : behind
-      ? t("messageSearchBehind")
+  const note: TranslationKey | null = error
+    ? "messageSearchUnavailable"
+    : data && isBehind(data)
+      ? "messageSearchBehind"
       : data && data.index.unindexedChats > 0
-        ? t("messageSearchPartial")
+        ? "messageSearchPartial"
         : null;
-  if (hits.size === 0 && !note) return null;
+  return { hits: [...hits.values()], note };
+}
+
+const isBehind = ({ index }: MessageSearch) =>
+  Object.keys(index.behind).length > 0 || index.changesPending;
+
+/** The matches, below the chats whose titles match. */
+export function MessageMatches({
+  matches: { hits, note },
+  activeId,
+  onNavigate,
+}: {
+  matches: NonNullable<ReturnType<typeof useMessageMatches>>;
+  activeId?: string;
+  onNavigate?: () => void;
+}) {
+  const { t } = useI18n();
+  if (hits.length === 0 && !note) return null;
   return (
     <section aria-label={t("inMessages")} className="pt-1">
-      {hits.size > 0 && (
+      {hits.length > 0 && (
         <>
           <div className="px-2 pt-2 pb-1 text-muted-foreground/70 text-xs">
             {t("inMessages")}
           </div>
           <ul className="space-y-px">
-            {[...hits.values()].map((hit) => (
+            {hits.map((hit) => (
               <li key={hit.chatId}>
                 <Link
                   to="/chat/$sessionId"
@@ -97,7 +101,7 @@ export function MessageMatches({
       )}
       {note && (
         <p role="status" className="px-2 py-1.5 text-muted-foreground text-xs">
-          {note}
+          {t(note)}
         </p>
       )}
     </section>

@@ -684,6 +684,14 @@ it("adds matches found in messages to those found by title, and says when they m
     "Recent messages may not be searched yet.",
   );
 
+  // A match found only in messages is not announced as no match.
+  answers.spring = answers.tide;
+  fireEvent.change(field, { target: { value: "spring" } });
+  await screen.findByText("the spring tide is on friday");
+  await waitFor(() =>
+    expect(screen.queryByText("No chats match your search.")).toBeNull(),
+  );
+
   // The index not answering leaves title matching as it is.
   fireEvent.change(field, { target: { value: "other" } });
   await screen.findByText(

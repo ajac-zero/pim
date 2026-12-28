@@ -230,6 +230,45 @@ describe("a chat and the sidebar on Pim v2, with the socket still connecting", (
     expect(client.getState().view.entries).toHaveLength(2);
   });
 
+  it("forgets the unfinished answer a snapshot held once its final message replaces it, also when the chat is drawn again from what is kept", async () => {
+    const { fetchImpl } = server({
+      // Opened mid-answer: the snapshot holds what was written so far.
+      c1: {
+        messages: [
+          user(1, "hi"),
+          { ...assistant(-1, "Half an"), partial: true },
+        ],
+        nextBefore: null,
+        liveCursor: at(2),
+      },
+      c2: { messages: [], nextBefore: null, liveCursor: at(1) },
+    });
+    vi.stubGlobal("fetch", fetchImpl);
+    const client = new PimClient();
+    client.open("c1");
+    await flush();
+    LiveSocket.at(0).open();
+    LiveSocket.at(0).say({
+      type: "event",
+      topic: "chat:c1",
+      cursor: at(3),
+      kind: "message",
+      data: {
+        message: assistant(2, "Half an answer"),
+        partial: false,
+        replaces: "-1",
+      },
+    });
+    client.open("c2");
+    await flush();
+    client.open("c1");
+    await flush();
+    const shown = textOf(client).join("\n");
+    expect(shown.match(/Half an/g)).toHaveLength(1);
+    expect(shown).toContain("Half an answer");
+    expect(client.getState().view.live).toEqual([]);
+  });
+
   it("keeps the chat on screen while the socket drops and reconnects, and resumes from where it was", async () => {
     const { fetchImpl } = server({
       c1: {

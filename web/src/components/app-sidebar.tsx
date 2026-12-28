@@ -47,7 +47,10 @@ import {
   Trash2,
   X,
 } from "~/components/icons";
-import { MessageMatches } from "~/components/message-matches";
+import {
+  MessageMatches,
+  useMessageMatches,
+} from "~/components/message-matches";
 import { ProfileMenu } from "~/components/profile-popover";
 import { Shortcut } from "~/components/shortcut";
 import { BotRequests, iconButtonClass, Tip } from "~/components/sidebar-panels";
@@ -487,6 +490,11 @@ export function ChatsPanel({
     () => flatChats(sessions ?? [], search, t("newChat")),
     [sessions, search, t],
   );
+  // Searching lists matches found in messages under the chats whose titles match.
+  const matches = useMessageMatches(
+    searching && !needsYou && !byTags ? search : "",
+    new Set(current.map((session) => session.id)),
+  );
   const attention = useMemo(
     () => attentionChats(current, awaitingApproval),
     [current, awaitingApproval],
@@ -602,7 +610,8 @@ export function ChatsPanel({
               {open.length === 0 ? (
                 (doneChats.length + archivedCoding.length + inactive.length ===
                   0 ||
-                  !search) && (
+                  !search) &&
+                !matches?.hits.length && (
                   <p className="px-2 py-6 text-center text-muted-foreground text-sm">
                     {t(
                       doneChats.length +
@@ -648,10 +657,9 @@ export function ChatsPanel({
                   onNavigate={onNavigate}
                 />
               )}
-              {searching && (
+              {matches && (
                 <MessageMatches
-                  search={search}
-                  listed={new Set(current.map((session) => session.id))}
+                  matches={matches}
                   activeId={activeId}
                   onNavigate={onNavigate}
                 />

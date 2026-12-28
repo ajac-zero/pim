@@ -300,23 +300,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, compact_width: bool, pane_w: f32) ->
                     let latest = latest_reply.as_deref() == Some(node.id.as_str());
                     let dimmed_by_reply = target_id.as_deref().is_some_and(|tid| tid != node.id);
                     let is_reply_target = target_id.as_deref() == Some(node.id.as_str());
-                    let mut layer = Vec::new();
-                    tree_node_el(
-                        s,
-                        tree,
-                        node,
-                        latest,
-                        is_reply_target,
-                        dimmed_by_reply,
-                        center_w,
-                        pad_x,
-                        content_max_w,
-                        peek_w,
-                        &row_t,
-                        &row_k,
-                        &row_style,
-                        &mut layer,
-                    )
+                    tree_node_el(s, tree, node, latest, is_reply_target, dimmed_by_reply, center_w, pad_x, content_max_w, peek_w, &row_t, &row_k, &row_style)
                 },
             )
             .on_visible_rows(|s: &mut Pim, rows| {
@@ -416,26 +400,15 @@ fn tree_node_el(
     t: &Tokens,
     k: &Kit,
     style: &MarkdownStyle,
-    layer: &mut Vec<El>,
 ) -> El {
-    let main_el = render_node_body(s, node, latest, is_reply_target, content_max_w, t, k, style, layer);
+    let main_el = render_node_body(s, node, latest, is_reply_target, content_max_w, t, k, style);
     let main_el = if dimmed_by_reply { main_el.opacity(0.52) } else { main_el };
     let body_box = col().key(format!("turn-active-{}", node.id)).w_full().child(main_el);
     centered_row(center_w, pad_x, None, body_box, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_node_body(
-    s: &Pim,
-    node: &TreeNode,
-    latest: bool,
-    is_reply_target: bool,
-    content_max_w: f32,
-    t: &Tokens,
-    k: &Kit,
-    style: &MarkdownStyle,
-    layer: &mut Vec<El>,
-) -> El {
+fn render_node_body(s: &Pim, node: &TreeNode, latest: bool, is_reply_target: bool, content_max_w: f32, t: &Tokens, k: &Kit, style: &MarkdownStyle) -> El {
     // The size of a message's action buttons.
     let chip = if s.mobile { 40.0 } else { 26.0 };
     match &node.kind {
@@ -617,7 +590,7 @@ fn render_node_body(
             if let Some(act_summary) = act {
                 content = content.child(activity(s, act_summary, "", content_max_w, t));
             }
-            content = render_assistant_blocks(s, content, &node.id, "", blocks, error.as_deref(), *streaming, content_max_w, 420.0, t, k, style, layer);
+            content = render_assistant_blocks(s, content, &node.id, "", blocks, error.as_deref(), *streaming, content_max_w, 420.0, t, k, style);
 
             // Per-message footer under each assistant response: always-visible timestamp + hover actions (Retry, Fork, Copy) + cost.
             if t.phone {
@@ -811,7 +784,6 @@ pub(super) fn render_assistant_blocks(
     t: &Tokens,
     k: &Kit,
     style: &MarkdownStyle,
-    layer: &mut Vec<El>,
 ) -> El {
     let sources: Vec<&str> = blocks
         .iter()
@@ -851,7 +823,7 @@ pub(super) fn render_assistant_blocks(
                 let block_id = ids.next().unwrap_or_default();
                 // A phone's card is as wide as its column, less the card's own padding.
                 let ui_w = if t.phone { content_max_w - 30.0 } else { 640.0 };
-                ui_block(s, &ui_key(node_id, &block_id), source, *open, ui_w, t, k, layer)
+                ui_block(s, &ui_key(node_id, &block_id), source, *open, ui_w, t, k)
             }
             Block::Fence { kind: FenceKind::Gallery, source, open, .. } => gallery(s, source, *open, n, content_max_w, t),
             Block::Fence { kind: kind @ (FenceKind::Cards | FenceKind::Videos), source, open, .. } => {
@@ -1267,7 +1239,9 @@ pub(super) fn activity(s: &Pim, act: &ActivitySummary, key_prefix: &str, max_w: 
 fn code_run(s: &Pim, key: &str, code: &CodeRun, status: StepStatus, t: &Tokens) -> El {
     let running = s.chat.as_ref().is_some_and(|c| c.running());
     let block = |name: String, parts: &[String], ink: Color| {
+        let panel = name.clone();
         let mut body = col().key(name).w_full().max_h(260.0).scroll(ScrollSpec::default()).px(10.0).py(8.0).gap(8.0).radius(8.0).fill(t.muted);
+        body = body.on_scroll_offset_state(move |s: &mut Pim, at, tx| s.panel_scrolled(&panel, at, tx));
         for part in parts {
             // Minified code and long paths have no space to break at: they break wherever they must, never cut off.
             body = body.child(text(part.clone()).font(font(META, 400.0).mono()).color(ink).wrap().wrap_anywhere().selectable(true));
@@ -1485,10 +1459,9 @@ pub fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
 
 /// An inline ```ui block: live when in focus, plus a button to open it full-bleed in Canvas (with PiP chat).
 #[allow(clippy::too_many_arguments)]
-fn ui_block(s: &Pim, key: &str, source: &str, open: bool, width: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+fn ui_block(s: &Pim, key: &str, source: &str, open: bool, width: f32, t: &Tokens, k: &Kit) -> El {
     let owned_canvas = key.to_string();
     if s.ui.is_live(key) && s.ui.has(key) {
-        let _ = layer;
         let view = crate::pim_openui::render(s, width, t, k);
         return col()
             .key(format!("ui-{key}"))

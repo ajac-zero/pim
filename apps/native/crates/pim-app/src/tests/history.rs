@@ -197,6 +197,25 @@ fn a_page_that_fails_waits_to_be_asked_for_again() {
 }
 
 #[test]
+fn a_page_that_fails_while_another_chat_is_open_is_not_asked_for_again_on_return() {
+    let mut h = open(11..21, &[(11, 500, json!({ "error": "boom" }))]);
+    scroll_to_top(&mut h);
+    h.until_sent("the request", "GET", OLDER, 1);
+    h.rt.update(|s, _| s.open_chat("c2"));
+    h.until("the other chat", |s| s.chat.as_ref().is_some_and(|c| c.id == "c2"));
+    h.fake.hold(None);
+    rest(&mut h);
+
+    h.rt.update(|s, _| s.open_chat("c1"));
+    h.until("the chat again", |s| s.chat.as_ref().is_some_and(|c| c.id == "c1"));
+    h.frames(10);
+    scroll_up(&mut h, 2000.0);
+    rest(&mut h);
+    assert_eq!(asked(&h), ["11"]);
+    assert_eq!(earlier(&h), Earlier::Failed);
+}
+
+#[test]
 fn a_cursor_that_does_not_move_is_neither_followed_nor_taken_for_the_beginning() {
     // The page overlaps what is loaded and points back at itself.
     let mut h = open(11..21, &[(11, 200, page(messages(5..15), Some(11)))]);
@@ -258,6 +277,129 @@ fn a_page_still_on_its_way_stays_with_its_chat() {
     h.until("the older page", |s| s.chat.as_ref().is_some_and(|c| c.id == "c1" && c.messages.len() == 20));
     h.frames(10);
     assert_eq!(path(&h), (1..21).collect::<Vec<_>>());
+}
+
+/// Scrolls the transcript from the margin beside its column, where no panel inside a turn takes the wheel.
+fn page_by(h: &mut Harness, by: f32) {
+    h.rt.wheel(1130.0, 300.0, by);
+    h.frames(30);
+}
+
+/// Brings an element of the transcript to the middle of the window, from wherever the transcript is.
+fn bring(h: &mut Harness, key: &str) {
+    for _ in 0..40 {
+        if h.rt.scroll_offset_f64("transcript").unwrap().1 < 1.0 {
+            break;
+        }
+        page_by(h, 3000.0);
+    }
+    for _ in 0..200 {
+        match h.rt.find(key) {
+            Some((_, y)) if (250.0..700.0).contains(&y) => return,
+            Some((_, y)) if y < 250.0 => page_by(h, 100.0),
+            _ => page_by(h, -150.0),
+        }
+    }
+    panic!("never found {key}");
+}
+
+fn to_the_end(h: &mut Harness) {
+    for _ in 0..40 {
+        if h.rt.scroll_pinned("transcript") == Some(true) {
+            return;
+        }
+        page_by(h, -3000.0);
+    }
+    panic!("never reached the end");
+}
+
+/// Presses an element where it is drawn: `click` would first settle the transcript back to its end.
+fn press(h: &mut Harness, x: f32, y: f32) {
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_up(x, y);
+    h.frames(3);
+}
+
+/// A chat of many turns whose first reply holds an interactive view and second a long Code Mode result.
+fn busy_turns(s: &mut Pim) {
+    let mut all = messages(0..80);
+    all[1] = json!({ "id": "1", "role": "assistant", "parts": [{ "type": "text", "text": format!("Select these words.\n\n```ui\n{}\n```", scenes::FORM) }], "timestamp": 1001 });
+    all[2] = json!({ "id": "2", "role": "assistant", "parts": [{ "type": "tool-call", "id": "cm", "name": "codemode", "arguments": { "code": "text('x')" } }], "timestamp": 1002 });
+    let output = (0..200).map(|n| format!("output line {n}")).collect::<Vec<_>>().join("\n");
+    all[3] = json!({ "id": "3", "role": "tool", "parts": [{ "type": "tool-result", "id": "cm", "name": "codemode", "error": false, "content": [{ "type": "text", "text": output }] }], "timestamp": 1003 });
+    scenes::open_chat(s, false);
+    let page: pim_client::model::ChatPage = serde_json::from_value(page(all, None)).unwrap();
+    let view = pim_client::view::ChatView::from_page("c1", &page, false);
+    let mut tree = crate::tree::ConversationTree::new("c1");
+    tree.sync_from_chat(&view);
+    s.trees.insert("c1".into(), tree);
+    s.chat = Some(Arc::new(view));
+    s.sync_ui_blocks();
+    s.set_activity_open("activity:after:1", true);
+    s.set_call_open("activity:after:1", "cm", true);
+}
+
+#[test]
+fn a_turn_read_again_after_scrolling_far_away_is_as_it_was_left() {
+    const PANEL: &str = "call-result-activity:after:1-cm";
+    let mut h = Harness::boot(busy_turns);
+    h.frames(10);
+    let element = |h: &Harness, role: &str, name: &str| h.rt.find_all_by_role(role, name)[0].rect;
+
+    // Fill in the form of the interactive view.
+    bring(&mut h, "turn-active-1");
+    let field = element(&h, "textbox", "Traveller");
+    press(&mut h, field[0] + 20.0, field[1] + field[3] / 2.0);
+    h.type_text("Grace");
+
+    // Select words, and copy them.
+    let words = h.rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Select these words.")).expect("the words").rect;
+    let y = words[1] + words[3] / 2.0;
+    h.rt.pointer_move(words[0] + 1.0, y);
+    h.rt.pointer_down(words[0] + 1.0, y);
+    h.rt.pointer_move(words[0] + 90.0, y);
+    h.rt.pointer_up(words[0] + 90.0, y);
+    let copy = |h: &mut Harness| {
+        h.chord('c');
+        h.rt.take_copy_request().map(|w| w.content().text().to_string()).expect("something copied")
+    };
+    let selected = copy(&mut h);
+    assert!(selected.starts_with("Select"), "{selected:?}");
+
+    // Read on inside the result.
+    bring(&mut h, PANEL);
+    let (x, y) = h.rt.find(PANEL).unwrap();
+    h.rt.wheel(x, y, -300.0);
+    h.frames(30);
+    assert_eq!(h.rt.scroll_offset_f64(PANEL), Some((0.0, 300.0)));
+
+    to_the_end(&mut h);
+    assert!(!h.has("turn-active-1") && !h.has(PANEL), "both turns are out of the window");
+    assert_eq!(copy(&mut h), selected, "the selection outlasts its turn");
+
+    bring(&mut h, PANEL);
+    assert_eq!(h.rt.scroll_offset_f64(PANEL), Some((0.0, 300.0)), "the result is where it was read to");
+    // Its own scrolling back to the top stays.
+    let (x, y) = h.rt.find(PANEL).unwrap();
+    h.rt.wheel(x, y, 1000.0);
+    h.frames(30);
+    to_the_end(&mut h);
+    bring(&mut h, PANEL);
+    assert_eq!(h.rt.scroll_offset_f64(PANEL), Some((0.0, 0.0)));
+
+    // The form still holds what was typed, and works.
+    bring(&mut h, "turn-active-1");
+    for _ in 0..20 {
+        if element(&h, "button", "Plan it")[1] < 700.0 {
+            break;
+        }
+        page_by(&mut h, -100.0);
+    }
+    let submit = element(&h, "button", "Plan it");
+    press(&mut h, submit[0] + submit[2] / 2.0, submit[1] + submit[3] / 2.0);
+    h.until_sent("the form", "POST", "/api/sessions/c1/messages", 1);
+    assert!(h.fake.sent("POST", "/api/sessions/c1/messages")[0]["content"].as_str().unwrap().contains("Grace"));
 }
 
 #[test]

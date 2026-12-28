@@ -17,7 +17,7 @@ use pim_client::model::*;
 use pim_client::transcript::ui_turn;
 use pim_client::view::{ChatView, Earlier, SidebarState};
 use pim_client::{Client, Engine, Error, Event};
-use rune::{AppHandle, NativeView, TextEdit, Tx};
+use rune::{AppHandle, NativeView, ScrollPos, ScrollSource, TextEdit, Tx};
 
 use crate::agents::AgentsPage;
 use crate::attach::{AttachTarget, Attachment, FilePicker, UploadState};
@@ -329,6 +329,9 @@ pub struct Pim {
     pub activity_choices: HashMap<(String, String), bool>,
     /// The Code Mode calls showing their script and result, by `(chat, activity id, tool call id)`.
     pub open_calls: HashSet<(String, String, String)>,
+    /// Where each of their scripts and results was scrolled to, by `(chat, panel)`. A turn far out of view is not
+    /// built, so its panels would otherwise come back at their tops.
+    pub panel_scrolls: HashMap<(String, String), f32>,
     pub ui_seen: HashSet<String>,
 
     pub canvas: Canvas,
@@ -500,6 +503,7 @@ impl Pim {
             expanded: Default::default(),
             activity_choices: HashMap::new(),
             open_calls: HashSet::new(),
+            panel_scrolls: HashMap::new(),
             ui_seen: Default::default(),
             canvas: Canvas { dir: FILES_ROOT.to_string(), entries: Loadable::default(), file: None, inline_ui_key: None, inline_ui_title: None },
             pending_canvas: HashMap::new(),
@@ -655,6 +659,20 @@ impl Pim {
         } else {
             self.open_calls.remove(&key);
         }
+    }
+
+    /// A script or result panel reports where it is scrolled to. One built again reports that nothing has moved it:
+    /// it is put back where it was.
+    pub fn panel_scrolled(&mut self, panel: &str, at: ScrollPos, tx: &mut Tx) {
+        let key = (self.active_chat_id().unwrap_or_default().to_string(), panel.to_string());
+        if at.source != ScrollSource::None {
+            self.panel_scrolls.insert(key, at.offset[1]);
+        } else if at.offset[1] == 0.0
+            && let Some(&y) = self.panel_scrolls.get(&key)
+        {
+            tx.scroll_to_y(panel, y);
+        }
+        tx.live_only();
     }
 
     // ---- connecting ----
@@ -889,6 +907,7 @@ impl Pim {
         self.trees.clear();
         self.activity_choices.clear();
         self.open_calls.clear();
+        self.panel_scrolls.clear();
         self.tabs = TabStrip::new();
         self.popover = None;
         self.reply_mode = None;

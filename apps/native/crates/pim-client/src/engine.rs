@@ -443,7 +443,15 @@ impl Inner {
             result => result,
         };
         // An answer for a chat no longer open is dropped, and so is one for a place the view has since moved from.
-        let Some(view) = self.chat.as_mut().filter(|c| c.id == chat && c.earlier == Earlier::Loading) else { return };
+        let Some(view) = self.chat.as_mut().filter(|c| c.id == chat && c.earlier == Earlier::Loading) else {
+            // Not on screen to say so, but a failure all the same: opening the chat again must not ask by itself.
+            if result.is_err()
+                && let Some(cached) = self.cache.get(chat).filter(|c| c.next_before.as_deref() == Some(before)).cloned()
+            {
+                self.cache.put(chat, CachedChat { earlier: Earlier::Failed, ..cached });
+            }
+            return;
+        };
         if view.next_before.as_deref() != Some(before) {
             view.earlier = Earlier::Idle;
         } else {
@@ -528,6 +536,7 @@ impl Inner {
                 messages: cached.messages,
                 queue: cached.queue,
                 next_before: cached.next_before,
+                earlier: cached.earlier,
                 live_cursor: cached.live_cursor.clone(),
                 busy,
                 ..ChatView::default()

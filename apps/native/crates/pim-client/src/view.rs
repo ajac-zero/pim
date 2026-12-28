@@ -182,14 +182,19 @@ impl ChatView {
         self.next_before = page.next_before.clone();
     }
 
-    /// Keeps the older pages already read when a newer snapshot of the chat replaces `held`: they join where the
-    /// snapshot's first message is among them. A snapshot that does not reach back that far would leave a gap, so it
-    /// stands alone and the pages are read again.
+    /// Keeps what paging had got to when a newer snapshot of the chat replaces `held`: the older pages, which join
+    /// where the snapshot's first message is among them, the cursor before them, and whether asking from it failed. A
+    /// snapshot that does not reach back that far would leave a gap, so it stands alone and the pages are read again.
     pub fn keep_older(&mut self, held: &ChatView) {
+        // A snapshot of the whole chat has nothing to take.
+        if self.next_before.is_none() {
+            return;
+        }
         let Some(first) = self.messages.first() else { return };
-        let Some(at) = held.messages.iter().position(|m| m.id == first.id).filter(|&at| at > 0) else { return };
+        let Some(at) = held.messages.iter().position(|m| m.id == first.id) else { return };
         self.messages.splice(0..0, held.messages[..at].iter().cloned());
         self.next_before = held.next_before.clone();
+        self.earlier = held.earlier;
     }
 
     /// The sidebar says whether the chat is at work. A run that ended while the last answer is still on screen keeps it
@@ -275,6 +280,7 @@ pub struct CachedChat {
     pub messages: Vec<Message>,
     pub queue: Vec<Queued>,
     pub next_before: Option<String>,
+    pub earlier: Earlier,
     pub live_cursor: Option<String>,
 }
 
@@ -320,6 +326,13 @@ impl ChatCache {
 
 impl ChatView {
     pub fn to_cache(&self) -> CachedChat {
-        CachedChat { messages: self.messages.clone(), queue: self.queue.clone(), next_before: self.next_before.clone(), live_cursor: self.live_cursor.clone() }
+        CachedChat {
+            messages: self.messages.clone(),
+            queue: self.queue.clone(),
+            next_before: self.next_before.clone(),
+            // A request under way is the engine's to know about; only a failure outlasts the view.
+            earlier: if self.earlier == Earlier::Failed { Earlier::Failed } else { Earlier::Idle },
+            live_cursor: self.live_cursor.clone(),
+        }
     }
 }

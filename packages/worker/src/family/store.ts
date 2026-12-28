@@ -14,7 +14,9 @@ import type { UnconfirmedBatch } from "@pim/runtime/errors";
 import { type DurableSqliteStorage, rows, type SqlValue } from "@pim/runtime/sqlite-db";
 import type { SourceChange, SourceCommit, SourceProgress } from "@pim/runtime/sqlite-outbox";
 import { partialId } from "@pim/server/runtime-source";
-import { projectEntries, type TranscriptMessage } from "@pim/shared/transcript";
+import { answersOf } from "@pim/server/send-provenance";
+import { projectEntries, replyProvenance, type TranscriptMessage, withProvenance } from "@pim/shared/transcript";
+import type { EntryRecord } from "@earendil-works/pi-durable";
 
 /** The one owner and partition an object serves. `home` holds conversation 1; every other partition is a `family`. */
 export type FamilyScope = { readonly ownerId: string; readonly partitionId: string; readonly kind: "home" | "family" };
@@ -34,6 +36,9 @@ export type FamilySnapshot = {
 export type ChatStatus = { conversationId: number; publicChatId: string; version: number; busy: boolean; queued: number; compacting: boolean; compactionFailure: { task: number; error: string } | null };
 
 const PROJECTION_VERSION = 1;
+/** Entries read at a time, and at most, to tell who wrote a reply. */
+const PROVENANCE_PAGE = 100;
+const PROVENANCE_MAX = 2_000;
 /** Live events kept per chat. A cursor older than these gets `snapshot_required`. */
 const RETAINED = 500;
 /** How often a live value is read again because a commit landed during the read, before the marker is let go. */
@@ -279,7 +284,8 @@ export class FamilyStore implements EventLog {
 		const omitted = (record.edits ?? []).flatMap((edit) => (edit.action === "omit" ? [Number(edit.target)] : []));
 		for (const id of omitted) this.#drop(conversationId, id);
 		if (omitted.length > 0) emit({ kind: "message.removed", data: { ids: omitted.map(String) } });
-		for (const message of projectEntries([record])) {
+		for (const projected of projectEntries([record])) {
+			const message = withProvenance(projected, undefined, this.#provenance(conversationId, record, false));
 			const answer = message.role === "assistant";
 			// How full the chat's context is changes with each answer.
 			if (answer) this.#changed(conversationId);
@@ -308,7 +314,9 @@ export class FamilyStore implements EventLog {
 		const live = value as { run?: unknown; generation?: { message?: unknown }; compactions?: unknown[]; compactionFailure?: { taskId: unknown; error: string } } | undefined;
 		const id = partialId(conversationId);
 		const writing = live?.generation?.message;
-		const message = writing === undefined ? undefined : projectEntries([{ id, kind: "pi.assistant", model: [writing] } as never])[0];
+		const partial = writing === undefined ? undefined : ({ id, kind: "pi.assistant", model: [writing] } as unknown as EntryRecord);
+		const projected = partial && projectEntries([partial])[0];
+		const message = projected && withProvenance(projected, undefined, this.#provenance(conversationId, partial, true));
 		if (message !== undefined) {
 			const text = JSON.stringify(message);
 			if (this.#message(conversationId, id) !== text) {
@@ -325,6 +333,23 @@ export class FamilyStore implements EventLog {
 		}
 		const compaction = JSON.stringify({ compacting: (live?.compactions?.length ?? 0) > 0, compactionFailure: live?.compactionFailure === undefined ? null : { task: Number(live.compactionFailure.taskId), error: live.compactionFailure.error } });
 		if (this.#rows("UPDATE pim_host_chats SET compaction = ? WHERE conversation_id = ? AND compaction <> ? RETURNING 1", compaction, conversationId, compaction).length > 0) this.#changed(conversationId);
+	}
+
+	/** The model behind a reply, read back from the entries before it as Live's projector does for PostgreSQL's chats (`provenanceOfEntry` in `@pim/server`). */
+	#provenance(conversationId: number, entry: EntryRecord, partial: boolean) {
+		if (!answersOf(entry, partial) || this.#rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pim_rt_entries'").length === 0) return undefined;
+		const fork = this.#rows("SELECT 1 FROM pim_rt_conversations WHERE id = ? AND parent_conversation_id IS NOT NULL", conversationId).length > 0;
+		let older: EntryRecord[] = [];
+		// The answer being written comes after everything committed.
+		const target = partial ? ({ ...entry, id: Number.MAX_SAFE_INTEGER } as unknown as EntryRecord) : entry;
+		for (;;) {
+			const page = this.#rows<{ record: string }>("SELECT record FROM pim_rt_entries WHERE conversation_id = ? AND id < ? ORDER BY id DESC LIMIT ?", conversationId, Number(older[0]?.id ?? target.id), PROVENANCE_PAGE);
+			older = [...page.reverse().map((row) => JSON.parse(row.record) as EntryRecord), ...older];
+			const edge = page.length < PROVENANCE_PAGE ? (fork ? "cut" : "start") : older.length >= PROVENANCE_MAX ? "cut" : "more";
+			const found = replyProvenance([...older, target], edge);
+			if (found !== undefined) return found ?? undefined;
+			if (edge !== "more") return undefined;
+		}
 	}
 
 	#chat(conversationId: number): { busy: number; queue: string } {

@@ -1163,6 +1163,11 @@ function client(person: Person) {
 		expect((await pool.query("SELECT 1 FROM pim_runtime.entries e JOIN pim_app.conversations c ON c.partition_id = e.partition_id WHERE c.public_chat_id = $1", [ferry])).rows).toEqual([]);
 		expect((await pool.query("SELECT 1 FROM pim_projection.chat_transcript_projection WHERE chat_id = $1", [ferry])).rows).toEqual([]);
 
+		// Each reply says which model wrote it, as a PostgreSQL chat's does.
+		const finished = (await transcriptOf(phonePerson, ferry)).filter((message) => message.role === "assistant" && (message as { directReply?: boolean }).directReply && !["aborted", "error"].includes((message as { stopReason?: string }).stopReason ?? ""));
+		expect(finished).toHaveLength(2);
+		for (const message of finished) expect((message as { provenance?: unknown }).provenance, textOfMessage(message)).toMatchObject({ emitter: { model: "stand-in" }, complete: true });
+
 		// The reply is unread until read, on whichever device, and Done is Done on both.
 		await until("the unread mark", async () => (await sidebarOf(phonePerson)).find((row) => row.chatId === ferry)?.unread === true);
 		const again = client(await other());

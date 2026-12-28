@@ -39,7 +39,7 @@ const KEPT = 200;
 const first = (entry: EntryRecord) => entry.model?.[0] as { role?: string; content?: { type: string; name?: string }[] } | undefined;
 const sendsOf = (entry: EntryRecord) => first(entry)?.role === "assistant" && first(entry)?.content?.some((part) => part.type === "toolCall" && part.name === "send_to_user") === true;
 /** Whether an assistant entry written as a plain-text answer (or the one being written) makes no tool call: what it says may be the reply that ends a turn. */
-const answersOf = (entry: EntryRecord, partial: boolean) => first(entry)?.role === "assistant" && (partial || (first(entry) as { directReply?: unknown }).directReply === true) && first(entry)?.content?.some((part) => part.type === "text") === true && first(entry)?.content?.every((part) => part.type !== "toolCall") === true;
+export const answersOf = (entry: EntryRecord, partial: boolean) => first(entry)?.role === "assistant" && (partial || (first(entry) as { directReply?: unknown }).directReply === true) && first(entry)?.content?.some((part) => part.type === "text") === true && first(entry)?.content?.every((part) => part.type !== "toolCall") === true;
 
 /** What the models behind an assistant entry's replies are: each `send_to_user` call's by its id (old protocol), and the entry's own reply's. */
 export type EntryProvenance = { calls: Record<string, Provenance>; reply?: Provenance };

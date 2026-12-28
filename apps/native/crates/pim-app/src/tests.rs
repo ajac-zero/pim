@@ -531,6 +531,18 @@ fn the_pages_load_what_they_show_when_opened_via_user_menu() {
 }
 
 #[test]
+fn a_computer_notice_reads_who_is_online_again() {
+    let mut h = Harness::boot(scenes::signed_in);
+    let listing = |online: bool| json!({ "outposts": [{ "id": "op1", "name": "M1 Native", "protocol": 2, "online": online }] });
+    h.fake.answer("GET", "/api/outposts", 200, listing(true));
+    h.open_menu_page("outpost");
+    h.until("online", |s| s.outposts.data.as_ref().is_some_and(|o| o.len() == 1 && o[0].online));
+    h.fake.answer("GET", "/api/outposts", 200, listing(false));
+    h.rt.update(|s, tx| s.handle_notice("computer", &Value::Null, tx));
+    h.until("offline", |s| s.outposts.data.as_ref().is_some_and(|o| !o[0].online));
+}
+
+#[test]
 fn a_refused_call_in_the_middle_of_a_session_signs_out_while_other_failures_only_say_so() {
     let mut h = Harness::boot(scenes::signed_in);
     h.fake.answer("GET", "/api/outposts", 500, json!({ "error": "boom", "message": "Pim is having a moment" }));

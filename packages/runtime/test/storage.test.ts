@@ -9,7 +9,8 @@ import pg from "pg";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type ConversationId, type EntryId } from "@earendil-works/pi-durable";
 import { PartitionDirectory } from "../src/directory.ts";
-import { IdAllocator, leaseIdBlock, seedIdHighWater } from "../src/ids.ts";
+import { IdAllocator } from "../src/id-allocator.ts";
+import { leaseIdBlock, pgIdSource, seedIdHighWater } from "../src/ids.ts";
 import { migrate } from "../src/migrate.ts";
 import { Steward } from "../src/ownership.ts";
 import { PgPiStorage } from "../src/storage.ts";
@@ -203,7 +204,7 @@ describe("owner-wide id allocation", () => {
 		expect(new Set(sorted).size).toBe(20);
 		for (let i = 1; i < sorted.length; i++) expect(sorted[i]! - sorted[i - 1]!).toBe(64); // contiguous across owners: no overlap
 		// Allocators minting concurrently never collide, and each draws from the shared row once per block.
-		const allocators = Array.from({ length: 6 }, () => new IdAllocator(database.db, ownerId, () => undefined, 32));
+		const allocators = Array.from({ length: 6 }, () => new IdAllocator(pgIdSource(database.db, ownerId), 32));
 		const ids = (await Promise.all(allocators.flatMap((a) => Array.from({ length: 100 }, () => a.mint<never>() as Promise<number>)))).flat();
 		expect(new Set(ids).size).toBe(600);
 		const leased = await database.db.read(ownerId, "SELECT 1 FROM pim_runtime.id_blocks WHERE owner_id = $1", [ownerId]);

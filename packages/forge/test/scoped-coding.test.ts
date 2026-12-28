@@ -2,14 +2,14 @@
 // registration path, a thread started on it is pinned to that computer (replays make no duplicate), a
 // vendor-cloud harness is refused there instead of falling back, explicit checks record structured command
 // telemetry with real durations, and interrupt/archive/discard each mean exactly one thing.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
 import { ada, ScriptedPort, startReq, stack } from "./stack";
 import { outpostPoolId, type OutpostDestinationInfo } from "../src/forge";
-import { LocalSandboxProvider } from "../src/local-sandbox";
+import { LocalSandboxProvider, type LocalSandboxProcFs } from "../src/local-sandbox";
 
 const waitFor = async (check: () => Promise<boolean> | boolean, label: string, timeoutMs = 10_000) => {
 	const deadline = Date.now() + timeoutMs;
@@ -495,52 +495,213 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 		expect((await s.forge.status(ada, threadId)).waiting).toEqual({ kind: "provisioning" });
 	});
 
-	it("retries transient /proc EACCES on Linux execve transitions while still failing closed on persistent EACCES or busy processes", async () => {
-		if (process.platform !== "linux" || process.getuid?.() === 0) return;
+	it("retries transient /proc EACCES deterministically while failing closed on persistent EACCES, catching matching live PIDs, and handling gone/zombie/fd-close cases", async () => {
+		if (process.platform !== "linux") return;
 		const root = mkdtempSync(join(tmpdir(), "pim-local-proc-eacces-"));
-		const procDir = join(root, "proc");
-		const pidDir = join(procDir, "999999");
-		const envPath = join(pidDir, "environ");
+		const myUid = process.getuid?.() ?? 0;
+		const errno = (code: string) => Object.assign(new Error(code), { code });
+		const makeProc = (handlers: {
+			pids?: string[];
+			stat?: (pid: string, calls: number) => string;
+			cwd?: (pid: string, calls: number) => string;
+			environ?: (pid: string, calls: number) => string;
+			fds?: (pid: string, calls: number) => string[];
+			fdTarget?: (pid: string, fd: string, calls: number) => string;
+		}) => {
+			const counts = new Map<string, number>();
+			const hit = (key: string) => {
+				const next = (counts.get(key) ?? 0) + 1;
+				counts.set(key, next);
+				return next;
+			};
+			const procFs: LocalSandboxProcFs = {
+				readdir: async (p) => {
+					if (p === "/fake-proc") return handlers.pids ?? ["999999"];
+					const m = /^\/fake-proc\/(\d+)\/fd$/.exec(p);
+					if (m) return handlers.fds ? handlers.fds(m[1]!, hit(`fds:${m[1]}`)) : [];
+					throw errno("ENOENT");
+				},
+				lstat: async () => ({ uid: myUid }),
+				readFile: async (p) => {
+					const statMatch = /^\/fake-proc\/(\d+)\/stat$/.exec(p);
+					if (statMatch) {
+						const pid = statMatch[1]!;
+						return handlers.stat ? handlers.stat(pid, hit(`stat:${pid}`)) : `${pid} (node) R 1 1 1 0 -1 0\n`;
+					}
+					const commMatch = /^\/fake-proc\/(\d+)\/comm$/.exec(p);
+					if (commMatch) return "node\n";
+					const envMatch = /^\/fake-proc\/(\d+)\/environ$/.exec(p);
+					if (envMatch) {
+						const pid = envMatch[1]!;
+						return handlers.environ ? handlers.environ(pid, hit(`env:${pid}`)) : "HOME=/tmp/unrelated\0";
+					}
+					throw errno("ENOENT");
+				},
+				readlink: async (p) => {
+					const cwdMatch = /^\/fake-proc\/(\d+)\/cwd$/.exec(p);
+					if (cwdMatch) {
+						const pid = cwdMatch[1]!;
+						return handlers.cwd ? handlers.cwd(pid, hit(`cwd:${pid}`)) : "/tmp/unrelated";
+					}
+					const fdMatch = /^\/fake-proc\/(\d+)\/fd\/(.+)$/.exec(p);
+					if (fdMatch) {
+						const [, pid, fd] = fdMatch;
+						if (handlers.fdTarget) return handlers.fdTarget(pid!, fd!, hit(`fd:${pid}:${fd}`));
+						return "/dev/null";
+					}
+					throw errno("ENOENT");
+				},
+			};
+			return { procFs, counts };
+		};
+
 		try {
-			mkdirSync(join(pidDir, "fd"), { recursive: true });
-			writeFileSync(join(pidDir, "stat"), "999999 (node) R 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n");
-			writeFileSync(join(pidDir, "comm"), "node\n");
-			symlinkSync("/tmp", join(pidDir, "cwd"));
-			writeFileSync(envPath, "HOME=/tmp/unrelated\0");
-
-			const sb = new LocalSandboxProvider(join(root, "sandboxes"), { procRoot: procDir });
-			const handle = await sb.create("eacces-tag");
-
-			// 1. Persistent EACCES on a live process must fail closed (`quiesce_unverifiable`).
-			chmodSync(envPath, 0o000);
-			await expect(sb.quiesce(handle)).rejects.toSatisfy(
+			// 1. Persistent live EACCES on cwd must exhaust retries and fail closed (`quiesce_unverifiable`).
+			const persist = makeProc({
+				cwd: () => {
+					throw errno("EACCES");
+				},
+			});
+			const sbPersist = new LocalSandboxProvider(join(root, "sb-persist"), {
+				procRoot: "/fake-proc",
+				procFs: persist.procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hPersist = await sbPersist.create("persist-tag");
+			await expect(sbPersist.quiesce(hPersist)).rejects.toSatisfy(
 				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "quiesce_unverifiable",
 			);
+			expect(persist.counts.get("cwd:999999")).toBe(4);
 
-			// 2. Transient EACCES that clears within the retry window succeeds when the process is unrelated.
-			const timer1 = setTimeout(() => chmodSync(envPath, 0o400), 25);
-			try {
-				const q = await sb.quiesce(handle);
-				await sb.unfreeze(handle, q);
-			} finally {
-				clearTimeout(timer1);
-			}
+			// 2. Transient EACCES on cwd: fails immediately without retries (`procRetryDelaysMs: []`), and succeeds with retries once it clears onto an unrelated live PID.
+			const noRetry = makeProc({
+				cwd: (_pid, call) => {
+					if (call === 1) throw errno("EACCES");
+					return "/tmp/unrelated";
+				},
+			});
+			const sbNoRetry = new LocalSandboxProvider(join(root, "sb-no-retry"), {
+				procRoot: "/fake-proc",
+				procFs: noRetry.procFs,
+				procRetryDelaysMs: [],
+			});
+			const hNoRetry = await sbNoRetry.create("no-retry-tag");
+			await expect(sbNoRetry.quiesce(hNoRetry)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "quiesce_unverifiable",
+			);
+			expect(noRetry.counts.get("cwd:999999")).toBe(1);
 
-			// 3. Transient EACCES that clears onto a process belonging to this sandbox still rejects as busy.
-			const sandboxHome = join(handle.id, "home");
-			chmodSync(envPath, 0o600);
-			writeFileSync(envPath, `HOME=${sandboxHome}\0`);
-			chmodSync(envPath, 0o000);
-			const timer2 = setTimeout(() => chmodSync(envPath, 0o400), 25);
-			try {
-				await expect(sb.quiesce(handle)).rejects.toSatisfy(
-					(err: unknown) => err instanceof WorkspaceBusyError && err.code === "session_busy",
-				);
-			} finally {
-				clearTimeout(timer2);
-			}
+			const unrelated = makeProc({
+				cwd: (_pid, call) => {
+					if (call <= 2) throw errno("EACCES");
+					return "/tmp/unrelated";
+				},
+			});
+			const sbUnrelated = new LocalSandboxProvider(join(root, "sb-unrelated"), {
+				procRoot: "/fake-proc",
+				procFs: unrelated.procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hUnrelated = await sbUnrelated.create("unrelated-tag");
+			const qUnrelated = await sbUnrelated.quiesce(hUnrelated);
+			await sbUnrelated.unfreeze(hUnrelated, qUnrelated);
+			expect(unrelated.counts.get("cwd:999999")).toBe(3);
+
+			// 3. Transient EACCES on cwd that clears onto a live PID inside this workspace MUST reject as `session_busy`.
+			const sbCwdBusy = new LocalSandboxProvider(join(root, "sb-cwd-busy"), {
+				procRoot: "/fake-proc",
+				procFs: makeProc({
+					cwd: (_pid, call) => {
+						if (call === 1) throw errno("EACCES");
+						return sbCwdBusy.workdir(hCwdBusy);
+					},
+				}).procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hCwdBusy = await sbCwdBusy.create("cwd-busy-tag");
+			await expect(sbCwdBusy.quiesce(hCwdBusy)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "session_busy",
+			);
+
+			// 4. Transient EACCES on environ that clears onto a live PID holding this sandbox's HOME MUST reject as `session_busy`.
+			const sbEnvBusy = new LocalSandboxProvider(join(root, "sb-env-busy"), {
+				procRoot: "/fake-proc",
+				procFs: makeProc({
+					environ: (_pid, call) => {
+						if (call === 1) throw errno("EACCES");
+						return `PATH=/usr/bin\0HOME=${join(hEnvBusy.id, "home")}\0`;
+					},
+				}).procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hEnvBusy = await sbEnvBusy.create("env-busy-tag");
+			await expect(sbEnvBusy.quiesce(hEnvBusy)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "session_busy",
+			);
+
+			// 5. Gone (ENOENT on retry) and zombie (state=Z on retry) PIDs are skipped cleanly without false failure.
+			const goneAndZombie = makeProc({
+				pids: ["111111", "222222"],
+				cwd: (pid, call) => {
+					if (pid === "111111") {
+						if (call === 1) throw errno("EACCES");
+						throw errno("ENOENT");
+					}
+					throw errno("EACCES");
+				},
+				stat: (pid, call) => {
+					if (pid === "222222" && call >= 2) return "222222 (node) Z 1 1 1 0 -1 0\n";
+					return `${pid} (node) R 1 1 1 0 -1 0\n`;
+				},
+			});
+			const sbGone = new LocalSandboxProvider(join(root, "sb-gone"), {
+				procRoot: "/fake-proc",
+				procFs: goneAndZombie.procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hGone = await sbGone.create("gone-tag");
+			const qGone = await sbGone.quiesce(hGone);
+			await sbGone.unfreeze(hGone, qGone);
+
+			// 6. Single fd close (ENOENT on fd 3) on a live PID must NOT skip remaining fds: fd 4 pointing into workspace still rejects `session_busy`.
+			const sbFdClose = new LocalSandboxProvider(join(root, "sb-fd-close"), {
+				procRoot: "/fake-proc",
+				procFs: makeProc({
+					fds: () => ["3", "4"],
+					fdTarget: (_pid, fd, call) => {
+						if (fd === "3") throw errno("ENOENT");
+						if (call === 1) throw errno("EACCES");
+						return join(sbFdClose.workdir(hFdClose), "open-file.txt");
+					},
+				}).procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hFdClose = await sbFdClose.create("fd-close-tag");
+			await expect(sbFdClose.quiesce(hFdClose)).rejects.toSatisfy(
+				(err: unknown) => err instanceof WorkspaceBusyError && err.code === "session_busy",
+			);
+
+			// 7. PID exiting mid-fd-scan (ENOENT on fd 3 and stat now ENOENT) breaks out cleanly and succeeds.
+			const pidExitMidFd = makeProc({
+				fds: () => ["3", "4"],
+				stat: (_pid, call) => {
+					if (call >= 2) throw errno("ENOENT");
+					return "999999 (node) R 1 1 1 0 -1 0\n";
+				},
+				fdTarget: (_pid, fd) => {
+					if (fd === "3") throw errno("ENOENT");
+					throw new Error("should not read fd 4 after PID exited");
+				},
+			});
+			const sbMidExit = new LocalSandboxProvider(join(root, "sb-mid-exit"), {
+				procRoot: "/fake-proc",
+				procFs: pidExitMidFd.procFs,
+				procRetryDelaysMs: [0, 0, 0],
+			});
+			const hMidExit = await sbMidExit.create("mid-exit-tag");
+			const qMidExit = await sbMidExit.quiesce(hMidExit);
+			await sbMidExit.unfreeze(hMidExit, qMidExit);
 		} finally {
-			chmodSync(envPath, 0o600);
 			rmSync(root, { recursive: true, force: true });
 		}
 	});

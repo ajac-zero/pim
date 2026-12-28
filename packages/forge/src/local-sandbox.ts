@@ -75,8 +75,17 @@ function detectTini(override?: string | false): string | null {
 	return null;
 }
 
+export type LocalSandboxProcFs = {
+	readdir: (path: string) => Promise<string[]>;
+	lstat: (path: string) => Promise<{ uid: number }>;
+	readFile: (path: string, encoding: "utf8") => Promise<string>;
+	readlink: (path: string) => Promise<string>;
+};
+
 export type LocalSandboxOptions = {
 	procRoot?: string;
+	procFs?: LocalSandboxProcFs;
+	procRetryDelaysMs?: readonly number[];
 	tiniPath?: string | false;
 };
 
@@ -91,6 +100,8 @@ export class LocalSandboxProvider implements ComputeProvider {
 	private readonly locks = new Map<string, Promise<void>>();
 	private readonly bootId = randomUUID();
 	private readonly procRoot: string;
+	private readonly procFs: LocalSandboxProcFs;
+	private readonly procRetryDelaysMs: readonly number[];
 	private readonly tiniPath: string | null;
 
 	constructor(
@@ -99,6 +110,8 @@ export class LocalSandboxProvider implements ComputeProvider {
 	) {
 		mkdirSync(root, { recursive: true });
 		this.procRoot = options.procRoot ?? "/proc";
+		this.procFs = options.procFs ?? fsp;
+		this.procRetryDelaysMs = options.procRetryDelaysMs ?? [15, 30, 50, 80];
 		this.tiniPath = detectTini(options.tiniPath);
 	}
 
@@ -167,7 +180,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 
 	private async readProcComm(pidName: string): Promise<string> {
 		try {
-			return (await fsp.readFile(`${this.procRoot}/${pidName}/comm`, "utf8")).trim().replace(/[^\w.-]/g, "_").slice(0, 32);
+			return (await this.procFs.readFile(`${this.procRoot}/${pidName}/comm`, "utf8")).trim().replace(/[^\w.-]/g, "_").slice(0, 32);
 		} catch {
 			return "";
 		}
@@ -175,7 +188,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 
 	private async inspectProcState(pidName: string): Promise<{ gone: boolean; state: string }> {
 		try {
-			const stat = await fsp.readFile(`${this.procRoot}/${pidName}/stat`, "utf8");
+			const stat = await this.procFs.readFile(`${this.procRoot}/${pidName}/stat`, "utf8");
 			const rp = stat.lastIndexOf(")");
 			if (rp < 0) return { gone: false, state: "?" };
 			const state = stat.slice(rp + 2).split(" ")[0] || "?";
@@ -193,7 +206,6 @@ export class LocalSandboxProvider implements ComputeProvider {
 	 */
 	private async readProcEntry<T>(pidName: string, entryPath: string, read: () => Promise<T>): Promise<{ gone: true } | { gone: false; value: T }> {
 		const isGone = (err: any) => err?.code === "ENOENT" || err?.code === "ESRCH";
-		const retryDelaysMs = [15, 30, 50, 80];
 		for (let attempt = 0; ; attempt++) {
 			try {
 				return { gone: false, value: await read() };
@@ -202,8 +214,9 @@ export class LocalSandboxProvider implements ComputeProvider {
 				if (err?.code === "EACCES") {
 					const check = await this.inspectProcState(pidName);
 					if (check.gone) return { gone: true };
-					if (attempt < retryDelaysMs.length) {
-						await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+					if (attempt < this.procRetryDelaysMs.length) {
+						const delay = this.procRetryDelaysMs[attempt] ?? 0;
+						if (delay > 0) await new Promise((r) => setTimeout(r, delay));
 						continue;
 					}
 					const comm = await this.readProcComm(pidName);
@@ -226,7 +239,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 		}
 		let entries: string[];
 		try {
-			entries = await fsp.readdir(this.procRoot);
+			entries = await this.procFs.readdir(this.procRoot);
 		} catch (err: any) {
 			throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot read ${this.procRoot} to verify quiescence (${err?.code ?? err?.message})`);
 		}
@@ -246,7 +259,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 			if (Number(name) === process.pid) continue;
 			let st;
 			try {
-				st = await fsp.lstat(`${this.procRoot}/${name}`);
+				st = await this.procFs.lstat(`${this.procRoot}/${name}`);
 			} catch (err: any) {
 				if (isGone(err)) continue;
 				const comm = await this.readProcComm(name);
@@ -258,7 +271,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 			let matched = false;
 			let skipPid = false;
 			const cwdPath = `${this.procRoot}/${name}/cwd`;
-			const cwdRes = await this.readProcEntry(name, cwdPath, () => fsp.readlink(cwdPath));
+			const cwdRes = await this.readProcEntry(name, cwdPath, () => this.procFs.readlink(cwdPath));
 			if (cwdRes.gone) continue;
 			if (cwdRes.value === workDir || cwdRes.value.startsWith(prefix)) matched = true;
 			if (matched) {
@@ -266,7 +279,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 				continue;
 			}
 			const envPath = `${this.procRoot}/${name}/environ`;
-			const envRes = await this.readProcEntry(name, envPath, () => fsp.readFile(envPath, "utf8"));
+			const envRes = await this.readProcEntry(name, envPath, () => this.procFs.readFile(envPath, "utf8"));
 			if (envRes.gone) continue;
 			if (envRes.value.includes(homeMarker)) matched = true;
 			if (matched) {
@@ -274,11 +287,11 @@ export class LocalSandboxProvider implements ComputeProvider {
 				continue;
 			}
 			const fdDirPath = `${this.procRoot}/${name}/fd`;
-			const fdsRes = await this.readProcEntry(name, fdDirPath, () => fsp.readdir(fdDirPath));
+			const fdsRes = await this.readProcEntry(name, fdDirPath, () => this.procFs.readdir(fdDirPath));
 			if (fdsRes.gone) continue;
 			for (const fd of fdsRes.value) {
 				const fdPath = `${fdDirPath}/${fd}`;
-				const targetRes = await this.readProcEntry(name, fdPath, () => fsp.readlink(fdPath));
+				const targetRes = await this.readProcEntry(name, fdPath, () => this.procFs.readlink(fdPath));
 				if (targetRes.gone) {
 					const check = await this.inspectProcState(name);
 					if (check.gone) {
@@ -340,7 +353,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 				throw new WorkspaceBusyError("quiesce_unverifiable", `Local sandbox ${tag} predates current provider process; cannot prove no untracked background writers survived restart`);
 			}
 			try {
-				await fsp.readdir(this.procRoot);
+				await this.procFs.readdir(this.procRoot);
 			} catch (err: any) {
 				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot read ${this.procRoot} to verify process quiescence (${err?.code ?? err?.message}); retaining workspace`);
 			}

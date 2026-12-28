@@ -43,11 +43,22 @@ struct Fake {
     overrides: Mutex<Vec<(&'static str, String, u16, Value)>>,
     /// Paths answered with raw bytes (a picture), newest first.
     bytes: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Another address this Pim is reached by, as when a test serves its Live socket.
+    alias: Mutex<Option<String>>,
+    /// The next request for a path with this prefix is answered only once told to.
+    held: Mutex<Option<(String, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl Fake {
     fn new() -> Arc<Fake> {
-        Arc::new(Fake { log: Mutex::default(), overrides: Mutex::default(), bytes: Mutex::default() })
+        Arc::new(Fake { log: Mutex::default(), overrides: Mutex::default(), bytes: Mutex::default(), alias: Mutex::default(), held: Mutex::default() })
+    }
+
+    /// Holds back the answer to the next request for `prefix` until something is sent.
+    fn hold(&self, prefix: &str) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        *self.held.lock().unwrap() = Some((prefix.to_string(), held));
+        release
     }
 
     fn answer(&self, method: &'static str, prefix: &str, status: u16, body: Value) {
@@ -78,7 +89,25 @@ impl Fake {
 
 impl Transport for Fake {
     fn execute(&self, request: &HttpRequest) -> pim_client::Result<HttpResponse> {
+        let mut request = request.clone();
+        if let Some(alias) = &*self.alias.lock().unwrap() {
+            request.url = request.url.replacen(alias.as_str(), SERVER, 1);
+        }
         self.log.lock().unwrap().push(request.clone());
+        let held = {
+            let mut held = self.held.lock().unwrap();
+            if held.as_ref().is_some_and(|(prefix, _)| request.url.replace(SERVER, "").starts_with(prefix.as_str())) { held.take() } else { None }
+        };
+        let answer = self.answer_to(&request);
+        if let Some((_, released)) = held {
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        }
+        answer
+    }
+}
+
+impl Fake {
+    fn answer_to(&self, request: &HttpRequest) -> pim_client::Result<HttpResponse> {
         let is_pim = request.url.starts_with(SERVER);
         let path = request.url.replace(SERVER, "");
         let method = request.method.as_str();

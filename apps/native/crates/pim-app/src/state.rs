@@ -963,6 +963,7 @@ impl Pim {
                         self.restart_done();
                     }
                 }
+                Event::DonePage { token, next_after } => self.done_page_arrived(token, next_after),
                 Event::Chat(c) => {
                     // A page tab leaves the chat followed and held, so what arrives meanwhile is taken in: coming back
                     // asks for nothing again.

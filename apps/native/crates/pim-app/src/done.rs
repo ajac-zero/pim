@@ -1,8 +1,6 @@
 //! The sidebar's Done view: which chats it lists, its search, and reading older Done chats from Pim a page at a time.
-//! `view/sidebar.rs` draws it. The rows it reads join the engine's chat list, so Live keeps them current like any other.
-
-use std::collections::HashSet;
-use std::sync::Arc;
+//! `view/sidebar.rs` draws it. The engine reads the pages into its own chat list, which knows what Live has deleted since a
+//! page was asked for, so nothing here adds a row.
 
 use pim_client::model::Session;
 use rune::{TextEdit, Tx};
@@ -10,8 +8,7 @@ use rune::{TextEdit, Tx};
 use crate::hub::SEARCH_DELAY;
 use crate::state::{Pim, line};
 
-/// How many chats one page asks for, and how many rows the list shows before Show more.
-const PAGE: u32 = 50;
+/// How many rows the list shows before Show more.
 const SHOWN: usize = 36;
 /// How many pages one press reads to fill the list. Only a Pim without the Done filter needs more than one.
 const PAGES: u32 = 10;
@@ -30,6 +27,8 @@ pub struct DoneView {
     pub error: Option<String>,
     /// Counts fresh reads, so an answer to an older one is ignored.
     generation: u64,
+    /// How many more pages the read under way may take to fill the list.
+    pages: u32,
 }
 
 impl Default for DoneView {
@@ -45,6 +44,7 @@ impl Default for DoneView {
             loading: false,
             error: None,
             generation: 0,
+            pages: 0,
         }
     }
 }
@@ -104,37 +104,29 @@ impl Pim {
     }
 
     fn load_done_pages(&mut self, pages: u32) {
-        self.done_view.loading = true;
-        self.done_view.error = None;
-        let (generation, query, after) = (self.done_view.generation, self.done_view.asked.clone(), self.done_view.next.clone());
-        self.run_with(
-            move |c| c.done_page(PAGE, &query, after.as_deref()),
-            move |s, page, _| {
-                if s.done_view.generation != generation {
-                    return;
+        let Some(conn) = &self.conn else { return };
+        let view = &mut self.done_view;
+        (view.loading, view.error, view.pages) = (true, None, pages);
+        conn.engine.load_done(view.generation, &view.asked, view.next.as_deref());
+    }
+
+    /// The engine's answer: the page's chats are already in the list.
+    pub fn done_page_arrived(&mut self, generation: u64, next_after: Result<Option<String>, String>) {
+        if self.done_view.generation != generation {
+            return;
+        }
+        self.done_view.loading = false;
+        match next_after {
+            Ok(next) => {
+                self.done_view.read = true;
+                self.done_view.next = next;
+                let pages = self.done_view.pages;
+                if pages > 1 && self.done_view.next.is_some() && self.done_chats().len() < self.done_view.limit {
+                    self.load_done_pages(pages - 1);
                 }
-                // Merged here so the list is right at once, and by the engine so it stays right.
-                Arc::make_mut(&mut s.sidebar).merge_rows(&page.sessions, &HashSet::new());
-                if let Some(conn) = &s.conn {
-                    conn.engine.merge_sidebar(page.sessions);
-                }
-                s.done_view.read = true;
-                s.done_view.next = page.next_after;
-                s.done_view.loading = false;
-                if pages > 1 && s.done_view.next.is_some() && s.done_chats().len() < s.done_view.limit {
-                    s.load_done_pages(pages - 1);
-                }
-            },
-            move |s, e, _| {
-                if e.is_unauthorized() {
-                    return s.fail(e);
-                }
-                if s.done_view.generation == generation {
-                    s.done_view.loading = false;
-                    s.done_view.error = Some(e.message());
-                }
-            },
-        );
+            }
+            Err(error) => self.done_view.error = Some(error),
+        }
     }
 
     /// A changed search asks Pim once the typing pauses; the chats already here are filtered at once.

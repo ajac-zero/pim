@@ -233,6 +233,16 @@ impl Client {
         self.call(Method::Get, &path, None)
     }
 
+    /// Whether a chat is Done, or `None` when it is gone.
+    pub fn chat_done(&self, chat: &str) -> Result<Option<bool>> {
+        match self.call::<Value>(Method::Get, &format!("/api/sessions/{}", encode(chat)), None) {
+            // `archived` is what a Pim from before Done says.
+            Ok(body) => Ok(Some(body.get("done").or_else(|| body.get("archived")).and_then(Value::as_bool).unwrap_or(false))),
+            Err(Error::Status { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// A page of a chat's messages (newest `limit`), with the cursor to follow it live from; `before` loads older ones.
     pub fn chat_page(&self, chat: &str, limit: u32, before: Option<&str>) -> Result<ChatPage> {
         let mut path = format!("/api/snapshot/chat/{}?limit={limit}", encode(chat));

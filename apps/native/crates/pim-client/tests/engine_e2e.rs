@@ -120,7 +120,7 @@ fn serve(
                 "liveCursor": "s:1:5"
             }),
         )
-    } else if path.starts_with("/api/snapshot/chat/c1") || path.starts_with("/api/snapshot/chat/c9") {
+    } else if path.starts_with("/api/snapshot/chat/c1") {
         chat_requests.fetch_add(1, Ordering::SeqCst);
         (
             200,
@@ -151,12 +151,11 @@ struct Probe {
     chat: Option<Arc<pim_client::view::ChatView>>,
     statuses: Vec<LiveStatus>,
     unauthorized: bool,
-    reloads: usize,
 }
 
 impl Probe {
     fn new(events: Receiver<Event>) -> Probe {
-        Probe { events, sidebar: None, chat: None, statuses: vec![], unauthorized: false, reloads: 0 }
+        Probe { events, sidebar: None, chat: None, statuses: vec![], unauthorized: false }
     }
 
     fn wait(&mut self, what: &str, mut done: impl FnMut(&Probe) -> bool) {
@@ -172,7 +171,6 @@ impl Probe {
                     Event::Chat(c) => self.chat = Some(c),
                     Event::Status(s) => self.statuses.push(s),
                     Event::Unauthorized => self.unauthorized = true,
-                    Event::SidebarReloaded => self.reloads += 1,
                     _ => {}
                 }
             }
@@ -306,34 +304,6 @@ fn switching_chats_keeps_the_socket_and_a_chat_seen_lately_paints_from_the_cache
     wait_until("resubscribed from the cached cursor", || {
         server.received.lock().unwrap().iter().filter(|f| f["topic"] == "chat:c1" && f["type"] == "subscribe").count() == 2
     });
-    engine.stop();
-}
-
-#[test]
-fn older_done_chats_merged_into_the_list_follow_live_and_the_open_one_survives_a_reload() {
-    let server = start_server();
-    let (tx, events) = mpsc::channel();
-    let mut probe = Probe::new(events);
-    let engine = Engine::start(client(server.port, TOKEN), tx, Arc::new(|| {}));
-    engine.follow(Some("c9"), true);
-    probe.wait("live", |p| p.sidebar.is_some() && p.reloads == 1 && p.statuses.last() == Some(&LiveStatus::Live));
-    wait_until("both subscriptions", || subscribes(&server) == 2);
-
-    let row = |id: &str, at: i64| serde_json::from_value(json!({ "chatId": id, "title": id, "updatedAt": at, "summary": { "done": true } })).unwrap();
-    engine.merge_sidebar(vec![row("c8", 20), row("c9", 10)]);
-    probe.wait("the merged rows", |p| p.sidebar.as_ref().is_some_and(|s| s.session("c8").is_some() && s.session("c9").is_some()));
-
-    // Reopened elsewhere: the merged row is active again, though the snapshot never listed it.
-    let reopened = json!({ "chatId": "c8", "title": "c8", "updatedAt": 3000, "summary": { "done": false } });
-    send(&server, ServerCmd::Send(frame("sidebar", "s:1:6", "sidebar.summary", reopened)));
-    probe.wait("the reopen", |p| p.sidebar.as_ref().is_some_and(|s| s.session("c8").is_some_and(|c| !c.done)));
-
-    // Live asks for the list to be read again: merged pages are gone and the UI is told, but the open Done chat stays.
-    send(&server, ServerCmd::Send(json!({ "type": "snapshot_required", "topic": "sidebar", "reason": "gap" })));
-    probe.wait("the reload", |p| p.reloads == 2);
-    let sidebar = probe.sidebar.clone().unwrap();
-    assert!(sidebar.session("c9").is_some_and(|c| c.done));
-    assert!(sidebar.session("c8").is_none());
     engine.stop();
 }
 

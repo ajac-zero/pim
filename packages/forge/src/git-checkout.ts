@@ -1,7 +1,7 @@
 // Makes the sandbox's checkout through the git broker: the workspace holds a bounded `pimgit_` grant and a credential helper that trades it for fresh ones, never a git host credential.
 // Writes durable completion/in-progress markers under `.git/` so an interrupted or partial restore can never be bypassed on retry while completed workspaces with new edits are never destructively overwritten.
 import { workspaceCredentialHelper, workspaceGitAuthDir } from "@pim/coding/git-broker/workspace-credential";
-import { WORKSPACE_ROOT, workspaceRoot } from "@pim/coding/workspace/types";
+import { type VerifiedSiblingWorktrees, WORKSPACE_ROOT, workspaceRoot } from "@pim/coding/workspace/types";
 import { createHash, randomBytes } from "node:crypto";
 import {
 	type AutosaveRestorePlan,
@@ -100,16 +100,57 @@ export function parseWorktreeListPorcelain(stdout: string): { isBarePrimary: boo
 	return { isBarePrimary: entries[0]?.bare === true, entries };
 }
 
-/** Branches checked out in sibling worktrees of a shared bare mirror (empty for regular non-bare clones). */
-export function siblingBareWorktreeBranches(porcelain: string, currentTopLevel: string): Set<string> {
+const normalizeWorktreePath = (p: string): string => (p === "/" ? "/" : p.replace(/\/+$/, ""));
+
+/**
+ * Returns any linked worktree entries that are NOT verified Pim-owned independent sessions sharing
+ * `verified.mirrorPath` (or all secondary worktrees when `verified` is null, preserving the original
+ * strict invariant for cloud sandboxes, non-mirror clones, and attached user repositories).
+ */
+export function unverifiedLinkedWorktrees(
+	porcelain: string,
+	verified: VerifiedSiblingWorktrees | null,
+): { path: string; bare: boolean; branch: string | null }[] {
 	const { isBarePrimary, entries } = parseWorktreeListPorcelain(porcelain);
+	if (!verified) {
+		return entries.length > 1 ? entries.slice(1) : [];
+	}
+	const mirrorNorm = normalizeWorktreePath(verified.mirrorPath);
+	if (!isBarePrimary || !entries[0] || normalizeWorktreePath(entries[0].path) !== mirrorNorm) {
+		return entries;
+	}
+	const allowed = new Set<string>([
+		normalizeWorktreePath(verified.selfSourcePath),
+		...verified.siblings.map((s) => normalizeWorktreePath(s.sourcePath)),
+	]);
+	const unverified: { path: string; bare: boolean; branch: string | null }[] = [];
+	for (let i = 1; i < entries.length; i++) {
+		const entry = entries[i]!;
+		if (entry.bare || !allowed.has(normalizeWorktreePath(entry.path))) {
+			unverified.push(entry);
+		}
+	}
+	return unverified;
+}
+
+/**
+ * Branches checked out ONLY in verified Pim-owned sibling worktrees of the verified Pim bare mirror.
+ * Returns an empty set when `verified` is null or when the bare primary does not match `verified.mirrorPath`,
+ * and NEVER excludes branches belonging to unverified/external user worktrees.
+ */
+export function verifiedSiblingWorktreeBranches(porcelain: string, verified: VerifiedSiblingWorktrees | null): Set<string> {
 	const branches = new Set<string>();
-	if (!isBarePrimary) return branches;
-	const normCurrent = currentTopLevel.replace(/\/+$/, "");
-	for (const entry of entries) {
+	if (!verified) return branches;
+	const { isBarePrimary, entries } = parseWorktreeListPorcelain(porcelain);
+	const mirrorNorm = normalizeWorktreePath(verified.mirrorPath);
+	if (!isBarePrimary || !entries[0] || normalizeWorktreePath(entries[0].path) !== mirrorNorm) return branches;
+	const verifiedSiblingPaths = new Set<string>(verified.siblings.map((s) => normalizeWorktreePath(s.sourcePath)));
+	for (let i = 1; i < entries.length; i++) {
+		const entry = entries[i]!;
 		if (entry.bare || !entry.branch) continue;
-		if (entry.path.replace(/\/+$/, "") === normCurrent) continue;
-		branches.add(entry.branch);
+		if (verifiedSiblingPaths.has(normalizeWorktreePath(entry.path))) {
+			branches.add(entry.branch);
+		}
 	}
 	return branches;
 }
@@ -764,8 +805,15 @@ export async function restoreBundleIntoCheckout(
 		const originHeadSym = await exec(["git", "-C", repoDir, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
 		const originDefaultBranch = originHeadSym.code === 0 && originHeadSym.stdout.trim().startsWith("origin/") ? originHeadSym.stdout.trim().slice("origin/".length) : null;
 		const wtListRes = await exec(["git", "-C", repoDir, "worktree", "list", "--porcelain"]);
-		const topLevelRes = await exec(["git", "-C", repoDir, "rev-parse", "--show-toplevel"]);
-		const siblingBranches = wtListRes.code === 0 && topLevelRes.code === 0 ? siblingBareWorktreeBranches(wtListRes.stdout, topLevelRes.stdout.trim()) : new Set<string>();
+		const verifiedSiblings = typeof ws.verifiedSiblingWorktrees === "function" ? await ws.verifiedSiblingWorktrees().catch(() => null) : null;
+		if (wtListRes.code === 0 && unverifiedLinkedWorktrees(wtListRes.stdout, verifiedSiblings).length > 0) {
+			throw new RestoreError(
+				"backup_inconsistent",
+				"Existing checkout has unverified linked git worktrees; refusing to overwrite workspace",
+				restoreForensic(thread, plan, "backup_inconsistent"),
+			);
+		}
+		const siblingBranches = wtListRes.code === 0 ? verifiedSiblingWorktreeBranches(wtListRes.stdout, verifiedSiblings) : new Set<string>();
 		const allLocalRefs = await exec(["git", "-C", repoDir, "for-each-ref", "--format=%(objectname)\t%(refname)", "refs/heads", "refs/tags", "refs/stash"]);
 		if (allLocalRefs.code === 0) {
 			for (const line of allLocalRefs.stdout.split("\n")) {

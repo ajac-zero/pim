@@ -20,6 +20,7 @@ export type {
 	CodingExecInput,
 	CodingSessionInfo,
 	CodingSourceOwnership,
+	CodingVerifiedSiblingWorktrees,
 	CodingWorkspaceConfig,
 	CodingWorkspaceEngineOptions,
 } from "./pim-computer.ts";

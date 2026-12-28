@@ -7,8 +7,8 @@ import { CodingWorkspaceEngine, CodingWorkspaceError, Link, type Machine } from 
 import { restoreHarnessCredentials } from "@pim/coding/vault/inject";
 import { WorkspaceFileError, WorkspacePathError } from "@pim/coding/workspace/types";
 import { RoutingComputeProvider, type ComputeProvider } from "../src/compute";
-import { inspectWorkspaceState } from "../src/checkpoint";
-import { CHECKOUT_READY_FILE, prepareCheckout } from "../src/git-checkout";
+import { AutosaveError, inspectWorkspaceState } from "../src/checkpoint";
+import { CHECKOUT_READY_FILE, prepareCheckout, unverifiedLinkedWorktrees, verifiedSiblingWorktreeBranches } from "../src/git-checkout";
 import { WorkspaceAgentComputeProvider } from "../src/workspace-agent";
 import { execFileSync } from "node:child_process";
 import { ada, ScriptedPort, stack, startReq } from "./stack";
@@ -34,6 +34,8 @@ const engineTransport = (engine: CodingWorkspaceEngine): OutpostTransport => ({
 				}
 				case "coding_ws_list_sessions":
 					return engine.listSessions();
+				case "coding_ws_verified_siblings":
+					return engine.verifiedSiblingWorktrees(sessionId, token);
 				case "coding_ws_stat":
 					return engine.stat(sessionId, rel, token);
 				case "coding_ws_list":
@@ -527,6 +529,36 @@ describe("an executed Outpost thread's retained workspace", () => {
 			expect(inspectB.safeUntracked).toContain("local-b.txt");
 			expect(inspectA.unbackedLocalRefs).toEqual([]);
 			expect(inspectB.unbackedLocalRefs).toEqual([]);
+
+			// Verified sibling check excludes ONLY legitimate Pim-owned sibling sessions; when verified is null (any arbitrary bare-primary repo), nothing is excluded.
+			const porcelainBoth = execFileSync("git", ["-C", infoB.sourcePath!, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+			const verifiedForB = await wtEngine.verifiedSiblingWorktrees(rowB.workspaceRef!.id);
+			expect(verifiedForB?.siblings.map((x) => x.sourcePath)).toEqual([infoA.sourcePath]);
+			expect([...verifiedSiblingWorktreeBranches(porcelainBoth, verifiedForB)]).toEqual([rowA.branch]);
+			expect(unverifiedLinkedWorktrees(porcelainBoth, verifiedForB)).toEqual([]);
+			expect([...verifiedSiblingWorktreeBranches(porcelainBoth, null)]).toEqual([]);
+			expect(unverifiedLinkedWorktrees(porcelainBoth, null).length).toBeGreaterThan(0);
+
+			// User-created external worktree on the shared mirror with unique commits MUST fail closed (`linked_worktrees_present`) and NEVER have its branch excluded!
+			const userExternalWt = path.join(root, "user-external-wt");
+			execFileSync("git", ["-C", sharedMirror, "worktree", "add", "-q", "-B", "user-external-branch", userExternalWt, "refs/remotes/origin/main"], { encoding: "utf8" });
+			await fs.writeFile(path.join(userExternalWt, "unique-user-work.txt"), "do-not-drop\n");
+			execFileSync("git", ["-C", userExternalWt, "-c", "user.name=Ada", "-c", "user.email=ada@example.test", "add", "unique-user-work.txt"], { encoding: "utf8" });
+			execFileSync("git", ["-C", userExternalWt, "-c", "user.name=Ada", "-c", "user.email=ada@example.test", "commit", "-qm", "unique user commit"], { encoding: "utf8" });
+
+			const verifiedWithExternal = await wtEngine.verifiedSiblingWorktrees(rowB.workspaceRef!.id);
+			expect(verifiedWithExternal?.siblings.map((x) => x.sourcePath)).toEqual([infoA.sourcePath]);
+			const porcelainWithExternal = execFileSync("git", ["-C", infoB.sourcePath!, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+			expect(verifiedSiblingWorktreeBranches(porcelainWithExternal, verifiedWithExternal).has("user-external-branch")).toBe(false);
+			expect(verifiedSiblingWorktreeBranches(porcelainWithExternal, verifiedWithExternal).has(rowA.branch!)).toBe(true);
+			expect(unverifiedLinkedWorktrees(porcelainWithExternal, verifiedWithExternal).map((e) => e.branch)).toEqual(["user-external-branch"]);
+			await expect(inspectWorkspaceState({ db: s.pool, compute: wtRouting }, rowB.workspaceRef!, rowB)).rejects.toSatisfy(
+				(err: unknown) => err instanceof AutosaveError && err.reason === "linked_worktrees_present",
+			);
+
+			// Removing the user-created external worktree (and its branch) restores clean inspection on B, while still leaving A untouched.
+			execFileSync("git", ["-C", sharedMirror, "worktree", "remove", "--force", userExternalWt], { encoding: "utf8" });
+			execFileSync("git", ["-C", sharedMirror, "branch", "-D", "user-external-branch"], { encoding: "utf8" });
 
 			// Archive retains A's worktree; discard removes ONLY A's worktree + state while B and the shared mirror stay intact.
 			await f.archive(ada, a.threadId);

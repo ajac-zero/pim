@@ -1,11 +1,11 @@
 // What a thread's checkout holds that nothing else does: its commits, its staged index, and the work its agent left uncommitted.
 // Checkpoints commit finished work on the thread's branch and keep its diff from the base; durable autosaves capture commits, staged index state, and eligible dirty tracked/untracked source work using binary file transfer, full read-back cryptographic verification, and fail-closed retention of unbacked local files.
 import { createHash, randomBytes } from "node:crypto";
-import { workspaceRoot } from "@pim/coding/workspace/types";
+import { type VerifiedSiblingWorktrees, workspaceRoot } from "@pim/coding/workspace/types";
 import { resolveComputeForHandle, type ComputeHandle, type ComputeProvider } from "./compute";
 import { type Queryable, type Row } from "./db";
 import { type ForgeStore, type ThreadRow } from "./store";
-import { parseWorktreeListPorcelain, repoDirOf, resolveWorkspaceGitDir, siblingBareWorktreeBranches } from "./git-checkout";
+import { repoDirOf, resolveWorkspaceGitDir, unverifiedLinkedWorktrees, verifiedSiblingWorktreeBranches } from "./git-checkout";
 import {
 	AutosaveError,
 	type AutosaveBundleRefs,
@@ -384,8 +384,14 @@ export type GitWorkspaceInspection =
 			fingerprint: string;
 	  };
 
-/** Checks git internal state for locks, mid-flight merge/rebase/cherry-pick/bisect, linked worktrees, and dirty submodules. */
-async function checkGitSafety(d: CheckpointDeps, handle: ComputeHandle, repoDir: string, gitDir: string): Promise<void> {
+/** Checks git internal state for locks, mid-flight merge/rebase/cherry-pick/bisect, unverified linked worktrees, and dirty submodules. */
+async function checkGitSafety(
+	d: CheckpointDeps,
+	handle: ComputeHandle,
+	repoDir: string,
+	gitDir: string,
+	verifiedSiblings: VerifiedSiblingWorktrees | null,
+): Promise<void> {
 	const check = await d.compute.exec(
 		handle,
 		[
@@ -404,21 +410,9 @@ async function checkGitSafety(d: CheckpointDeps, handle: ComputeHandle, repoDir:
 
 	const wt = await gitIn(d, handle, ["worktree", "list", "--porcelain"], 30_000);
 	if (wt.code !== 0) throw new AutosaveError("git_failed", `Couldn't list git worktrees: ${(wt.stderr || wt.stdout).trim().slice(0, 200)}`);
-	const parsedWt = parseWorktreeListPorcelain(wt.stdout);
-	if (parsedWt.isBarePrimary && handle.provider.startsWith("outpost:")) {
-		// Personal Outpost threads share a Pim-owned bare mirror; sibling worktrees belong to other independent threads,
-		// so only a secondary worktree nested inside this thread's own checkout triggers `linked_worktrees_present`.
-		const topRes = await gitIn(d, handle, ["rev-parse", "--show-toplevel"], 15_000);
-		const topLevel = topRes.code === 0 ? topRes.stdout.trim().replace(/\/+$/, "") : "";
-		const nested = topLevel
-			? parsedWt.entries.filter((entry) => !entry.bare && entry.path.replace(/\/+$/, "").startsWith(`${topLevel}/`))
-			: [];
-		if (nested.length > 0) {
-			throw new AutosaveError("linked_worktrees_present", `Repository has ${nested.length} nested linked git worktree(s); retaining workspace rather than discarding secondary worktrees`, false);
-		}
-	} else {
-		const worktreeCount = parsedWt.entries.length;
-		if (worktreeCount > 1) throw new AutosaveError("linked_worktrees_present", `Repository has ${worktreeCount} linked git worktrees; retaining workspace rather than discarding secondary worktrees`, false);
+	const unverified = unverifiedLinkedWorktrees(wt.stdout, verifiedSiblings);
+	if (unverified.length > 0) {
+		throw new AutosaveError("linked_worktrees_present", `Repository has ${unverified.length} unverified linked git worktree(s); retaining workspace rather than discarding secondary worktrees`, false);
 	}
 
 	const subCheck = await d.compute.exec(handle, ["test", "-f", ".gitmodules"], { cwd: repoDir, timeoutMs: 15_000, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) });
@@ -483,7 +477,8 @@ export async function inspectWorkspaceState(
 	const gitDir = gitDirRes.code === 0 ? await resolveWorkspaceGitDir(ws, workspaceRoot(ws), repoDir, gitDirRes.stdout) : "";
 	if (!gitDir) throw new AutosaveError("git_failed", `Couldn't locate git directory: ${(gitDirRes.stderr || gitDirRes.stdout).trim().slice(0, 200)}`);
 
-	await checkGitSafety(d, handle, repoDir, gitDir);
+	const verifiedSiblings = typeof ws?.verifiedSiblingWorktrees === "function" ? await ws.verifiedSiblingWorktrees().catch(() => null) : null;
+	await checkGitSafety(d, handle, repoDir, gitDir, verifiedSiblings);
 
 	const headRes = await gitIn(d, handle, ["rev-parse", "--verify", "HEAD"], 30_000);
 	const headSha = headRes.code === 0 ? headRes.stdout.trim() : "";
@@ -590,8 +585,7 @@ export async function inspectWorkspaceState(
 	const originHeadSym = await gitIn(d, handle, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"], 15_000);
 	const originDefaultBranch = originHeadSym.code === 0 && originHeadSym.stdout.trim().startsWith("origin/") ? originHeadSym.stdout.trim().slice("origin/".length) : null;
 	const wtListRes = await gitIn(d, handle, ["worktree", "list", "--porcelain"], 15_000);
-	const topLevelRes = await gitIn(d, handle, ["rev-parse", "--show-toplevel"], 15_000);
-	const siblingBranches = wtListRes.code === 0 && topLevelRes.code === 0 ? siblingBareWorktreeBranches(wtListRes.stdout, topLevelRes.stdout.trim()) : new Set<string>();
+	const siblingBranches = wtListRes.code === 0 ? verifiedSiblingWorktreeBranches(wtListRes.stdout, verifiedSiblings) : new Set<string>();
 	const refsRes = await gitIn(d, handle, ["for-each-ref", "--format=%(objecttype)\t%(objectname)\t%(refname)", "refs/heads", "refs/tags", "refs/stash"], 30_000);
 	if (refsRes.code !== 0) throw new AutosaveError("git_failed", `Couldn't inspect repository refs: ${(refsRes.stderr || refsRes.stdout).trim().slice(0, 200)}`);
 	const localRefEntries: { type: string; ref: string; sha: string }[] = [];

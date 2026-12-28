@@ -977,4 +977,237 @@ printf '%s\\n' '${resultLine}'
 		await expect(engine.destroy("wt-security", { force: true })).rejects.toMatchObject({ code: "ownership_mismatch" });
 		expect(await fs.readFile(path.join(outsideGit, "secret"), "utf8")).toBe("nope");
 	});
+
+	it("rejects traversal and symlink metadata paths on restart without modifying any user files", async () => {
+		const root = await base();
+		const stateDir = path.join(root, "state");
+		const projectsRoot = path.join(root, "projects");
+		const personal = path.join(root, "personal");
+		await fs.mkdir(personal, { recursive: true });
+		const precious = path.join(personal, "precious.txt");
+		await fs.writeFile(precious, "keep-personal");
+
+		const engine = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+		const makeMeta = async (id: string) => {
+			await engine.create(id);
+			const metaPath = path.join(stateDir, id, "meta.json");
+			return { metaPath, meta: JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<string, unknown> };
+		};
+
+		// 1. Textual prefix traversal in authDir/gitConfigPath/tmpDir (`<state>/../../personal`) -> rejected on restart.
+		for (const field of ["authDir", "gitConfigPath", "tmpDir"] as const) {
+			const id = `trav-${field.toLowerCase()}`;
+			const { metaPath, meta } = await makeMeta(id);
+			meta[field] = `${String(meta.stateDir)}/../../personal`;
+			await fs.writeFile(metaPath, JSON.stringify(meta));
+			const restarted = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+			await expect(restarted.stat(id, "")).rejects.toMatchObject({ code: "metadata_invalid" });
+			await expect(restarted.destroy(id, { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+		}
+
+		// 2. Traversal in sourcePath and projectsRootReal -> rejected on restart.
+		{
+			const { metaPath, meta } = await makeMeta("trav-source");
+			meta.sourcePath = `${String(meta.projectsRootReal)}/../personal`;
+			await fs.writeFile(metaPath, JSON.stringify(meta));
+			const restarted = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+			await expect(restarted.stat("trav-source", "repo")).rejects.toMatchObject({ code: "metadata_invalid" });
+			await expect(restarted.destroy("trav-source", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+		}
+		{
+			const { metaPath, meta } = await makeMeta("trav-root");
+			meta.projectsRootReal = `${String(meta.projectsRootReal)}/..`;
+			await fs.writeFile(metaPath, JSON.stringify(meta));
+			const restarted = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+			await expect(restarted.stat("trav-root", "repo")).rejects.toMatchObject({ code: "metadata_invalid" });
+			await expect(restarted.destroy("trav-root", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+		}
+
+		// 3. Traversal in worktree.mirrorPath / worktree.gitDir -> rejected on restart.
+		{
+			const { metaPath, meta } = await makeMeta("trav-wt");
+			const mirrorsReal = await fs.realpath(path.join(stateDir, "mirrors"));
+			meta.sourceOwnership = "pim_owned_worktree";
+			meta.worktree = {
+				mirrorPath: `${mirrorsReal}/../../personal/repo.git`,
+				worktreeName: "wt1",
+				gitDir: `${mirrorsReal}/../../personal/repo.git/worktrees/wt1`,
+			};
+			await fs.writeFile(metaPath, JSON.stringify(meta));
+			const restarted = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+			await expect(restarted.stat("trav-wt", "")).rejects.toMatchObject({ code: "metadata_invalid" });
+			await expect(restarted.destroy("trav-wt", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+		}
+
+		// 4. Symlinked auth dir and symlinked gitconfig on disk -> rejected on restart.
+		{
+			await engine.create("sym-auth");
+			const authPath = path.join(stateDir, "sym-auth", "auth");
+			await fs.rm(authPath, { recursive: true });
+			await fs.symlink(personal, authPath);
+			const restarted = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+			await expect(restarted.stat("sym-auth", "")).rejects.toMatchObject({ code: "metadata_invalid" });
+			await expect(restarted.destroy("sym-auth", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+		}
+		{
+			await engine.create("sym-gitconfig");
+			const gcPath = path.join(stateDir, "sym-gitconfig", "gitconfig");
+			await fs.rm(gcPath);
+			await fs.symlink(precious, gcPath);
+			const restarted = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+			await expect(restarted.stat("sym-gitconfig", "")).rejects.toMatchObject({ code: "metadata_invalid" });
+			await expect(restarted.destroy("sym-gitconfig", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+		}
+
+		// Personal files outside Pim were never modified or deleted by any restart/destroy attempt.
+		expect(await fs.readFile(precious, "utf8")).toBe("keep-personal");
+	});
+
+	it("revalidates disk metadata on destroy for live cached sessions and rejects corruption, deletion, path tamper, and version stripping", async () => {
+		const root = await base();
+		const stateDir = path.join(root, "state");
+		const projectsRoot = path.join(root, "projects");
+		const engine = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+
+		const seedSession = async (id: string) => {
+			const created = await engine.create(id);
+			await fs.writeFile(path.join(created.sourcePath!, "keep.txt"), `keep-${id}`);
+			// Touch the session so it is guaranteed cached in memory.
+			await engine.stat(id, "repo/keep.txt");
+			return { sourcePath: created.sourcePath!, metaPath: path.join(stateDir, id, "meta.json") };
+		};
+
+		// 1. Corrupt meta.json after create/load -> live cached engine refuses destroy!
+		{
+			const { sourcePath, metaPath } = await seedSession("live-corrupt");
+			await fs.writeFile(metaPath, "{corrupt-json");
+			await expect(engine.destroy("live-corrupt", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+			expect(await fs.readFile(path.join(sourcePath, "keep.txt"), "utf8")).toBe("keep-live-corrupt");
+		}
+
+		// 2. Deleted meta.json after create/load -> live cached engine refuses destroy!
+		{
+			const { sourcePath, metaPath } = await seedSession("live-deleted");
+			await fs.rm(metaPath);
+			await expect(engine.destroy("live-deleted", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+			expect(await fs.readFile(path.join(sourcePath, "keep.txt"), "utf8")).toBe("keep-live-deleted");
+		}
+
+		// 3. Path change on disk after create/load -> live cached engine rejects mismatch against in-memory record!
+		{
+			const { sourcePath, metaPath } = await seedSession("live-path-change");
+			const otherDir = path.join(projectsRoot, "other-user-dir");
+			await fs.mkdir(otherDir, { recursive: true });
+			await fs.writeFile(path.join(otherDir, "other.txt"), "safe");
+			const meta = JSON.parse(await fs.readFile(metaPath, "utf8"));
+			meta.sourcePath = await fs.realpath(otherDir);
+			await fs.writeFile(metaPath, JSON.stringify(meta));
+			await expect(engine.destroy("live-path-change", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+			expect(await fs.readFile(path.join(sourcePath, "keep.txt"), "utf8")).toBe("keep-live-path-change");
+			expect(await fs.readFile(path.join(otherDir, "other.txt"), "utf8")).toBe("safe");
+		}
+
+		// 4. Version stripping (both keeping v2 keys and stripping to bare v1-shaped JSON) must NEVER fall back to unvalidated v1 cleanup, neither live nor after restart!
+		{
+			const { sourcePath, metaPath } = await seedSession("live-strip-version");
+			const meta = JSON.parse(await fs.readFile(metaPath, "utf8"));
+			delete meta.version;
+			await fs.writeFile(metaPath, JSON.stringify(meta));
+			await expect(engine.destroy("live-strip-version", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+			const restarted = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+			await expect(restarted.destroy("live-strip-version", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+			expect(await fs.readFile(path.join(sourcePath, "keep.txt"), "utf8")).toBe("keep-live-strip-version");
+		}
+		{
+			const { sourcePath, metaPath } = await seedSession("live-strip-all-v2");
+			// Even if all v2 keys are stripped to look like a v1 meta.json, v2 disk layout (`auth/`, `gitconfig`) blocks v1 fallback!
+			await fs.writeFile(metaPath, JSON.stringify({ createdAt: Date.now(), frozen: null, executions: [], everSpawned: false, uncertain: false }));
+			await expect(engine.destroy("live-strip-all-v2", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+			const restarted = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+			await expect(restarted.destroy("live-strip-all-v2", { force: true })).rejects.toMatchObject({ code: "metadata_invalid" });
+			expect(await fs.readFile(path.join(sourcePath, "keep.txt"), "utf8")).toBe("keep-live-strip-all-v2");
+		}
+	});
+
+	it("enforces exact bound worktree gitdir + reverse binding on destroy and never prunes arbitrary mirrorPath when source is missing", async () => {
+		const root = await base();
+		const stateDir = path.join(root, "state");
+		const projectsRoot = path.join(root, "projects");
+		const engine = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+
+		const seedRepo = path.join(root, "seed");
+		const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
+		await fs.mkdir(seedRepo, { recursive: true });
+		git(seedRepo, "init", "-q", "-b", "main");
+		await fs.writeFile(path.join(seedRepo, "README.md"), "hello\n");
+		git(seedRepo, "add", ".");
+		git(seedRepo, "commit", "-qm", "init");
+
+		const sA = await engine.create("wt-bind-a");
+		const sB = await engine.create("wt-bind-b");
+		const mirrorsReal = await fs.realpath(path.join(stateDir, "mirrors"));
+		const mirror = path.join(mirrorsReal, "abcd1234.git");
+		git(root, "init", "-q", "--bare", mirror);
+		git(mirror, "fetch", "-q", seedRepo, "+refs/heads/*:refs/remotes/origin/*");
+		git(mirror, "worktree", "add", "-q", "-B", "branch-a", sA.sourcePath!, "refs/remotes/origin/main");
+		git(mirror, "worktree", "add", "-q", "-B", "branch-b", sB.sourcePath!, "refs/remotes/origin/main");
+
+		// Bind both worktrees via `/workspace/.pim-gitdir`.
+		await engine.stat("wt-bind-a", ".pim-gitdir");
+		await engine.stat("wt-bind-b", ".pim-gitdir");
+		const metaA = JSON.parse(await fs.readFile(path.join(stateDir, "wt-bind-a", "meta.json"), "utf8"));
+		const metaB = JSON.parse(await fs.readFile(path.join(stateDir, "wt-bind-b", "meta.json"), "utf8"));
+		expect(metaA.worktree.gitDir).toBeTruthy();
+		expect(metaB.worktree.gitDir).toBeTruthy();
+		expect(metaA.worktree.gitDir).not.toBe(metaB.worktree.gitDir);
+
+		// 1. Tamper wt-bind-a's `.git` to point at sibling wt-bind-b's admin dir (still inside mirrors!) -> MUST fail closed!
+		const originalDotGitA = await fs.readFile(path.join(sA.sourcePath!, ".git"), "utf8");
+		await fs.writeFile(path.join(sA.sourcePath!, ".git"), `gitdir: ${metaB.worktree.gitDir}\n`);
+		await expect(engine.stat("wt-bind-a", ".pim-gitdir")).rejects.toMatchObject({ code: "EACCES" });
+		await expect(engine.destroy("wt-bind-a", { force: true })).rejects.toMatchObject({ code: "ownership_mismatch" });
+		expect(await fs.readFile(path.join(sA.sourcePath!, "README.md"), "utf8")).toBe("hello\n");
+		expect(await fs.readFile(path.join(sB.sourcePath!, "README.md"), "utf8")).toBe("hello\n");
+
+		// Restore `.git`, then tamper reverse `<gitDir>/gitdir` to point elsewhere -> MUST fail closed!
+		await fs.writeFile(path.join(sA.sourcePath!, ".git"), originalDotGitA);
+		const reverseFileA = path.join(metaA.worktree.gitDir, "gitdir");
+		const originalReverseA = await fs.readFile(reverseFileA, "utf8");
+		await fs.writeFile(reverseFileA, `${path.join(sB.sourcePath!, ".git")}\n`);
+		await expect(engine.stat("wt-bind-a", ".pim-gitdir")).rejects.toMatchObject({ code: "EACCES" });
+		await expect(engine.destroy("wt-bind-a", { force: true })).rejects.toMatchObject({ code: "ownership_mismatch" });
+		await fs.writeFile(reverseFileA, originalReverseA);
+
+		// 2. When sourcePath is missing, tampered metadata pointing at an arbitrary external bare repo MUST fail closed and NEVER prune it!
+		const externalBare = path.join(root, "external-user.git");
+		const externalStaleWt = path.join(root, "external-wt");
+		git(root, "init", "-q", "--bare", externalBare);
+		git(externalBare, "fetch", "-q", seedRepo, "+refs/heads/*:refs/remotes/origin/*");
+		git(externalBare, "worktree", "add", "-q", "-B", "ext", externalStaleWt, "refs/remotes/origin/main");
+		await fs.rm(externalStaleWt, { recursive: true }); // leave a prunable entry in externalBare/worktrees/
+		const externalAdminEntriesBefore = await fs.readdir(path.join(externalBare, "worktrees"));
+		expect(externalAdminEntriesBefore.length).toBe(1);
+
+		const sC = await engine.create("wt-missing-tamper");
+		await fs.rm(sC.sourcePath!, { recursive: true });
+		const metaPathC = path.join(stateDir, "wt-missing-tamper", "meta.json");
+		const metaC = JSON.parse(await fs.readFile(metaPathC, "utf8"));
+		metaC.sourceOwnership = "pim_owned_worktree";
+		metaC.worktree = {
+			mirrorPath: await fs.realpath(externalBare),
+			worktreeName: externalAdminEntriesBefore[0]!,
+			gitDir: path.join(await fs.realpath(externalBare), "worktrees", externalAdminEntriesBefore[0]!),
+		};
+		await fs.writeFile(metaPathC, JSON.stringify(metaC));
+		const restarted = new CodingWorkspaceEngine({ stateDir, projectsRoot });
+		await expect(restarted.destroy("wt-missing-tamper", { force: true })).rejects.toMatchObject({ code: "ownership_mismatch" });
+		// External bare repo's worktrees dir was NOT pruned!
+		expect(await fs.readdir(path.join(externalBare, "worktrees"))).toEqual(externalAdminEntriesBefore);
+
+		// 3. Even inside Pim's mirrors dir, pointing missing session at sibling wt-bind-b's worktree admin dir fails closed on reverse binding check!
+		metaC.worktree = { ...metaB.worktree };
+		await fs.writeFile(metaPathC, JSON.stringify(metaC));
+		await expect(restarted.destroy("wt-missing-tamper", { force: true })).rejects.toMatchObject({ code: "ownership_mismatch" });
+		expect(await fs.readFile(path.join(sB.sourcePath!, "README.md"), "utf8")).toBe("hello\n");
+	});
 });

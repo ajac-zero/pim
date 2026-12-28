@@ -100,6 +100,13 @@ export type FileStat = { name: string; type: "file" | "dir" | "symlink"; size: n
 /** A workspace's own state, as far as the backend can tell. */
 export type WorkspaceStatus = { state: WorkspaceState; diskBytes?: number; cpu?: number; mem?: number };
 
+/** Verified Pim-owned sibling worktrees sharing the same Pim bare mirror as this workspace (personal Outpost only). */
+export type VerifiedSiblingWorktrees = {
+	mirrorPath: string;
+	selfSourcePath: string;
+	siblings: { sessionId: string; sourcePath: string; gitDir: string }[];
+};
+
 /** One running workspace: what the harness runner, the pi tools, the vault and the git checkout use of it. A path is absolute or relative to `/workspace`; what a command or a path may reach is the backend's own confinement (OpenShell's Landlock policy), not a check here. */
 export interface Workspace {
 	/** The directory the workspace's files live in, when it is not `WORKSPACE_ROOT`: the backends that share one machine between sessions give each a directory of its own (`workspaceRoot`). */
@@ -108,6 +115,8 @@ export interface Workspace {
 	readonly preserveUserHome?: boolean;
 	/** Command prefix for invoking the session's git broker helper from the checkout root when it lives outside the project directory (for example `node "$PIM_GIT_HELPER"` on a personal Outpost). */
 	readonly gitHelperCommand?: string;
+	/** Returns verified Pim-owned sibling worktrees sharing the same Pim bare mirror, or null when this workspace is not backed by a verified Pim mirror. */
+	verifiedSiblingWorktrees?(): Promise<VerifiedSiblingWorktrees | null>;
 	/** Runs a command, streaming its output and ending with one exit event. It never throws for a failing command; a non-zero exit is an event. Iterating starts the command and the timeout. */
 	exec(cmd: string[], o: ExecOptions): AsyncIterable<ExecEvent>;
 	/** Reads a whole file. Throws `WorkspaceFileError` when it does not exist or is a directory. */

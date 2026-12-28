@@ -13,6 +13,7 @@ import {
 	type ExecEvent,
 	type ExecOptions,
 	type FileStat,
+	type VerifiedSiblingWorktrees,
 	type Workspace,
 	WorkspaceBusyError,
 	WorkspaceFileError,
@@ -299,6 +300,15 @@ class OutpostWorkspace implements Workspace {
 		const rel = devicePath(p);
 		if (rel === "") throw new WorkspaceFileError("The workspace root itself cannot be removed");
 		await this.call("coding_ws_remove", { path: rel });
+	}
+
+	async verifiedSiblingWorktrees(): Promise<VerifiedSiblingWorktrees | null> {
+		try {
+			return await this.call<VerifiedSiblingWorktrees | null>("coding_ws_verified_siblings", {});
+		} catch (error) {
+			if (error instanceof WorkspaceUnsupportedError) return null;
+			throw error;
+		}
 	}
 }
 

@@ -5,8 +5,8 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import type { ObjectStore } from "@pim/contracts/platform";
 import { afterAll, describe, expect, it } from "vitest";
 import { entryMedia, mediaKey } from "../src/entry-media.ts";
-import { AmbiguousCommit, OwnershipLost, StorageRejected } from "../src/errors.ts";
-import { readSourceOutbox, type SourceCommit, trimSourceOutbox } from "../src/sqlite-outbox.ts";
+import { AmbiguousCommit, OwnershipLost, StorageRejected, UnconfirmedCommit } from "../src/errors.ts";
+import { readSourceOutbox, readSourcePage, type SourceCommit, trimSourceOutbox } from "../src/sqlite-outbox.ts";
 import { reconcileSqliteCommit, SqlitePiStorage } from "../src/sqlite-storage.ts";
 import { memoryIds, nodeSqlite, openSqlite, sqliteDir } from "./support/sqlite.ts";
 
@@ -116,6 +116,17 @@ describe("atomic batches", () => {
 	});
 });
 
+/** Every commit, read page by page. */
+function pages(database: ReturnType<typeof nodeSqlite>, bounds: { limit?: number; maxBytes?: number }, after = 0) {
+	const found = [];
+	for (;;) {
+		const page = readSourcePage(database, { ...bounds, after });
+		found.push(page);
+		if (!page.more) return found;
+		after = page.commits.at(-1)!.seq;
+	}
+}
+
 describe("source outbox", () => {
 	it("keeps what each commit wrote as it was then, after later commits change or prune it", async () => {
 		const { storage, database } = await openSqlite(files.path());
@@ -148,9 +159,119 @@ describe("source outbox", () => {
 		expect(() => readSourceOutbox(database)).toThrow(/trimmed through Seq 1/);
 		expect(reconcileSqliteCommit(database, first!.batchId)).toEqual({ committed: true, seq: 1 });
 		// A bound past the head trims only what exists, so later commits are still delivered.
-		trimSourceOutbox(database, 1_000);
+		expect(trimSourceOutbox(database, 1_000)).toEqual({ trimmedThrough: 2, done: true });
 		await commitWrites(storage, [entry(4, 2)], ctx);
 		expect(readSourceOutbox(database, { after: 2 }).map((c) => c.seq)).toEqual([3]);
+	});
+});
+
+describe("source outbox bounds", () => {
+	/** Commits of one entry each, whose data is `sizes[i]` two-byte characters. */
+	async function filled(path: string, sizes: number[]) {
+		const opened = await openSqlite(path);
+		await commitWrites(opened.storage, [conversation(2)], ctx);
+		for (const [i, size] of sizes.entries()) await commitWrites(opened.storage, [entry(3 + i, 2, { data: "é".repeat(size) })], ctx);
+		return opened;
+	}
+
+	it("refuses bounds that are not positive integers, and lowers ones that are too large", async () => {
+		const { database } = await filled(files.path(), [1]);
+		for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+			expect(() => readSourceOutbox(database, { limit: bad }), `limit ${bad}`).toThrow(RangeError);
+			expect(() => readSourcePage(database, { maxBytes: bad }), `maxBytes ${bad}`).toThrow(RangeError);
+			expect(() => trimSourceOutbox(database, 2, { limit: bad }), `trim ${bad}`).toThrow(RangeError);
+		}
+		expect(() => readSourceOutbox(database, { after: -1 })).toThrow(RangeError);
+		expect(readSourcePage(database, { limit: 5_000, maxBytes: 2 ** 40 })).toMatchObject({ limit: 1_000, maxBytes: 16 * 1024 * 1024, more: false });
+		expect(readSourcePage(database)).toMatchObject({ limit: 100, maxBytes: 4 * 1024 * 1024 });
+		expect(readSourceOutbox(database)).toHaveLength(2); // nothing was trimmed by the refused calls
+	});
+
+	it("bounds a page by commits and by UTF-8 bytes, and returns a commit over the budget alone", async () => {
+		// Seq 1 is the conversation; then 400, 400, 6,000,000 and 400 bytes of data.
+		const { database } = await filled(files.path(), [200, 200, 3_000_000, 200]);
+		expect(pages(database, { limit: 2, maxBytes: 16 * 1024 * 1024 }).map((p) => p.commits.map((c) => c.seq))).toEqual([[1, 2], [3, 4], [5]]);
+		// Counted in characters, the third commit would still fit 1,000 with the first two; counted in bytes it does not.
+		const narrow = pages(database, { maxBytes: 1_000 });
+		expect(narrow.map((p) => p.commits.map((c) => c.seq))).toEqual([[1, 2], [3], [4], [5]]);
+		expect(narrow.map((p) => [p.oversized, p.more])).toEqual([[false, true], [false, true], [true, true], [false, false]]);
+		for (const page of narrow) expect(page.oversized || page.bytes <= page.maxBytes).toBe(true);
+		expect(narrow[2]!.bytes).toBeGreaterThan(6_000_000);
+		expect(readSourcePage(database, { after: 5 })).toMatchObject({ commits: [], bytes: 0, more: false, oversized: false });
+	});
+
+	it("trims one bounded page per call and resumes after a restart", async () => {
+		const path = files.path();
+		const first = await filled(path, [200, 1_500_000, 200, 200, 200]);
+		expect(trimSourceOutbox(first.database, 6, { limit: 2 })).toEqual({ trimmedThrough: 2, done: false });
+		expect(fields(first.database, "pim_rt_outbox")).toBe(4);
+		expect(() => readSourceOutbox(first.database, { after: 1 })).toThrow(/trimmed through Seq 2/);
+		expect(readSourceOutbox(first.database, { after: 2 }).map((c) => c.seq)).toEqual([3, 4, 5, 6]);
+		// The large commit goes alone, though it is over the budget.
+		expect(trimSourceOutbox(first.database, 6, { maxBytes: 1_000 })).toEqual({ trimmedThrough: 3, done: false });
+		expect(fields(first.database, "pim_rt_chunks WHERE scope = 'outbox'")).toBe(0);
+		first.database.close();
+
+		const second = await openSqlite(path);
+		const results = [];
+		do results.push(trimSourceOutbox(second.database, 5, { limit: 1 }));
+		while (!results.at(-1)!.done);
+		expect(results).toEqual([
+			{ trimmedThrough: 4, done: false },
+			{ trimmedThrough: 5, done: true },
+		]);
+		expect(trimSourceOutbox(second.database, 2)).toEqual({ trimmedThrough: 5, done: true }); // an older bound changes nothing
+		expect(readSourceOutbox(second.database, { after: 5 }).map((c) => c.seq)).toEqual([6]);
+	});
+});
+
+describe("progress markers", () => {
+	const scope = { kind: "conversation", conversationId: 2 };
+	const live = { generation: { attempt: 1, message: { content: [{ type: "text", text: "a" }] } }, tools: [{ taskId: 9, status: "running", output: "o" }] };
+	const create = (id: number, kind: string) => ({ type: "document.create", record: { id, kind, scope, history: "latest" }, content: { kind: "base", version: 1, value: live } }) as unknown as StorageWrite;
+	const change = (id: number, ...ops: unknown[]) => ({ type: "document.change", id, content: { kind: "delta", version: 1, ops } }) as unknown as StorageWrite;
+	const text = ["a", ["generation", "message", "content", 0, "text"], "b"];
+
+	async function after(writes: StorageWrite[], sourcePolicy?: "progress-markers") {
+		const { storage, database } = await openSqlite(files.path(), sourcePolicy === undefined ? {} : { sourcePolicy });
+		await commitWrites(storage, [conversation(2), create(3, "pi.live"), create(4, "other")], ctx);
+		await commitWrites(storage, writes, ctx);
+		return { commit: readSourceOutbox(database, { after: 1 })[0]!, value: (await storage.document(3 as never, "current", ctx))!.value };
+	}
+
+	it.each([
+		["more text", [change(3, text)]],
+		["a new content block", [change(3, ["p", ["generation", "message", "content"], 1, 0, [{ type: "text", text: "" }]])]],
+		["tool output", [change(3, ["a", ["tools", 0, "output"], "p"], ["t", ["tools", 0, "output"], 1])]],
+		["tool details", [change(3, ["s", ["tools", 0, "details"], { done: 1 }])]],
+	])("marks a commit that only streamed %s, and stores the same document", async (_name, writes) => {
+		const marked = await after(writes, "progress-markers");
+		const full = await after(writes);
+		expect(marked.commit.changes).toEqual([]);
+		expect(marked.commit.progress).toEqual([{ id: 3, conversationId: 2, publicChatId: expect.any(String) }]);
+		expect(marked.value).toEqual(full.value);
+		expect(full.commit.progress).toBeUndefined();
+		expect(documentValue(full.commit)).toEqual([full.value]);
+	});
+
+	it.each([
+		["a tool's status", [change(3, text, ["s", ["tools", 0, "status"], "done"])]],
+		["a new generation attempt", [change(3, ["s", ["generation"], { attempt: 2 }])]],
+		["a retry", [change(3, ["s", ["generation", "retry"], { at: 1 }])]],
+		["a new tool slot", [change(3, ["p", ["tools"], 1, 0, [{ taskId: 10, status: "pending" }]])]],
+		["a removed field", [change(3, ["d", ["tools", 0, "output"]])]],
+		["a new base", [base(3, {})]],
+		["text with a task", [change(3, text), task(5, 2, "waiting")]],
+		["text with an entry", [change(3, text), entry(5, 2)]],
+		["text with a submission", [change(3, text), submission(5, 2, "r")]],
+		["text beside another document", [change(3, text), change(4, text)]],
+		["the same operation on another kind", [change(4, text)]],
+	])("copies the value in full for %s", async (_name, writes) => {
+		const { commit } = await after(writes, "progress-markers");
+		expect(commit.progress).toBeUndefined();
+		const documents = commit.changes.filter((c) => c.type === "document");
+		expect(documents.length).toBeGreaterThan(0);
+		for (const document of documents) expect(document.content).toBeDefined();
 	});
 });
 
@@ -200,6 +321,40 @@ describe("the caller's enqueue", () => {
 });
 
 describe("an unconfirmed commit", () => {
+	it("reports every batch it wrote, so one that landed is found when a later one was lost", async () => {
+		const survived = files.path();
+		const ids = memoryIds();
+		const seed = ids.seed.bind(ids);
+		const { storage, database } = await openSqlite(files.path(), { ids });
+		// The second batch's new id is seeded between the two transactions: what the file holds then is all that survives.
+		ids.seed = async (max) => {
+			if (max === 3) database.db.exec(`VACUUM INTO '${survived}'`);
+			await seed(max);
+		};
+		database.failSync = true;
+		const received: number[] = [];
+		const error = (await storage.commit([[conversation(2)], [entry(3, 2)]], (_, seq) => received.push(seq), ctx).catch((e: unknown) => e)) as UnconfirmedCommit;
+		expect(error).toBeInstanceOf(UnconfirmedCommit);
+		expect(error.batches.map((b) => b.seq)).toEqual([1, 2]);
+		expect(error.batchId).toBe(error.batches[1]!.batchId);
+		expect(storage.ambiguousBatches).toEqual(error.batches);
+		expect(received).toEqual([]);
+
+		const reopened = await openSqlite(survived, { ids });
+		expect(error.batches.map((b) => reconcileSqliteCommit(reopened.database, b.batchId))).toEqual([{ committed: true, seq: 1 }, { committed: false }]);
+		// The lost batch's Seq goes to the next commit, so only the batch id says which batch landed.
+		expect(await commitWrites(reopened.storage, [entry(4, 2)], ctx)).toBe(2);
+		expect(reconcileSqliteCommit(reopened.database, error.batches[1]!.batchId)).toEqual({ committed: false });
+	});
+
+	it("reports only the batches written when a later one fails too", async () => {
+		const { storage, database } = await openSqlite(files.path());
+		database.failSync = true;
+		const error = (await storage.commit([[conversation(2)], [entry(3, 2), submission(4, 2, "r"), submission(5, 2, "r")]], () => {}, ctx).catch((e: unknown) => e)) as UnconfirmedCommit;
+		expect(error).toBeInstanceOf(UnconfirmedCommit);
+		expect(error.batches.map((b) => b.seq)).toEqual([1]);
+	});
+
 	it("is poisoned without a receipt, and its receipt answers after a reopen, however often it is asked", async () => {
 		const path = files.path();
 		const { storage, database } = await openSqlite(path);
@@ -271,14 +426,15 @@ describe("records larger than a Durable Object row", () => {
 		expect((await storage.scanEntries({ conversationId: 2 as never }, 1, undefined, ctx)).items[0]?.data === large).toBe(true);
 		expect((await storage.task(4 as never, ctx) as unknown as { data: string }).data === large).toBe(true);
 		expect((await storage.document(5 as never, "current", ctx))?.value).toEqual({ large, more: large });
-		expect(documentValue(readSourceOutbox(database)[1]!)[0]).toEqual({ large, more: large });
+		expect(readSourcePage(database)).toMatchObject({ oversized: true, more: true, commits: [{ seq: 1 }] });
+		expect(documentValue(readSourceOutbox(database, { after: 1 })[0]!)[0]).toEqual({ large, more: large });
 		const parts = (scope: string) => (database.db.prepare("SELECT count(*) AS n, max(length(CAST(data AS BLOB))) AS bytes FROM pim_rt_chunks WHERE scope = ?").get(scope) as { n: number; bytes: number | null });
 		expect(parts("entry").bytes).toBeLessThan(4_000_000);
 		expect(parts("task").n).toBeGreaterThan(1);
 		await commitWrites(storage, [task(4, 2, "terminal"), base(5, {})], ctx);
 		expect(parts("task").n).toBe(0);
 		expect(parts("revision").n).toBe(0);
-		trimSourceOutbox(database, 3);
+		while (!trimSourceOutbox(database, 3).done);
 		expect(parts("outbox").n).toBe(0);
 		expect(parts("entry").n).toBeGreaterThan(1); // the entry itself stays
 	});

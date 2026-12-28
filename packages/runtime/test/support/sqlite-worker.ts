@@ -11,7 +11,7 @@ import { Type } from "typebox";
 import { StorageRejected } from "../../src/errors.ts";
 import type { IdSource } from "../../src/id-allocator.ts";
 import type { DurableSqliteStorage } from "../../src/sqlite-db.ts";
-import { readSourceOutbox } from "../../src/sqlite-outbox.ts";
+import { readSourcePage, type SourceCommit, trimSourceOutbox } from "../../src/sqlite-outbox.ts";
 import { SqlitePiStorage, type SqlitePiStorageOptions } from "../../src/sqlite-storage.ts";
 
 const ctx = BACKGROUND_CONTEXT;
@@ -44,6 +44,16 @@ const texts = async (conversation: Conversation) =>
 
 const count = (storage: DurableSqliteStorage, table: string) => (storage.sql.exec(`SELECT count(*) AS n FROM ${table}`).toArray()[0] as { n: number }).n;
 
+/** Every commit, read in bounded pages. */
+function everyCommit(storage: DurableSqliteStorage, after = 0): SourceCommit[] {
+	const commits: SourceCommit[] = [];
+	for (;;) {
+		const page = readSourcePage(storage, { after: commits.at(-1)?.seq ?? after });
+		commits.push(...page.commits);
+		if (!page.more) return commits;
+	}
+}
+
 /** Longer than a row may be. */
 const LARGE = "y".repeat(9_000_000);
 
@@ -67,7 +77,7 @@ const steps: Record<string, (storage: DurableSqliteStorage) => Promise<unknown>>
 		await (await fork.submit({ type: "input", content: "and another?", requestId: "f1" }, ctx)).wait(ctx);
 		await root.waitForIdle(ctx);
 		await fork.waitForIdle(ctx);
-		const result = { fork: fork.id, root: await texts(root), forkTexts: await texts(fork), commits: readSourceOutbox(storage, { limit: 1_000 }).length, work: count(storage, "work") };
+		const result = { fork: fork.id, root: await texts(root), forkTexts: await texts(fork), commits: everyCommit(storage).length, work: count(storage, "work") };
 		await harness.close(ctx);
 		return result;
 	},
@@ -92,12 +102,12 @@ const steps: Record<string, (storage: DurableSqliteStorage) => Promise<unknown>>
 		const big = (await sqlite.mintId()) as number;
 		await commitWrites(sqlite, [{ type: "conversation", value: { id: conversation } } as never, { type: "entry", value: { id: big, conversationId: conversation, kind: "note", data: LARGE } } as never], ctx);
 		const read = (await sqlite.entry(big as never, ctx))!.entry.data === LARGE;
-		const before = readSourceOutbox(storage, { limit: 1_000 }).length;
+		const before = everyCommit(storage).length;
 		const refusedWrite = { type: "entry", value: { id: (await sqlite.mintId()) as number, conversationId: conversation, kind: "note" } } as unknown as StorageWrite;
 		failNext = true;
 		const hook = await sqlite.commit([[refusedWrite]], () => {}, ctx);
 		failNext = false;
-		const afterHook = readSourceOutbox(storage, { limit: 1_000 }).length;
+		const afterHook = everyCommit(storage).length;
 		const unknown = await sqlite.commit([[refusedWrite], [{ type: "document.retire", id: 999_999 } as never]], () => {}, ctx);
 		const newer = await open(storage);
 		const fenced = await older.commit([[{ type: "entry", value: { id: (await older.mintId()) as number, conversationId: conversation, kind: "note" } } as never]], () => {}, ctx).catch((error: Error) => error.name);
@@ -116,10 +126,15 @@ const steps: Record<string, (storage: DurableSqliteStorage) => Promise<unknown>>
 	async reread(storage) {
 		const sqlite = await open(storage);
 		const conversations = (await sqlite.scanConversations({}, 100, undefined, ctx)).items.map((c) => c.id);
-		const all = readSourceOutbox(storage, { limit: 1_000 });
+		const all = everyCommit(storage);
 		const big = all.flatMap((c) => c.changes).find((c) => c.type === "entry" && c.record.kind === "note");
+		// Trim up to the large commit, one bounded transaction at a time.
+		const through = all.find((c) => c.changes.some((change) => change.type === "entry" && change.record.kind === "note"))!.seq;
+		let trims = 0;
+		for (let done = false; !done; trims++) done = trimSourceOutbox(storage, through, { limit: 4 }).done;
+		const left = everyCommit(storage, through).length;
 		const rootTexts = (await sqlite.scanEntries({ conversationId: 1 as never, order: "ascending" }, 100, undefined, ctx)).items.flatMap((e) => (e.model ?? []).map((m) => m.role));
-		return { epoch: sqlite.epoch, conversations, commits: all.length, rootTexts, big: big?.type === "entry" && big.record.data === LARGE, nextId: await sqlite.mintId() };
+		return { epoch: sqlite.epoch, conversations, commits: all.length, rootTexts, big: big?.type === "entry" && big.record.data === LARGE, nextId: await sqlite.mintId(), trims, left, through };
 	},
 };
 

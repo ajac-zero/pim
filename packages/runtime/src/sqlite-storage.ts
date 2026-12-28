@@ -35,8 +35,9 @@ import type {
 	TaskId,
 	TaskQuery,
 } from "@earendil-works/pi-durable";
+import { LiveDoc } from "@earendil-works/pi-durable";
 import type { EntryMedia } from "./entry-media.ts";
-import { AmbiguousCommit, OwnershipLost, StorageRejected } from "./errors.ts";
+import { OwnershipLost, StorageRejected, type UnconfirmedBatch, UnconfirmedCommit } from "./errors.ts";
 import { IdAllocator, type IdSource } from "./id-allocator.ts";
 import {
 	aliveAt,
@@ -61,7 +62,7 @@ import {
 	scopeIdOf,
 } from "./records.ts";
 import { type ChunkScope, createSchema, dropText, type DurableSqliteStorage, getText, partitionRow, putText, rows, SCHEMA_VERSION, type SqlValue } from "./sqlite-db.ts";
-import { SOURCE_VERSION, type SourceChange, type SourceCommit } from "./sqlite-outbox.ts";
+import { type SourceChange, type SourceCommit, sourceCommit, type SourcePolicy, type StoredChange } from "./sqlite-outbox.ts";
 
 const MAX_ID = Number.MAX_SAFE_INTEGER;
 
@@ -76,6 +77,8 @@ export type SqlitePiStorageOptions = {
 	readonly ids: IdSource;
 	/** Where the pictures of entries are kept, as for `PgPiStorage`. */
 	readonly media?: EntryMedia;
+	/** What the source outbox copies of each commit; default `full`. It changes nothing pi stores or reads. */
+	readonly sourcePolicy?: SourcePolicy;
 	/**
 	 * Called inside each commit's transaction, after its records and outbox rows are written, to enqueue the caller's own
 	 * work atomically with them through `sql`. It must be synchronous. If it throws, the batch is rolled back: a
@@ -99,8 +102,9 @@ export class SqlitePiStorage implements Storage {
 	readonly #ids: IdAllocator;
 	readonly #media: EntryMedia | undefined;
 	readonly #enqueue: SqlitePiStorageOptions["enqueue"];
+	readonly #sourcePolicy: SourcePolicy;
 	#closed = false;
-	#poisonedBy: string | undefined;
+	#unconfirmed: readonly UnconfirmedBatch[] | undefined;
 	#reservedPublicChat: string | undefined;
 
 	private constructor(options: SqlitePiStorageOptions, epoch: number, maxId: number) {
@@ -113,6 +117,7 @@ export class SqlitePiStorage implements Storage {
 		this.#ids.startAt(maxId);
 		this.#media = options.media;
 		this.#enqueue = options.enqueue;
+		this.#sourcePolicy = options.sourcePolicy ?? "full";
 	}
 
 	/**
@@ -150,6 +155,14 @@ export class SqlitePiStorage implements Storage {
 		this.#reservedPublicChat = publicChatId;
 	}
 
+	/**
+	 * The batches whose durability is unknown, if a commit failed that way, in the order they were written; the storage
+	 * refuses everything until it is reopened. `reconcileSqliteCommit` then says of each whether it landed.
+	 */
+	get ambiguousBatches(): readonly UnconfirmedBatch[] | undefined {
+		return this.#unconfirmed;
+	}
+
 	async mintId<I extends Id<string>>(): Promise<I> {
 		this.#assertUsable();
 		return this.#ids.mint<I>();
@@ -172,9 +185,8 @@ export class SqlitePiStorage implements Storage {
 			}
 		} finally {
 			// Receipts are handed over only for a durable prefix, also when a later batch failed.
-			const last = stored.at(-1);
-			if (last !== undefined) {
-				await this.#confirm(last.batchId);
+			if (stored.length > 0) {
+				await this.#confirm(stored);
 				for (const [index, { seq }] of stored.entries()) receive(index, seq);
 			}
 		}
@@ -182,15 +194,16 @@ export class SqlitePiStorage implements Storage {
 	}
 
 	/**
-	 * Wait until the writes are durable. If that fails, whether they landed is unknown: the storage is poisoned, and
-	 * `reconcileSqliteCommit` on the last batch answers after a reopen (writes land in order, so it covers the earlier ones).
+	 * Wait until the writes are durable. If that fails, whether they landed is unknown: the storage is poisoned and keeps
+	 * every batch of the call, because an earlier one may have landed without a later one (other work is awaited between
+	 * them). `reconcileSqliteCommit` answers for each after a reopen.
 	 */
-	async #confirm(batchId: string): Promise<void> {
+	async #confirm(batches: readonly UnconfirmedBatch[]): Promise<void> {
 		try {
 			await this.#db.sync();
 		} catch (error) {
-			this.#poisonedBy = batchId;
-			throw new AmbiguousCommit(batchId, undefined, { cause: error });
+			this.#unconfirmed = batches.map(({ batchId, seq }) => ({ batchId, seq }));
+			throw new UnconfirmedCommit(this.#unconfirmed, { cause: error });
 		}
 	}
 
@@ -224,17 +237,16 @@ export class SqlitePiStorage implements Storage {
 		const documents = this.#writeDocuments(batch, seq);
 
 		const committedAt = Date.now();
-		this.#db.sql.exec("INSERT INTO pim_rt_receipts (seq, batch_id, epoch, write_count, committed_at) VALUES (?, ?, ?, ?, ?)", seq, batchId, this.epoch, batch.count, committedAt);
 		const changes = this.#changes(batch, publicIds.ids, documents).map((change) => JSON.stringify(change));
+		const bytes = changes.reduce((sum, change) => sum + utf8.encode(change).length, 0);
+		this.#db.sql.exec("INSERT INTO pim_rt_receipts (seq, batch_id, epoch, write_count, committed_at, bytes) VALUES (?, ?, ?, ?, ?, ?)", seq, batchId, this.epoch, batch.count, committedAt, bytes);
 		for (const [index, change] of changes.entries()) {
 			this.#db.sql.exec("INSERT INTO pim_rt_outbox (seq, ordinal, change) VALUES (?, ?, ?)", seq, index + 1, putText(this.#db, "outbox", seq, change, index + 1));
 		}
 		if (this.#enqueue !== undefined) {
 			// Parsed back from what was stored: the caller shares no object with pi, and sees what a reader will.
-			const result: unknown = this.#enqueue(
-				{ version: SOURCE_VERSION, ownerId: this.ownerId, partitionId: this.partitionId, seq, batchId, committedAt: new Date(committedAt).toISOString(), changes: changes.map((c) => parse<SourceChange>(c)) },
-				this.#db.sql,
-			);
+			const header = { ownerId: this.ownerId, partitionId: this.partitionId, seq, batchId, committedAt: new Date(committedAt).toISOString() };
+			const result: unknown = this.#enqueue(sourceCommit(header, changes), this.#db.sql);
 			const pending = result as PromiseLike<unknown> | undefined;
 			if (typeof pending?.then === "function") {
 				pending.then(undefined, () => {});
@@ -422,7 +434,7 @@ export class SqlitePiStorage implements Storage {
 	}
 
 	/** What the commit wrote, as it is now, inside its transaction. */
-	#changes(batch: Batch, publicIds: ReadonlyMap<number, string>, documents: ReadonlyMap<number, DocAction>): SourceChange[] {
+	#changes(batch: Batch, publicIds: ReadonlyMap<number, string>, documents: ReadonlyMap<number, DocAction>): StoredChange[] {
 		const known = new Map(publicIds);
 		const publicChatId = (id: number): string => {
 			let found = known.get(id);
@@ -430,6 +442,7 @@ export class SqlitePiStorage implements Storage {
 			return found;
 		};
 		const within = (conversationId: number) => ({ conversationId, publicChatId: publicChatId(conversationId) });
+		const marked = this.#sourcePolicy === "progress-markers" && this.#isProgressOnly(batch);
 		return [
 			...batch.conversations.map((record): SourceChange => ({
 				type: "conversation",
@@ -441,8 +454,9 @@ export class SqlitePiStorage implements Storage {
 			...batch.entries.map((record): SourceChange => ({ type: "entry", id: record.id, ...within(record.conversationId), record })),
 			...batch.tasks.map((record): SourceChange => ({ type: "task", id: record.id, ...within(record.conversationId), record })),
 			...batch.submissions.map((record): SourceChange => ({ type: "submission", id: record.id, ...within(record.conversationId), record })),
-			...[...documents].map(([id, action]): SourceChange => {
+			...[...documents].map(([id, action]): StoredChange => {
 				const record = this.#documentRecord(this.#documentRow(id)!);
+				if (marked && record.scope.kind === "conversation") return { type: "progress", id, ...within(record.scope.conversationId) };
 				const conversationId =
 					record.scope.kind === "conversation"
 						? record.scope.conversationId
@@ -460,6 +474,22 @@ export class SqlitePiStorage implements Storage {
 				};
 			}),
 		];
+	}
+
+	/**
+	 * Whether a batch only streamed more of an answer or of a tool's output into `pi.live`: it writes nothing else, so no
+	 * entry, task (and with it no approval) or submission, and changes no state `pi.live` holds. Anything it does not
+	 * recognize is not progress.
+	 */
+	#isProgressOnly(batch: Batch): boolean {
+		if (batch.conversations.length + batch.entries.length + batch.tasks.length + batch.submissions.length > 0) return false;
+		return batch.documents.every(
+			(write) =>
+				write.type === "document.change" &&
+				write.content.kind === "delta" &&
+				write.content.ops.every(isProgressOp) &&
+				rows<{ kind: string }>(this.#db, "SELECT kind FROM pim_rt_documents WHERE id = ?", write.id)[0]?.kind === ident(LiveDoc.definition.kind),
+		);
 	}
 
 	// ---- reads ----
@@ -705,8 +735,27 @@ export class SqlitePiStorage implements Storage {
 
 	#assertUsable(): void {
 		if (this.#closed) throw new Error("SqlitePiStorage is closed");
-		if (this.#poisonedBy !== undefined) throw new Error(`The storage of partition ${this.partitionId} is poisoned by commit batch ${this.#poisonedBy}, whose outcome is unknown; reconcile and reopen it`);
+		if (this.#unconfirmed !== undefined) {
+			const batches = this.#unconfirmed.map((batch) => batch.batchId).join(", ");
+			throw new Error(`The storage of partition ${this.partitionId} is poisoned by commit batches whose outcome is unknown (${batches}); reconcile and reopen it`);
+		}
 	}
+}
+
+const utf8 = new TextEncoder();
+
+/** The fields of a `pi.live` tool slot that only show how far a running call has got. */
+const SLOT_PROGRESS = new Set<unknown>(["output", "details", "diagnostics", "droppedBytes", "droppedLines"]);
+
+/**
+ * Whether a delta operation on `pi.live` touches only what is streaming: inside the partial answer, or a tool slot's
+ * output and details. A removal or a replacement of the whole value does not count.
+ */
+function isProgressOp(op: Extract<DocContent, { kind: "delta" }>["ops"][number]): boolean {
+	if (op[0] === "r" || op[0] === "d") return false;
+	const path = op[1] as readonly unknown[];
+	if (path[0] === "generation") return path[1] === "message";
+	return (path[0] === "tools" || path[0] === "nestedTools") && typeof path[1] === "number" && SLOT_PROGRESS.has(path[2]);
 }
 
 /** A document's logical address, written as the indexes are so they serve it. */

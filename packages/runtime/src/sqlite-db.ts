@@ -60,7 +60,7 @@ const SCHEMA = [
 	`CREATE INDEX IF NOT EXISTS pim_rt_documents_by_scope ON pim_rt_documents (scope_kind, ifnull(scope_id, 0), id)`,
 	`CREATE TABLE IF NOT EXISTS pim_rt_document_revisions (document_id INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL, content TEXT NOT NULL, PRIMARY KEY (document_id, seq))`,
 	// One per commit, kept: it answers whether a batch landed, after its outbox rows are trimmed too.
-	`CREATE TABLE IF NOT EXISTS pim_rt_receipts (seq INTEGER PRIMARY KEY, batch_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL, write_count INTEGER NOT NULL, committed_at INTEGER NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS pim_rt_receipts (seq INTEGER PRIMARY KEY, batch_id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL, write_count INTEGER NOT NULL, committed_at INTEGER NOT NULL, bytes INTEGER NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS pim_rt_outbox (seq INTEGER NOT NULL, ordinal INTEGER NOT NULL, change TEXT NOT NULL, PRIMARY KEY (seq, ordinal))`,
 	`CREATE TABLE IF NOT EXISTS pim_rt_chunks (scope TEXT NOT NULL, id INTEGER NOT NULL, sub INTEGER NOT NULL, part INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (scope, id, sub, part)) WITHOUT ROWID`,
 ];

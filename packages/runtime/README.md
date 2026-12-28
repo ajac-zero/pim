@@ -14,7 +14,7 @@ built on `Harness.open`, `inspect()`, `resume()`, `resumeTask()`, `observeCommit
 |---|---|
 | `storage.ts` | `PgPiStorage`: pi's `Storage` implemented directly on PostgreSQL, one instance per partition and fenced owner. `reconcileAmbiguousCommit` answers whether a batch whose `COMMIT` acknowledgement was lost landed. |
 | `sqlite-storage.ts` | `SqlitePiStorage`: the same `Storage` on a Durable Object's embedded SQLite, one database per partition. Nothing hosts it yet. |
-| `sqlite-outbox.ts` | `readSourceOutbox` and `trimSourceOutbox`: what each SQLite commit wrote, as it was then. |
+| `sqlite-outbox.ts` | `readSourcePage`, `readSourceOutbox` and `trimSourceOutbox`: what each SQLite commit wrote, read and dropped in bounded pages. |
 | `sqlite-db.ts` | `DurableSqliteStorage`, the part of `ctx.storage` the adapter uses; its tables; records too large for one row. |
 | `records.ts` | The storage rules both adapters share: batch checks, paging, document replay. |
 | `ids.ts`, `id-allocator.ts` | The owner-wide pi id sequence in PostgreSQL, and `IdAllocator`, which mints from blocks of any `IdSource`. |
@@ -122,7 +122,7 @@ it gives the same answer after a restart.
 
 ## SQLite in a Durable Object
 
-`SqlitePiStorage.open({ storage: ctx.storage, ownerId, partitionId, kind, ids, media?, enqueue? })` holds one partition in
+`SqlitePiStorage.open({ storage: ctx.storage, ownerId, partitionId, kind, ids, media?, sourcePolicy?, enqueue? })` holds one partition in
 one database, and only for the owner, partition and kind that created it. It behaves as `PgPiStorage` does for batches,
 refusals, scans and documents; `sqlite-parity.test.ts` compares the two. It differs where the database does:
 
@@ -131,14 +131,27 @@ refusals, scans and documents; `sqlite-parity.test.ts` compares the two. It diff
 - **Fence.** `open` takes the next epoch in the database, and every commit checks it, so an earlier instance writes nothing.
   There is no lease to expire.
 - **Commit.** Pictures go to the object store and explicit ids to the sequence first; then one `transactionSync` writes the
-  records, the receipt, the source outbox and the caller's `enqueue`. Receipts are handed to pi after `sync()`. If `sync()`
-  fails the commit is `AmbiguousCommit`, and `reconcileSqliteCommit(storage, batchId)` answers after a reopen.
+  records, the receipt, the source outbox and the caller's `enqueue`. Receipts are handed to pi after `sync()`.
+- **Unconfirmed commits.** If `sync()` fails, the commit is `UnconfirmedCommit` (an `AmbiguousCommit`). One call can write
+  several batches, and any first part of them may have landed, so the error and `storage.ambiguousBatches` list each
+  batch's id and Seq. After a reopen, ask `reconcileSqliteCommit(storage, batchId)` about each. Go by the id: the Seq of a
+  lost batch is given out again.
 - **`enqueue(commit, sql)`** is where a caller adds its own rows to the commit's transaction. It must be synchronous.
   Throwing `StorageRejected` refuses the batch; anything else fails the commit.
-- **Source outbox.** `readSourceOutbox(storage, { after, limit })` returns one `SourceCommit` per Seq with the records as
-  written, each changed document's whole value after that commit and each chat's public id, so a consumer never reads
-  later state. `trimSourceOutbox(storage, through)` drops them once they are durable downstream. A document that changes
-  often is stored whole at every commit until trimmed.
+- **Source outbox.** One `SourceCommit` per Seq, with the records as written, each changed document's whole value after
+  that commit and each chat's public id, so a consumer never reads later state.
+- **Pages.** `readSourcePage(storage, { after, limit, maxBytes })` returns commits up to 100 (at most 1,000) and 4 MiB of
+  stored changes (at most 16 MiB), with the bounds applied, `more` and `oversized`: a first commit larger than the budget
+  comes alone, so a reader always moves on. `readSourceOutbox` returns just the commits. A short page is not the end.
+- **Trimming.** `trimSourceOutbox(storage, through, { limit, maxBytes })` drops one such page per call, once it is durable
+  downstream. Call it until it answers `done`; it resumes where it stopped after a restart.
+- **`sourcePolicy`.** The default, `full`, copies a changed document at every commit, so streaming an answer costs the
+  square of its length until trimmed. With `progress-markers`, a commit that only streamed more of an answer or of a
+  tool's output into `pi.live` has empty `changes` and a `progress` list naming the document and chat. Any commit with an
+  entry, task, submission, conversation or other document change (approvals, tool status and the final answer among them)
+  is copied in full. pi's own records are the same under both. A marker's value cannot be had from the outbox later: show
+  live text from `Storage.document(id, "current")`, and if a run dies mid-answer, the partial reaches the outbox only when
+  the reopened Harness writes it as an entry.
 - **Size.** A Durable Object refuses a row over 8 MB, so larger records are split into parts.
 - **Host.** pi uses `FinalizationRegistry`: the Worker needs compatibility date 2025-05-05 or later.
 

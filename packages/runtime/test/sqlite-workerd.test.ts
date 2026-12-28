@@ -78,5 +78,7 @@ it("runs pi on a Durable Object's SQLite, within its limits, and finds it all ag
 	expect(after.commits).toBeGreaterThan(turn.commits);
 	expect(after.rootTexts).toEqual(["user", "system", "assistant", "toolResult", "assistant"]);
 	expect(after.big).toBe(true);
+	expect(after.trims).toBeGreaterThan(1);
+	expect(after.left).toBe(after.commits - after.through);
 	expect(after.nextId).toBeGreaterThan(limits.big);
 });

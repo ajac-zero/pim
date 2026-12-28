@@ -1,13 +1,14 @@
 /** pi's real Harness over `SqlitePiStorage`, with a scripted model: turns, a tool, a fork, and a restart in the middle of a tool call. */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { type Conversation, createRegistry, defineExtension, defineTool, Harness, type Storage } from "@earendil-works/pi-durable";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { type Conversation, createRegistry, defineExtension, defineTool, Harness, type Storage, type StorageWrite } from "@earendil-works/pi-durable";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { Type } from "typebox";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { OwnershipLost } from "../src/errors.ts";
 import { PgPiStorage } from "../src/storage.ts";
-import { readSourceOutbox } from "../src/sqlite-outbox.ts";
+import { readSourceOutbox, type SourceCommit } from "../src/sqlite-outbox.ts";
 import { openTestPartition } from "./support/partition.ts";
 import { createTestDatabase, type TestDatabase } from "./support/pg.ts";
 import { waitFor } from "./support/rig.ts";
@@ -139,5 +140,104 @@ describe("pi on SqlitePiStorage", () => {
 		expect((await transcript(current.root)).at(-1)!.model[0]!.content).toEqual(["answered by the new instance"]);
 		await current.harness.close(ctx);
 		await old.harness.close(ctx).catch(() => {});
+	});
+});
+
+/** Every batch pi writes for an answer streamed as thinking, text and tool arguments, a tool that streams output, and a final answer. */
+async function streamedRun(): Promise<StorageWrite[][]> {
+	const faux = fauxProvider({ provider: "faux", models: [{ id: "m", reasoning: true }], tokensPerSecond: 1_000, tokenSize: { min: 3, max: 5 } });
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const registry = createRegistry();
+	const shell = defineTool({
+		name: "shell",
+		description: "Streams",
+		parameters: Type.Object({ script: Type.String() }),
+		replay: "safe",
+		execute: async (_args, api, context) => {
+			for (let line = 0; line < 8; line++) {
+				api.output(`line ${line}\n`);
+				await api.details({ line }, context);
+				await new Promise((resolve) => setTimeout(resolve, 15));
+			}
+			return {};
+		},
+	});
+	registry.install(defineExtension({ name: "shell", tools: [shell] }));
+	const { storage } = await openSqlite(files.path());
+	const written: StorageWrite[][] = [];
+	const commit = storage.commit.bind(storage);
+	storage.commit = (batches, receive, context) => {
+		written.push(...batches.map((batch) => structuredClone([...batch])));
+		return commit(batches, receive, context);
+	};
+	// Progress commits are stored as they are made, not held for the next durable one, so there are many of them.
+	const harness = await Harness.open(storage, { models, registry, settings: { progress: { partialIntervalMs: 5, outputIntervalMs: 5, persistWithinMs: 0 } } }, ctx);
+	const root = await harness.root(ctx, { agent: { model: { provider: "faux", modelId: "m" } } });
+	harness.resume();
+	faux.setResponses([
+		fauxAssistantMessage([fauxThinking("thinking it over ".repeat(10)), fauxText("I will run it. ".repeat(5)), fauxToolCall("shell", { script: "echo ".repeat(20) })], { stopReason: "toolUse" }),
+		fauxAssistantMessage("The answer is long. ".repeat(30)),
+	]);
+	await say(root, "go", "r");
+	await root.waitForIdle(ctx);
+	await harness.close(ctx);
+	return written;
+}
+
+/** A `pi.live` value without what only shows progress: what is left is state a consumer must see change. */
+function structure(value: any) {
+	const copy = structuredClone(value);
+	delete copy.generation?.message;
+	for (const slot of [...(copy.tools ?? []), ...(copy.nestedTools ?? [])]) for (const field of ["output", "details", "diagnostics", "droppedBytes", "droppedLines"]) delete slot[field];
+	return copy;
+}
+
+/** Changes without the chat ids, which each database draws for itself. */
+const unnamed = (commit: SourceCommit) => commit.changes.map((change) => ({ ...change, publicChatId: undefined, parentPublicChatId: undefined }));
+
+describe("progress markers on pi's own writes", () => {
+	it("replace only commits that changed nothing but streamed text and tool output", { timeout: 60_000 }, async () => {
+		const written = await streamedRun();
+		const replay = async (sourcePolicy: "full" | "progress-markers") => {
+			const opened = await openSqlite(files.path(), { sourcePolicy });
+			for (const batch of written) await commitWrites(opened.storage, batch, ctx);
+			const commits = readSourceOutbox(opened.database, { limit: 1_000 });
+			expect(commits).toHaveLength(written.length);
+			return { ...opened, commits };
+		};
+		const full = await replay("full");
+		const marked = await replay("progress-markers");
+
+		const live = new Map<number, any>();
+		const streamed = { answer: 0, tool: 0 };
+		for (const [index, commit] of marked.commits.entries()) {
+			const whole = full.commits[index]!;
+			expect(whole.progress).toBeUndefined();
+			if (commit.progress === undefined) expect(unnamed(commit), `Seq ${commit.seq}`).toEqual(unnamed(whole));
+			else {
+				expect(commit.changes).toEqual([]);
+				// What the marker stands for is `pi.live` alone, in the same state but for what streamed.
+				expect(commit.progress.map((marker) => [marker.id, "pi.live"])).toEqual(whole.changes.map((change) => [change.id, change.type === "document" ? change.record.kind : change.type]));
+				for (const change of whole.changes) {
+					if (change.type !== "document") continue;
+					const before = live.get(change.id);
+					const now = change.content!.value as any;
+					expect(structure(now), `Seq ${commit.seq}`).toEqual(structure(before));
+					if (JSON.stringify(now.generation?.message) !== JSON.stringify(before.generation?.message)) streamed.answer++;
+					else streamed.tool++;
+				}
+			}
+			for (const change of whole.changes) if (change.type === "document") live.set(change.id, change.content?.value);
+		}
+		expect(streamed.answer).toBeGreaterThan(10);
+		expect(streamed.tool).toBeGreaterThan(3);
+		// The run's last word on `pi.live` is in the outbox, and the database holds the same either way.
+		const [liveId] = [...live].find(([, value]) => value !== undefined && Object.keys(value).length === 0) ?? [];
+		expect(liveId).toBeDefined();
+		const last = marked.commits.flatMap((c) => c.changes).findLast((c) => c.type === "document" && c.id === liveId);
+		expect(last?.type === "document" ? last.content?.value : undefined).toEqual((await marked.storage.document(liveId as never, "current", ctx))!.value);
+		const everyEntry = (storage: typeof full.storage) => storage.scanEntries({ conversationId: 1 as never, order: "ascending" }, 100, undefined, ctx);
+		expect(await everyEntry(marked.storage)).toEqual(await everyEntry(full.storage));
 	});
 });

@@ -30,3 +30,18 @@ export class AmbiguousCommit extends Error {
 		this.backendPid = backendPid;
 	}
 }
+
+/** A batch that was written and never confirmed durable, with the Seq it was given. */
+export type UnconfirmedBatch = { readonly batchId: string; readonly seq: number };
+
+/**
+ * One storage call wrote several batches and could not confirm them: any first part of `batches` may have landed, not
+ * only all of them or none. `batchId` is the last one's.
+ */
+export class UnconfirmedCommit extends AmbiguousCommit {
+	readonly batches: readonly UnconfirmedBatch[];
+	constructor(batches: readonly UnconfirmedBatch[], options?: { cause?: unknown }) {
+		super(batches.at(-1)!.batchId, undefined, options);
+		this.batches = batches;
+	}
+}

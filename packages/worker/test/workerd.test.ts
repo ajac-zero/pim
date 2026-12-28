@@ -1,7 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Miniflare } from "miniflare";
-import { buildWorker } from "./support/build.ts";
+import { buildWorker, compatibilityDate } from "./support/build.ts";
 
 /**
  * The local workerd proof: the wrangler-built bundle loaded by Miniflare, its Durable
@@ -28,7 +28,7 @@ beforeAll(async () => {
 		],
 		modulesRoot: dir,
 		compatibilityFlags: ["nodejs_compat"],
-		compatibilityDate: "2025-04-01",
+		compatibilityDate,
 		durableObjects: { LIVE_RELAY: "LiveRelayDO", MAINTENANCE: "MaintenanceDO", RUNNER: "RunnerDO" },
 		r2Buckets: ["OBJECTS"],
 		bindings: { PIM_DATABASE_URL: "postgres://pim:pim@127.0.0.1:1/pim", PIM_PUBLIC_URL: "http://localhost:8787" },

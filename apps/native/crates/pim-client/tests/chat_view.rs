@@ -146,7 +146,59 @@ fn older_messages_are_prepended_without_duplicates_and_the_last_page_ends_the_hi
     let mut start = page(vec![message("1", "user", "a")]);
     start.next_before = None;
     view.prepend(&start);
-    assert_eq!(view.next_before, None);
+    assert_eq!((view.next_before, view.earlier), (None, Earlier::Idle));
+}
+
+#[test]
+fn a_cursor_that_stays_put_or_a_page_of_nothing_new_is_not_the_start_of_the_chat() {
+    let held = page(vec![message("5", "user", "e")]);
+    let answer = |messages: Vec<Value>, next: &str| {
+        let mut view = ChatView::from_page("c", &held, false);
+        let mut older = page(messages);
+        older.next_before = Some(next.into());
+        view.prepend(&older);
+        (view.next_before.unwrap(), view.earlier)
+    };
+    assert_eq!(answer(vec![message("4", "user", "d")], "m1"), ("m1".into(), Earlier::Failed));
+    assert_eq!(answer(vec![message("5", "user", "e")], "m0"), ("m0".into(), Earlier::Failed), "asking again goes on from the new cursor");
+    assert_eq!(answer(vec![message("4", "user", "d")], "m0"), ("m0".into(), Earlier::Idle));
+}
+
+#[test]
+fn a_newer_snapshot_keeps_the_older_pages_when_it_reaches_back_to_them() {
+    let ids = |view: &ChatView| view.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    let view = |from: u32, to: u32, next: &str| {
+        let mut snapshot = page((from..=to).map(|i| message(&i.to_string(), "user", "x")).collect());
+        snapshot.next_before = Some(next.into());
+        ChatView::from_page("c", &snapshot, false)
+    };
+    let held = view(1, 5, "before-1");
+
+    let mut newer = view(4, 7, "before-4");
+    newer.keep_older(&held);
+    assert_eq!(ids(&newer), ["1", "2", "3", "4", "5", "6", "7"]);
+    assert_eq!(newer.next_before.as_deref(), Some("before-1"));
+
+    // A failure stays with the cursor it was about, whether or not the snapshot starts where the held pages do.
+    let mut failed = held.clone();
+    failed.earlier = Earlier::Failed;
+    for from in [1, 4] {
+        let mut newer = view(from, 7, "page");
+        newer.keep_older(&failed);
+        assert_eq!((newer.next_before.as_deref(), newer.earlier), (Some("before-1"), Earlier::Failed), "from {from}");
+    }
+    let mut whole = view(1, 7, "page");
+    whole.next_before = None;
+    whole.keep_older(&failed);
+    assert_eq!((whole.next_before, whole.earlier), (None, Earlier::Idle));
+
+    // More arrived while away than a page holds: what is between would be missing.
+    let mut apart = view(9, 12, "before-9");
+    apart.keep_older(&held);
+    apart.keep_older(&failed);
+    assert_eq!(apart.earlier, Earlier::Idle, "another place to page from");
+    assert_eq!(ids(&apart), ["9", "10", "11", "12"]);
+    assert_eq!(apart.next_before.as_deref(), Some("before-9"));
 }
 
 #[test]
@@ -160,7 +212,7 @@ fn tool_progress_lines_are_kept_for_the_open_chat_only() {
 
 #[test]
 fn the_cache_keeps_the_most_recently_used_chats() {
-    let chat = |n: &str| CachedChat { messages: vec![], queue: vec![], next_before: None, live_cursor: Some(n.into()) };
+    let chat = |n: &str| CachedChat { messages: vec![], queue: vec![], next_before: None, earlier: Earlier::Idle, live_cursor: Some(n.into()) };
     let mut cache = ChatCache::new(3);
     for id in ["a", "b", "c"] {
         cache.put(id, chat(id));

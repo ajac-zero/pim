@@ -175,8 +175,11 @@ impl ConversationTree {
     /// Shows `id` under `parent` when what is shown there is no longer in the chat. An answer taken back to be tried
     /// again is still in the tree; what comes in its place must not stay hidden behind it.
     fn replace_gone(&mut self, parent: Option<&str>, id: &str, listed: &HashSet<String>) {
-        let Some(parent) = parent else { return };
-        let parent = Some(parent.to_string());
+        // At the root, only for a node that starts the tree: a view's first message may have others before it.
+        if parent.is_none() && self.nodes.get(id).is_none_or(|n| n.parent_id.is_some()) {
+            return;
+        }
+        let parent = parent.map(str::to_string);
         // Forks and compaction marks made here are not the server's to list.
         let local = |id: &str| id.starts_with("fork-") || id.starts_with("compact:");
         if self.active_child.get(&parent).is_some_and(|shown| !listed.contains(shown) && !local(shown)) {
@@ -185,6 +188,9 @@ impl ConversationTree {
     }
 
     fn upsert_server_node(&mut self, id: String, parent_id: Option<String>, kind: NodeKind, timestamp: i64, turn_index: usize) {
+        if let Some(parent) = &parent_id {
+            self.adopt(parent, &id);
+        }
         if let Some(existing) = self.nodes.get_mut(&id) {
             existing.kind = kind;
             existing.timestamp = timestamp;
@@ -192,6 +198,28 @@ impl ConversationTree {
             return;
         }
         self.insert_node(id, parent_id, kind, timestamp, turn_index, false);
+    }
+
+    /// Puts `id`, until now the first message loaded, after `parent`, which an older page brought.
+    fn adopt(&mut self, parent: &str, id: &str) {
+        match self.nodes.get_mut(id) {
+            Some(node) if node.parent_id.is_none() => node.parent_id = Some(parent.to_string()),
+            _ => return,
+        }
+        self.roots.retain(|r| r != id);
+        if let Some(p) = self.nodes.get_mut(parent) {
+            p.children.push(id.to_string());
+        }
+        self.active_child.entry(Some(parent.to_string())).or_insert_with(|| id.to_string());
+        // The path on screen started here: it now starts at the oldest message before it.
+        if self.active_child.get(&None).is_some_and(|shown| shown == id) {
+            let mut top = parent;
+            while let Some(above) = self.nodes.get(top).and_then(|n| n.parent_id.as_deref()) {
+                top = above;
+            }
+            let top = top.to_string();
+            self.active_child.insert(None, top);
+        }
     }
 
     /// Takes a node with nothing under it out of the tree, leaving its parent to show another child.
@@ -548,6 +576,35 @@ mod tests {
         assert!(tree.select_node(&fork_asst));
         let ids: Vec<&str> = tree.active_path().iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, vec!["m1", "m2", fork_user.as_str(), fork_asst.as_str()]);
+    }
+
+    #[test]
+    fn older_messages_join_the_path_on_screen_and_the_chosen_fork_stays() {
+        let view = |ids: std::ops::Range<u32>| {
+            let messages: Vec<_> = ids.map(|i| json!({ "id": i.to_string(), "role": if i % 2 == 0 { "assistant" } else { "user" }, "parts": [{ "type": "text", "text": "x" }], "timestamp": i })).collect();
+            ChatView::from_page("c1", &serde_json::from_value(json!({ "messages": messages })).unwrap(), false)
+        };
+        let path = |tree: &ConversationTree| tree.active_path().iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+        let mut tree = ConversationTree::new("c1");
+        tree.sync_from_chat(&view(5..9));
+        let fork = tree.add_reply_fork(Some("6"), "Another way".into(), 10);
+
+        tree.sync_from_chat(&view(3..9));
+        assert_eq!(path(&tree), ["3", "4", "5", "6", &fork]);
+        assert_eq!(tree.roots, ["3"]);
+
+        // A newer snapshot alone says nothing of what came before its first message.
+        tree.sync_from_chat(&view(7..9));
+        assert_eq!(path(&tree), ["3", "4", "5", "6", &fork]);
+
+        // One that does not reach back to what is held is shown by itself, until the pages between close the gap.
+        let mut tree = ConversationTree::new("c1");
+        tree.sync_from_chat(&view(1..5));
+        tree.sync_from_chat(&view(9..11));
+        assert_eq!(path(&tree), ["9", "10"]);
+        tree.sync_from_chat(&view(3..11));
+        assert_eq!(path(&tree), (1..11).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert_eq!(tree.roots, ["1"]);
     }
 
     #[test]

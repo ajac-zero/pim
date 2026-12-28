@@ -114,6 +114,16 @@ fn events_of(update: &LiveUpdate) -> Vec<(String, Value)> {
     vec![(kind.to_string(), update.data.clone())]
 }
 
+/// Where reading the page before the oldest loaded message stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Earlier {
+    #[default]
+    Idle,
+    Loading,
+    /// The request failed, or its answer got no further back: only the person asks again.
+    Failed,
+}
+
 /// One open chat: its committed messages, the answer being written, and what waits behind the run.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatView {
@@ -125,6 +135,7 @@ pub struct ChatView {
     pub queue: Vec<Queued>,
     /// Where older messages start; `None` once the first message is loaded.
     pub next_before: Option<String>,
+    pub earlier: Earlier,
     pub live_cursor: Option<String>,
     /// Whether the sidebar says the chat is at work (a tool call that writes nothing for a while still is).
     pub busy: bool,
@@ -162,9 +173,28 @@ impl ChatView {
     pub fn prepend(&mut self, page: &ChatPage) {
         let known: HashSet<String> = self.messages.iter().map(|m| m.id.clone()).collect();
         let mut older: Vec<Message> = page.messages.iter().filter(|m| !m.partial && !known.contains(&m.id)).cloned().collect();
+        // A cursor that stays put, or a page of nothing new, is not the start of the chat, and asking again by itself
+        // could go on for ever.
+        let stuck = page.next_before.is_some() && (page.next_before == self.next_before || older.is_empty());
+        self.earlier = if stuck { Earlier::Failed } else { Earlier::Idle };
         older.append(&mut self.messages);
         self.messages = older;
-        self.next_before = if page.next_before == self.next_before { None } else { page.next_before.clone() };
+        self.next_before = page.next_before.clone();
+    }
+
+    /// Keeps what paging had got to when a newer snapshot of the chat replaces `held`: the older pages, which join
+    /// where the snapshot's first message is among them, the cursor before them, and whether asking from it failed. A
+    /// snapshot that does not reach back that far would leave a gap, so it stands alone and the pages are read again.
+    pub fn keep_older(&mut self, held: &ChatView) {
+        // A snapshot of the whole chat has nothing to take.
+        if self.next_before.is_none() {
+            return;
+        }
+        let Some(first) = self.messages.first() else { return };
+        let Some(at) = held.messages.iter().position(|m| m.id == first.id) else { return };
+        self.messages.splice(0..0, held.messages[..at].iter().cloned());
+        self.next_before = held.next_before.clone();
+        self.earlier = held.earlier;
     }
 
     /// The sidebar says whether the chat is at work. A run that ended while the last answer is still on screen keeps it
@@ -250,6 +280,7 @@ pub struct CachedChat {
     pub messages: Vec<Message>,
     pub queue: Vec<Queued>,
     pub next_before: Option<String>,
+    pub earlier: Earlier,
     pub live_cursor: Option<String>,
 }
 
@@ -295,6 +326,13 @@ impl ChatCache {
 
 impl ChatView {
     pub fn to_cache(&self) -> CachedChat {
-        CachedChat { messages: self.messages.clone(), queue: self.queue.clone(), next_before: self.next_before.clone(), live_cursor: self.live_cursor.clone() }
+        CachedChat {
+            messages: self.messages.clone(),
+            queue: self.queue.clone(),
+            next_before: self.next_before.clone(),
+            // A request under way is the engine's to know about; only a failure outlasts the view.
+            earlier: if self.earlier == Earlier::Failed { Earlier::Failed } else { Earlier::Idle },
+            live_cursor: self.live_cursor.clone(),
+        }
     }
 }

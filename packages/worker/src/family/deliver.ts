@@ -30,9 +30,20 @@ export async function deliverRuntimeInbox(env: WorkerEnv, db: RuntimeDb, ownerId
 		[ownerId, FAMILY_HOLDER],
 	);
 	const inbox = new PartitionInbox(db);
+	/** A family that could not be reached keeps what follows in order, and holds up no other. */
+	const unreached = new Set<string>();
+	let failure: unknown;
+	let handed = 0;
 	for (const row of rows) {
-		if (row.public_chat_id !== null) await deliverToFamily(env, { commandId: row.command_id, ownerId, partitionId: row.partition_id, publicChatId: row.public_chat_id, piRequestId: row.pi_request_id, kind: row.kind, payload: row.payload });
-		await inbox.completeCommand(ownerId, row.partition_id, Number(row.seq));
+		if (unreached.has(row.partition_id)) continue;
+		try {
+			if (row.public_chat_id !== null) await deliverToFamily(env, { commandId: row.command_id, ownerId, partitionId: row.partition_id, publicChatId: row.public_chat_id, piRequestId: row.pi_request_id, kind: row.kind, payload: row.payload });
+			await inbox.completeCommand(ownerId, row.partition_id, Number(row.seq));
+			handed++;
+		} catch (error) {
+			unreached.add(row.partition_id);
+			failure = error;
+		}
 	}
 	// Writing the command marked the partition as needing a Runner, which it never does.
 	if (rows.length > 0) {
@@ -41,5 +52,6 @@ export async function deliverRuntimeInbox(env: WorkerEnv, db: RuntimeDb, ownerId
 			[...new Set(rows.map((row) => row.partition_id))],
 		]);
 	}
-	return rows.length;
+	if (failure !== undefined) throw failure;
+	return handed;
 }

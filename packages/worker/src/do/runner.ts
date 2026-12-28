@@ -285,13 +285,22 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			const inbox = new PartitionInbox(db);
 			this.#relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: this.#ownerId ? `worker-runner:${this.#ownerId}` : "worker-runner", ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), onError: (e) => console.error("relay", e), elsewhere: (command) => deliverToFamily(this.env, command) });
 		}
-		let handed = this.env.FAMILY && this.#ownerId ? await deliverRuntimeInbox(this.env, this.#relayDb!, this.#ownerId) : 0;
+		let handed = 0;
+		let undelivered = false;
+		if (this.env.FAMILY && this.#ownerId) {
+			// A failure here is tried again, and never holds up the commands the Gate admitted.
+			handed = await deliverRuntimeInbox(this.env, this.#relayDb!, this.#ownerId).catch((error: unknown) => {
+				console.error("relay", error);
+				undelivered = true;
+				return 0;
+			});
+		}
 		for (let pass = 0; pass < 100; pass++) {
 			const moved = await this.#relay.tick();
 			handed += moved;
 			if (moved === 0) break;
 		}
-		return { handed, pending: this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0, deferred: this.#relay.deferred > 0 };
+		return { handed, pending: undelivered || this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0, deferred: this.#relay.deferred > 0 };
 	}
 
 	/**

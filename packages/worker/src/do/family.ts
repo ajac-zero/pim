@@ -76,6 +76,7 @@ const ABORT_GRACE_MS = 10_000;
 const REVALIDATE_MS = 5_000;
 /** How long after a sidebar line or a socket could not be told it is tried again. */
 const RETELL_MS = 5_000;
+const RETELL_MAX_MS = 300_000;
 /** Events read at a time for the owner's sockets, and the largest sent with its hint rather than read back. */
 const RELAY_PAGE = 100;
 const RELAY_INLINE = 65_536;
@@ -122,6 +123,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	#reporting: Promise<void> = Promise.resolve();
 	/** Something PostgreSQL's side has to hear of: a chat finished, waits, or queued work for others. */
 	#wakeOwed = false;
+	/** Reports that failed in a row, which space out the next tries. */
+	#untold = 0;
 	/** Topics whose events have not reached the owner's sockets, and how far each has. */
 	readonly #unsent = new Set<string>();
 	readonly #sent = new Map<string, number>();
@@ -352,6 +355,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			if (status !== "deleting" && status !== "deleted") throw new RefusedError("Only an account being deleted is erased", "not_deleting");
 			return this.#serial(async () => {
 				await this.#close();
+				// Nothing still telling the sidebar or a socket writes after this.
+				await Promise.all([this.#announcing, this.#reporting]);
 				for (const socket of this.ctx.getWebSockets()) socket.close(1008, "account deleted");
 				this.#sockets.clear();
 				this.#dirty.clear();
@@ -892,7 +897,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	#sleepUntil(at: number | null): Promise<void> {
 		const search = this.#search.deadline();
 		// What the sidebar or a socket has not been told is tried again.
-		const owed = this.#unsent.size > 0 || this.#store.stale().length > 0 ? Date.now() + RETELL_MS : null;
+		const owed = this.#unsent.size > 0 || this.#store.stale().length > 0 ? Date.now() + Math.min(RETELL_MAX_MS, RETELL_MS * 2 ** this.#untold) : null;
 		const times = [at, search, owed].filter((time) => time !== null);
 		const due = times.length === 0 ? null : Math.min(...times);
 		return due === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(Math.max(due, Date.now() + ARM_AHEAD_MS));
@@ -928,6 +933,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 						const { busy, queued, compacting, compactionFailure } = status;
 						const context = busy ? undefined : await this.#context(status).catch(() => undefined);
 						await reportStatus(this.env, scope, { publicChatId: status.publicChatId, conversationId: status.conversationId, seq: this.#store.nextStatusSeq(), busy, summary: { queued, compacting, compactionFailure, ...context } });
+						this.#untold = 0;
 						if (!busy) this.#wakeOwed = true;
 					}
 					this.#store.reported(status.conversationId, status.version);
@@ -936,7 +942,10 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				this.#wakeOwed = false;
 				this.ctx.waitUntil(wakeRunner(this.env, scope.ownerId).catch(report));
 			})
-			.catch(report);
+			.catch((error: unknown) => {
+				this.#untold++;
+				report(error);
+			});
 		return this.#reporting;
 	}
 

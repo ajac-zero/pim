@@ -81,7 +81,7 @@ export class CommandRelay {
 			: await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3, $4)", [this.#deps.holder, this.#deps.batch ?? 20, this.#deps.leaseMs ?? 15_000, this.#deps.ownerId]);
 		this.#deferred = 0;
 		let handed = 0;
-		/** Partitions with a command held back this pass: what was admitted after it waits its turn. */
+		/** Families elsewhere with a command not delivered this pass: what was admitted after it waits its turn. */
 		const held = new Set<string>();
 		for (const row of rows) {
 			// Defence in depth: a scoped relay hands over none of another owner's commands, whatever the claim returned.
@@ -89,19 +89,14 @@ export class CommandRelay {
 				await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]).catch(() => undefined);
 				continue;
 			}
-			const family = `${row.owner_id}\n${row.partition_id}`;
 			try {
-				if (held.has(family)) {
+				if (held.has(row.partition_id)) {
 					await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]);
 					this.#deferred++;
-				} else if (await this.#hand(row)) handed++;
-				else {
-					held.add(family);
-					this.#deferred++;
-				}
+				} else if (await this.#hand(row, held)) handed++;
+				else this.#deferred++;
 			} catch (error) {
 				this.#deps.onError?.(error);
-				held.add(family);
 				// A failed hand is released for a retry: look again shortly rather than sleeping on it.
 				this.#deferred++;
 				await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]).catch(() => undefined);
@@ -110,7 +105,7 @@ export class CommandRelay {
 		return handed;
 	}
 
-	async #hand(row: Claimed): Promise<boolean> {
+	async #hand(row: Claimed, held: Set<string>): Promise<boolean> {
 		const owner = OwnerId.parse(row.owner_id);
 		const partition = PartitionId.parse(row.partition_id);
 		const chat = PublicChatId.parse(row.public_chat_id);
@@ -118,7 +113,13 @@ export class CommandRelay {
 		// A chat's partition is made on its first command, as a family; one that already exists (an imported home partition, which holds a person's first chat) is left as it is.
 		const known = await this.#deps.db.read<{ holder_id: string | null }>(owner, "SELECT holder_id FROM pim_runtime.partitions WHERE owner_id = $1 AND partition_id = $2", [owner, partition]);
 		if (!known.rowCount) await directory.createPartition(owner, { partitionId: partition, kind: "family" });
-		else if (known.rows[0]!.holder_id === FAMILY_HOLDER) return this.#handElsewhere(row);
+		else if (known.rows[0]!.holder_id === FAMILY_HOLDER) {
+			// Held until this one is delivered, whether it throws or cannot be handed.
+			held.add(row.partition_id);
+			const delivered = await this.#handElsewhere(row);
+			if (delivered) held.delete(row.partition_id);
+			return delivered;
+		}
 		// A fork is made in its family from its parent's conversation, so that is where its command goes; any other command goes to its own chat.
 		const route = await directory.routeChat(owner, row.kind === "fork" ? PublicChatId.parse(row.payload.parent) : chat);
 		if (!route) {

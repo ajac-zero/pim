@@ -38,10 +38,16 @@ impl SidebarState {
         self.sessions.retain(|s| s.id != chat_id);
     }
 
-    /// Older pages arriving after the first was subscribed join the list without undoing what Live said meanwhile: a
-    /// chat already listed keeps the newer of the two rows, and one deleted since is not brought back.
+    /// Older pages arriving after the first was subscribed join the list, and say where the next one starts.
     pub fn merge_older(&mut self, page: &SidebarPage, deleted: &HashSet<String>) {
-        for row in &page.sessions {
+        self.merge_rows(&page.sessions, deleted);
+        self.next_after = page.next_after.clone();
+    }
+
+    /// Rows read over HTTP join the list without undoing what Live said meanwhile: a chat already listed keeps the
+    /// newer of the two rows, and one deleted since is not brought back.
+    pub fn merge_rows(&mut self, rows: &[SidebarRow], deleted: &HashSet<String>) {
+        for row in rows {
             if deleted.contains(&row.chat_id) {
                 continue;
             }
@@ -50,7 +56,6 @@ impl SidebarState {
                 _ => self.upsert(row),
             }
         }
-        self.next_after = page.next_after.clone();
     }
 
     pub fn session(&self, id: &str) -> Option<&Session> {

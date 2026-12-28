@@ -149,6 +149,36 @@ real("a chat over its life", () => {
 		expect(await snapshot()).toMatchObject({ summary: { done: false, archived: false } });
 	});
 
+	it("pages through the Done chats alone, by title too, however many active chats are newer", async () => {
+		const make = async (title: string) => (await web.call("POST", "/api/sessions", { title })).json.id as string;
+		const [first, second, open] = [await make("Ledger first"), await make("Ledger second"), await make("Ledger open")];
+		for (const chat of [first, second]) expect((await web.call("POST", `/api/sessions/${chat}/done`)).status).toBe(200);
+		/** Every page of a query, one chat at a time. */
+		const pages = async (query: string) => {
+			const found: string[] = [];
+			let after = "";
+			do {
+				const { json } = await web.call("GET", `/api/snapshot/sidebar?limit=1${query}${after}`);
+				expect(json.sessions.length).toBeLessThanOrEqual(1);
+				expect(json.coding).toEqual([]);
+				found.push(...json.sessions.map((s: { chatId: string }) => s.chatId));
+				after = json.nextAfter ? `&after=${encodeURIComponent(json.nextAfter)}` : "";
+			} while (after);
+			return found;
+		};
+		// Live projects the chats a moment after they change.
+		await waitFor("both Done chats", async () => ((await pages("&done=1&q=LEDGER")).length === 2 ? true : undefined), 30_000);
+		expect((await pages("&done=1&q=LEDGER")).sort()).toEqual([first, second].sort());
+		expect(await pages("&done=1&q=ledger%20sec")).toEqual([second]);
+		// The search is the text as it is, not a pattern.
+		expect(await pages("&done=1&q=%25")).toEqual([]);
+		const done = await pages("&done=1");
+		expect(done).toEqual(expect.arrayContaining([first, second]));
+		expect(done).not.toContain(open);
+		expect((await web.call("POST", `/api/sessions/${first}/reopen`)).status).toBe(200);
+		await waitFor("the reopened chat to leave", async () => ((await pages("&done=1&q=ledger")).join() === second ? true : undefined), 30_000);
+	}, 90_000);
+
 	it("leaves a chat its agent marked Done with no unread mark, whatever it replied, and a run that does not mark it Done is unread as always", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Job scout" })).json.id;
 		const doneRow = async () => (await web.call("GET", "/api/sessions?done=true")).json.sessions.find((s: { id: string }) => s.id === chat);

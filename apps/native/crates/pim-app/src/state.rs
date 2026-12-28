@@ -21,6 +21,7 @@ use rune::{AppHandle, NativeView, TextEdit, Tx};
 
 use crate::agents::AgentsPage;
 use crate::attach::{AttachTarget, Attachment, FilePicker, UploadState};
+use crate::done::DoneView;
 use crate::hub::{CodingPage, FilesUi, MemoryPage, TriggersPage};
 use crate::mcp::McpPage;
 use crate::menubar::MenuBarSink;
@@ -421,6 +422,8 @@ pub struct Pim {
     pub transcript_window: usize,
     /// Max sidebar chat rows rendered per frame (expands via Show more).
     pub sidebar_limit: usize,
+    /// The sidebar's Done view (`done.rs`).
+    pub done_view: DoneView,
     /// A phone or tablet: touch targets, the platform's pickers, and nothing a computer alone can do.
     pub mobile: bool,
     /// The compact layout's sidebar drawer is out.
@@ -558,6 +561,7 @@ impl Pim {
             spin_phase: 0.0,
             transcript_window: 24,
             sidebar_limit: 36,
+            done_view: DoneView::default(),
             mobile: cfg!(mobile),
             drawer_open: false,
             preview_insets: None,
@@ -907,6 +911,7 @@ impl Pim {
         self.coding_ui = CodingPage::default();
         self.files_ui = FilesUi::default();
         self.agents_page = AgentsPage::default();
+        self.done_view = DoneView::default();
         self.images = ImageCache::default();
         self.palette = None;
         self.canvas.file = None;
@@ -942,6 +947,9 @@ impl Pim {
                     // Coding notices sent while the socket was down are gone.
                     if reconnected {
                         self.load_coding();
+                        if self.done_view.error.is_some() {
+                            self.load_done();
+                        }
                         // A request made while the connection was down may have failed.
                         self.meta_asked = None;
                     }
@@ -949,6 +957,11 @@ impl Pim {
                 Event::Sidebar(s) => {
                     self.alert_new_replies(&s);
                     self.sidebar = s;
+                }
+                Event::SidebarReloaded => {
+                    if self.done_view.open {
+                        self.restart_done();
+                    }
                 }
                 Event::Chat(c) => {
                     // A page tab leaves the chat followed and held, so what arrives meanwhile is taken in: coming back

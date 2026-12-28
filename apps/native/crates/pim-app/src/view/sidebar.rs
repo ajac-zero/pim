@@ -4,7 +4,7 @@
 
 use pim_client::model::{CodingThread, Session};
 use pim_client::vault::harness_name;
-use rune::{Color, El, ScrollSpec, col, el, row, text};
+use rune::{Color, El, ScrollSpec, Transition, col, el, row, text, text_input};
 
 use crate::state::{Pim, Popover};
 use crate::tabs::{PageKind, TabKind};
@@ -35,7 +35,8 @@ pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32, drawer: Option<f32>) -> 
     let pinned = pinned_chats_section(s, t, touch);
     let new_chat = new_chat_row(t, touch);
     let agents = agents_row(s, t, touch);
-    let chats = chat_list(s, t, touch);
+    let filter = chat_filter(s, t, touch);
+    let chats = if s.done_view.open { done_list(s, t, touch) } else { chat_list(s, t, touch) };
     let footer = sidebar_footer(s, t, touch);
 
     let mut sb = col()
@@ -53,6 +54,7 @@ pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32, drawer: Option<f32>) -> 
 
     sb.child(col().w_full().px(10.0).py(4.0).child(hairline_h(t)))
         .child(col().w_full().px(10.0).py(2.0).child(new_chat).child(agents))
+        .child(filter)
         .child(chats)
         .child(footer)
 }
@@ -397,7 +399,7 @@ fn pinned_chats_section(s: &Pim, t: &Tokens, touch: bool) -> Option<El> {
         .pinned_chats
         .iter()
         .filter_map(|id| s.sidebar.sessions.iter().find(|c| c.id == *id))
-        .filter(|c| !c.done || active_chat == Some(c.id.as_str()))
+        .filter(|c| !c.done || (!s.done_view.open && active_chat == Some(c.id.as_str())))
         .collect();
 
     if pinned.is_empty() {
@@ -488,6 +490,118 @@ fn chat_list(s: &Pim, t: &Tokens, touch: bool) -> El {
     let remaining_sessions = total_sessions.saturating_sub(limit);
     sessions.truncate(limit);
 
+    let mut list = dated_chats(s, sessions, t, touch);
+    if remaining_sessions > 0 {
+        list = list.child(
+            list_button("sidebar-show-more", "Show more chats", format!("Show more ({remaining_sessions})"), touch, t)
+                .on_press(|s: &mut Pim| s.sidebar_limit = s.sidebar_limit.saturating_add(36)),
+        );
+    }
+    scrolled("sidebar-chats", list)
+}
+
+/// Which chats the list below shows: the active ones, or the Done ones.
+fn chat_filter(s: &Pim, t: &Tokens, touch: bool) -> El {
+    let done = s.done_view.open;
+    let pill = |key: &str, label: String, on: bool| {
+        row()
+            .key(key.to_string())
+            .h(if touch { 40.0 } else { 26.0 })
+            .px(if touch { 18.0 } else { 10.0 })
+            .radius(if touch { 20.0 } else { 13.0 })
+            .center()
+            .role("button")
+            .label(label.clone())
+            .checked(on)
+            .focusable(true)
+            .fill(if on { t.frame_active } else { Color::TRANSPARENT })
+            .hover_fill(if on { t.frame_active } else { t.frame_tile_hover })
+            .child(text(label).font(font(if touch { 14.0 } else { 11.5 }, 600.0)).color(if on { t.foreground } else { t.muted_foreground }))
+    };
+    // The count is of the Done chats found so far, marked when Pim may hold more.
+    let label =
+        if done && s.done_view.read { format!("Done {}{}", s.done_chats().len(), if s.done_view.has_more() { "+" } else { "" }) } else { "Done".to_string() };
+    row()
+        .key("chat-filter")
+        .w_full()
+        .px(10.0)
+        .pt(4.0)
+        .gap(4.0)
+        .child(pill("chats-filter-active", "Chats".to_string(), !done).on_press(|s: &mut Pim| s.set_done_view(false)))
+        .child(pill("chats-filter-done", label, done).on_press(|s: &mut Pim| s.set_done_view(true)))
+}
+
+/// The Done view: a search over every Done chat, the ones found, and whether there are more, or why they can't be read.
+fn done_list(s: &Pim, t: &Tokens, touch: bool) -> El {
+    let view = &s.done_view;
+    let search = row()
+        .w_full()
+        .h(if touch { 44.0 } else { 30.0 })
+        .px(if touch { 16.0 } else { 10.0 })
+        .gap(8.0)
+        .radius(if touch { 22.0 } else { 8.0 })
+        .continuous_corners()
+        .center_y()
+        .fill(t.frame_tile)
+        .child(icon_el(LucideIcon::Search, if touch { 17.0 } else { 13.0 }, t.muted_foreground))
+        .child(
+            text_input(&view.search, font(if touch { 15.0 } else { 12.5 }, 400.0))
+                .key("done-search")
+                .label("Search done chats")
+                .placeholder("Search done chats", t.muted_foreground)
+                .color(t.foreground)
+                .grow(1.0)
+                .on_edit(|s: &mut Pim| &mut s.done_view.search),
+        );
+
+    let mut chats = s.done_chats();
+    let found = chats.len();
+    chats.truncate(view.limit);
+    let mut list = dated_chats(s, chats, t, touch);
+    let note = |key: &str, words: String| {
+        row().key(key.to_string()).w_full().px(8.0).py(6.0).center().child(text(words).font(font(12.0, 400.0)).color(t.muted_foreground).wrap())
+    };
+    if let Some(error) = &view.error {
+        list = list
+            .child(note("done-error", error.clone()))
+            .child(list_button("done-retry", "Retry", "Retry".to_string(), touch, t).on_press(|s: &mut Pim| s.load_done()));
+    } else if view.loading || !view.read || (found == 0 && view.pending()) {
+        list = list.child(note("done-loading", "Loading…".to_string()));
+    } else if found > view.limit || view.has_more() {
+        list = list.child(list_button("done-show-more", "Show more done chats", "Show more".to_string(), touch, t).on_press(|s: &mut Pim| s.show_more_done()));
+    } else if found == 0 {
+        let words = if view.search.text.trim().is_empty() { "No done chats yet" } else { "No done chats match" };
+        list = list.child(note("done-empty", words.to_string()));
+    }
+
+    let search = col().w_full().px(10.0).pt(6.0).child(search);
+    col().key("sidebar-done").transition(Transition::none()).w_full().grow(1.0).min_h(0.0).child(search).child(scrolled("sidebar-done-chats", list))
+}
+
+/// A quiet full-width button at the foot of a chat list.
+fn list_button(key: &str, label: &str, words: String, touch: bool, t: &Tokens) -> El {
+    row()
+        .key(key.to_string())
+        .w_full()
+        .h(tall(touch, 30.0))
+        .px(8.0)
+        .radius(8.0)
+        .center()
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .hover_fill(t.frame_tile_hover)
+        .child(text(words).font(font(11.5, 500.0)).color(t.muted_foreground))
+}
+
+/// A chat list's scrolling column. Switching between lists swaps them at once: a fade would draw one over the other.
+fn scrolled(key: &str, list: El) -> El {
+    col().key(key.to_string()).transition(Transition::none()).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list)
+}
+
+/// Chats in the order given, under how long ago each was last active.
+fn dated_chats(s: &Pim, sessions: Vec<&Session>, t: &Tokens, touch: bool) -> El {
+    let active_chat = s.active_chat_id();
     let now = s.now();
     let mut today = Vec::new();
     let mut yesterday = Vec::new();
@@ -513,9 +627,9 @@ fn chat_list(s: &Pim, t: &Tokens, touch: bool) -> El {
         if group.is_empty() {
             continue;
         }
-        let mut sec = col().w_full().gap(2.0).child(section_label(label, touch, 2.0, t));
+        let mut sec = col().key(format!("chats-{label}")).w_full().gap(2.0).child(section_label(label, touch, 2.0, t));
         for sess in group {
-            let is_active = active_chat.as_deref() == Some(sess.id.as_str());
+            let is_active = active_chat == Some(sess.id.as_str());
             sec = sec.child(chat_row(s, sess, is_active, false, touch, t));
             for thread in subthreads(s, &sess.id) {
                 sec = sec.child(subthread_row(s, thread, touch, t));
@@ -523,31 +637,7 @@ fn chat_list(s: &Pim, t: &Tokens, touch: bool) -> El {
         }
         list = list.child(sec);
     }
-    if remaining_sessions > 0 {
-        list = list.child(
-            row()
-                .key("sidebar-show-more")
-                .w_full()
-                .h(tall(touch, 30.0))
-                .px(8.0)
-                .radius(8.0)
-                .center()
-                .role("button")
-                .label("Show more chats")
-                .focusable(true)
-                .hover_fill(t.frame_tile_hover)
-                .child(text(format!("Show more ({remaining_sessions})")).font(font(11.5, 500.0)).color(t.muted_foreground))
-                .on_press(|s: &mut Pim| s.sidebar_limit = s.sidebar_limit.saturating_add(36)),
-        );
-    }
-
-    col()
-        .key("sidebar-chats")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(list)
+    list
 }
 
 fn chat_row(s: &Pim, sess: &Session, active: bool, _pinned: bool, touch: bool, t: &Tokens) -> El {

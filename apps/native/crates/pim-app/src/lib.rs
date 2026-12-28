@@ -6,6 +6,7 @@ mod agents;
 mod app;
 mod attach;
 mod background;
+mod done;
 mod hub;
 mod icons;
 mod images;

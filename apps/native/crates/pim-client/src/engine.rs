@@ -19,7 +19,7 @@ use tungstenite::{Message as WsMessage, WebSocket};
 use crate::api::Client;
 use crate::error::Error;
 use crate::live::*;
-use crate::model::{ChatPage, SidebarPage};
+use crate::model::{ChatPage, SidebarPage, SidebarRow};
 use crate::view::*;
 
 /// How many messages the first page of a chat holds, and how many chats the sidebar loads.
@@ -54,6 +54,8 @@ pub enum Event {
     /// The socket itself opened or closed.
     Connection(bool),
     Sidebar(Arc<SidebarState>),
+    /// The sidebar was read again from the start: rows merged with [`Engine::merge_sidebar`] are gone.
+    SidebarReloaded,
     /// The open chat changed (loaded, streamed to, or its messages were retried away).
     Chat(Arc<ChatView>),
     /// A notification, an approval, a setting, a file: told once, so a UI that missed it reads what it shows again.
@@ -76,6 +78,7 @@ enum Msg {
     Forget(String),
     Snapshot { topic: String, ask: u64, reason: SnapshotReason, result: Box<Result<Loaded, Error>> },
     SidebarOlder(SidebarPage),
+    MergeSidebar(Vec<SidebarRow>),
     Older { chat: String, result: Box<Result<ChatPage, Error>> },
     Socket(Box<Result<Ws, Error>>),
 }
@@ -122,6 +125,11 @@ impl Engine {
     /// Loads the page of messages before the first one of the open chat.
     pub fn load_earlier(&self) {
         let _ = self.tx.send(Msg::LoadEarlier);
+    }
+
+    /// Adds rows the UI read itself, such as older Done chats, to the list Live keeps up to date.
+    pub fn merge_sidebar(&self, rows: Vec<SidebarRow>) {
+        let _ = self.tx.send(Msg::MergeSidebar(rows));
     }
 
     /// Asks the server for something that is not a topic, such as watching a file. Dropped when the socket is not open.
@@ -381,6 +389,12 @@ impl Inner {
                     self.emit(Event::Sidebar(Arc::new(self.sidebar.clone())));
                 }
             }
+            Msg::MergeSidebar(rows) => {
+                if self.sidebar_loaded {
+                    self.sidebar.merge_rows(&rows, &self.deleted);
+                    self.emit(Event::Sidebar(Arc::new(self.sidebar.clone())));
+                }
+            }
             Msg::Older { chat, result } => match *result {
                 Ok(page) => {
                     if let Some(view) = self.chat.as_mut().filter(|c| c.id == chat) {
@@ -551,13 +565,19 @@ impl Inner {
     fn snapshot_arrived(&mut self, topic: &str, ask: u64, reason: SnapshotReason, result: Result<Loaded, Error>) {
         let outcome = match result {
             Ok(Loaded::Sidebar(page)) => {
+                // An open Done chat from far back in the list is not on the first page; it stays, so it still says it is Done.
+                let open = self.chat.as_ref().and_then(|c| self.sidebar.session(&c.id)).filter(|s| s.done).cloned();
                 self.sidebar = SidebarState::from_page(&page);
+                if let Some(open) = open.filter(|o| self.sidebar.session(&o.id).is_none()) {
+                    self.sidebar.sessions.push(open);
+                }
                 self.sidebar_loaded = true;
                 self.deleted.clear();
                 if let Some(chat) = self.chat.as_mut() {
                     chat.busy = self.sidebar.session(&chat.id).is_some_and(|s| s.busy);
                 }
                 self.emit(Event::Sidebar(Arc::new(self.sidebar.clone())));
+                self.emit(Event::SidebarReloaded);
                 SnapshotResult::Loaded { live_cursor: page.live_cursor }
             }
             Ok(Loaded::Chat(page)) => {

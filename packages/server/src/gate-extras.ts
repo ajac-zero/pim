@@ -46,7 +46,9 @@ export function snapshotRoutes(pool: Pool): Route[] {
 			run: async ({ app, principal, url }): Promise<Reply> => {
 				const p = await principal();
 				await app.identity.authz.enforce(p, "api:read");
-				const page = await sidebarPage(pool, p.ownerId, { after: url.searchParams.get("after"), ...(limit(url) === undefined ? {} : { limit: limit(url)! }) });
+				const done = url.searchParams.get("done") === "1";
+				const query = url.searchParams.get("q");
+				const page = await sidebarPage(pool, p.ownerId, { after: url.searchParams.get("after"), done, query, ...(limit(url) === undefined ? {} : { limit: limit(url)! }) });
 				// What the person renamed, deleted or has read is kept on the chat itself; the projection learns of it only from the runtime. The chat's agent (the
 				// default agent when it has none of its own, a temporary agent's name for its chat), its own model and when it began are in the application's table too, and ride in the row's summary,
 				// where the app reads them from.
@@ -66,7 +68,8 @@ export function snapshotRoutes(pool: Pool): Route[] {
 				// The projection learns of a chat only when the Runner first commits to it, a moment after the chat is made. Until then a new chat
 				// (a chat that was just made) is listed from the application's own table, so the page opening it finds it.
 				// Tagged chats also load here regardless of age or pagination, retaining their full projected state.
-				if (!url.searchParams.has("after")) {
+				// A Done or searched page holds only what was asked for.
+				if (!url.searchParams.has("after") && !done && !query) {
 					const known = new Set(sessions.map((s) => s.chatId));
 					const fresh = await chats("c.deleted_at IS NULL AND (cardinality(c.tags) > 0 OR c.public_chat_id IN (SELECT public_chat_id FROM pim_app.conversations WHERE deleted_at IS NULL AND archived_at IS NULL AND kind = 'normal' AND updated_at > now() - interval '10 minutes' ORDER BY updated_at DESC LIMIT 20)) ORDER BY c.updated_at DESC", []);
 					for (const r of fresh) if (!known.has(r.id) && !kept.has(r.id)) sessions.unshift({

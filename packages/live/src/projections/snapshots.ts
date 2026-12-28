@@ -113,10 +113,10 @@ export function transcriptPage(pool: Pool, ownerId: string, id: string, options:
 	);
 }
 
-/** The most recently active chats and coding threads, with the sidebar topic's cursor. */
-export function sidebarPage(pool: Pool, ownerId: string, options: { after?: string | null; limit?: number } = {}): Promise<SidebarPage> {
+/** The most recently active chats and coding threads, with the sidebar topic's cursor. `done` lists only the Done chats and `query` only those whose title holds it, so both page through every chat there is; neither lists coding threads. */
+export function sidebarPage(pool: Pool, ownerId: string, options: { after?: string | null; limit?: number; done?: boolean; query?: string | null } = {}): Promise<SidebarPage> {
 	const limit = clamp(options.limit);
-	const includeCoding = !options.after;
+	const includeCoding = !options.after && !options.done && !options.query;
 	const [afterAt, afterId] = options.after ? [Number(options.after.slice(0, options.after.indexOf(":"))), options.after.slice(options.after.indexOf(":") + 1)] : [null, null];
 	return withOwner(
 		pool,
@@ -129,6 +129,9 @@ export function sidebarPage(pool: Pool, ownerId: string, options: { after?: stri
 					SELECT chat_id, title, busy, unread, stalled, updated_at, summary
 					FROM pim_projection.sidebar_session_projection
 					WHERE owner_id = $1 AND ($2::bigint IS NULL OR (updated_at, chat_id) < ($2::bigint, $3::text))
+						-- A row projected before Done says \`archived\`.
+						AND (NOT $8::boolean OR coalesce(summary->>'done', summary->>'archived') = 'true')
+						AND ($9::text IS NULL OR strpos(lower(title), lower($9::text)) > 0)
 					ORDER BY updated_at DESC, chat_id DESC
 					LIMIT $4
 				),
@@ -154,7 +157,7 @@ export function sidebarPage(pool: Pool, ownerId: string, options: { after?: stri
 						'[]'::json
 					) AS coding,
 					(SELECT json_build_object('partition_id', partition_id, 'projection_version', projection_version, 'commit_seq', commit_seq::text) FROM cursor_row) AS cursor`,
-				[ownerId, afterAt, afterId, limit + 1, includeCoding, limit, SIDEBAR_TOPIC],
+				[ownerId, afterAt, afterId, limit + 1, includeCoding, limit, SIDEBAR_TOPIC, options.done ?? false, options.query || null],
 			);
 			const result = rows[0];
 			const allSessions = result?.sessions ?? [];

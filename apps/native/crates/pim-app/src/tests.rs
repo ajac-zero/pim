@@ -22,6 +22,7 @@ mod attach;
 mod codemode;
 mod coding;
 mod context;
+mod done;
 mod followup;
 mod mcp;
 mod notice;

@@ -121,7 +121,7 @@ async function snapshotPage(hub: LiveHub, pool: Pool, request: LiveRequest): Pro
 	const parts = url.pathname.split("/").filter(Boolean);
 	const method = liveMethodOf(request);
 	if (method === "GET" && parts[0] === "snapshot" && parts[1] === "sidebar") {
-		return { status: 200, body: await sidebarPage(pool, ownerId, { after: url.searchParams.get("after"), ...(limit === undefined ? {} : { limit }) }) };
+		return { status: 200, body: await sidebarPage(pool, ownerId, { after: url.searchParams.get("after"), done: url.searchParams.get("done") === "1", query: url.searchParams.get("q"), ...(limit === undefined ? {} : { limit }) }) };
 	}
 	if (method === "GET" && parts[0] === "snapshot" && (parts[1] === "chat" || parts[1] === "coding") && parts[2]) {
 		return { status: 200, body: await transcriptPage(pool, ownerId, decodeURIComponent(parts[2]), { kind: parts[1], before: url.searchParams.get("before"), ...(limit === undefined ? {} : { limit }) }) };

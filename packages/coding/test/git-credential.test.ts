@@ -432,12 +432,15 @@ it("verifies TLS certificates on proxied HTTPS credential renewal and fails clos
 		expect(untrusted.stdout).toBe("");
 		expect(untrusted.stderr).not.toContain("pimgit_");
 		expect(renewals).toBe(0);
-		// With NODE_EXTRA_CA_CERTS trusting the broker CA, the exact same helper renews and outputs the rotated grant.
-		const trusted = await invoke({ NODE_EXTRA_CA_CERTS: cert });
-		expect(trusted.code).toBe(0);
-		expect(trusted.stdout).toBe(`username=pim\npassword=${token}\n\n`);
-		expect(trusted.stderr).toBe("");
-		expect(renewals).toBe(1);
+		// With NODE_EXTRA_CA_CERTS trusting the broker CA, repeated proxied HTTPS renewals succeed reliably
+		// without tripping Node's onSocketNT hasPendingRead guard during TLS handshake.
+		for (let i = 1; i <= 10; i++) {
+			const trusted = await invoke({ NODE_EXTRA_CA_CERTS: cert });
+			expect(trusted.code).toBe(0);
+			expect(trusted.stdout).toBe(`username=pim\npassword=${token}\n\n`);
+			expect(trusted.stderr).toBe("");
+			expect(renewals).toBe(i);
+		}
 	} finally {
 		for (const socket of tunnels) socket.destroy();
 		tlsServer.closeAllConnections();

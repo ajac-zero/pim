@@ -30,6 +30,7 @@ async function post(base, path, token, payload) {
  const proxy = proxyValue ? new URL(proxyValue) : null;
  const signal = AbortSignal.timeout(15000);
  let agent;
+ let tlsSocket;
  if (proxy && target.protocol === "https:") {
   const socket = await new Promise((resolve, reject) => {
    const connect = (proxy.protocol === "https:" ? https : http).request(proxy, {
@@ -42,8 +43,27 @@ async function post(base, path, token, payload) {
    connect.on("error", reject);
    connect.end();
   });
+  // Finish the TLS handshake before handing the tunnel to https.request: a TLSSocket over an
+  // already-connected CONNECT socket has connecting=false while handshaking, so Node's onSocketNT
+  // hasPendingRead guard can mistake an arriving ServerHello for unsolicited HTTP data (ECONNRESET).
+  tlsSocket = await new Promise((resolve, reject) => {
+   if (signal.aborted) { socket.destroy(); return reject(signal.reason); }
+   const secured = tls.connect({ socket, servername: target.hostname });
+   const cleanup = () => {
+    signal.removeEventListener("abort", onAbort);
+    secured.removeListener("error", onError);
+    secured.removeListener("close", onClose);
+   };
+   const onAbort = () => { cleanup(); secured.destroy(); reject(signal.reason); };
+   const onError = (error) => { cleanup(); secured.destroy(); reject(error); };
+   const onClose = () => { cleanup(); reject(new Error("tls closed")); };
+   signal.addEventListener("abort", onAbort, { once: true });
+   secured.once("error", onError);
+   secured.once("close", onClose);
+   secured.once("secureConnect", () => { cleanup(); resolve(secured); });
+  });
   agent = new https.Agent();
-  agent.createConnection = () => tls.connect({ socket, servername: target.hostname });
+  agent.createConnection = () => tlsSocket;
  }
  const data = payload === undefined ? null : JSON.stringify(payload);
  try {
@@ -80,6 +100,7 @@ async function post(base, path, token, payload) {
   });
  } finally {
   agent?.destroy();
+  tlsSocket?.destroy();
  }
 }
 // A fresh grant of the same repository and scope, saved for the next call. Concurrent helpers may replace one another's equally scoped grants.

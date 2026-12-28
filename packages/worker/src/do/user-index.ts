@@ -15,6 +15,9 @@ export const userIndexName = (ownerId: string): string => `${PREFIX}${ownerId}`;
  *
  * It is reached only by RPC from trusted code and has no `fetch`: whoever calls passes the owner of an authenticated
  * principal, and `search` takes the guard that decides what may be shown. No binding or route leads here yet.
+ *
+ * What a rebuild leaves behind is reclaimed one bounded step per alarm, so requests are served in between and a step that
+ * is cut short is done again.
  */
 export class UserIndexDO extends DurableObject<WorkerEnv> {
 	readonly #sink: SearchSink;
@@ -25,16 +28,32 @@ export class UserIndexDO extends DurableObject<WorkerEnv> {
 		// A name of another shape is nobody's: no owner's id is empty.
 		const ownerId = name?.startsWith(PREFIX) ? name.slice(PREFIX.length) : "";
 		this.#sink = new SearchSink(ctx.storage as unknown as SinkStorage, name === undefined ? {} : { ownerId });
+		// Should an alarm ever be lost, the next wake arms another.
+		ctx.blockConcurrencyWhile(() => this.#scheduleReclaim()).catch(() => undefined);
 	}
 
-	apply(...args: Parameters<SearchSink["apply"]>) {
-		return this.#sink.apply(...args);
+	async alarm(): Promise<void> {
+		this.#sink.reclaim();
+		await this.#scheduleReclaim();
+	}
+
+	async #scheduleReclaim(): Promise<void> {
+		if (this.#sink.reclaimPending() && (await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now());
+	}
+
+	/** A delivered batch can abandon another family's rebuild, so it too may leave rows to reclaim. */
+	async apply(...args: Parameters<SearchSink["apply"]>) {
+		const result = this.#sink.apply(...args);
+		await this.#scheduleReclaim();
+		return result;
 	}
 	search(...args: Parameters<SearchSink["search"]>) {
 		return this.#sink.search(...args);
 	}
-	beginRebuild(...args: Parameters<SearchSink["beginRebuild"]>) {
-		return this.#sink.beginRebuild(...args);
+	async beginRebuild(...args: Parameters<SearchSink["beginRebuild"]>) {
+		const result = this.#sink.beginRebuild(...args);
+		await this.#scheduleReclaim();
+		return result;
 	}
 	stageSnapshot(...args: Parameters<SearchSink["stageSnapshot"]>) {
 		return this.#sink.stageSnapshot(...args);
@@ -42,8 +61,10 @@ export class UserIndexDO extends DurableObject<WorkerEnv> {
 	sealRebuild(...args: Parameters<SearchSink["sealRebuild"]>) {
 		return this.#sink.sealRebuild(...args);
 	}
-	commitRebuild(...args: Parameters<SearchSink["commitRebuild"]>) {
-		return this.#sink.commitRebuild(...args);
+	async commitRebuild(...args: Parameters<SearchSink["commitRebuild"]>) {
+		const result = this.#sink.commitRebuild(...args);
+		await this.#scheduleReclaim();
+		return result;
 	}
 }
 
@@ -57,16 +78,17 @@ export interface UserIndexNamespace {
 }
 
 /**
- * The transport's consumer: delivers one batch to its owner's index. `applied`, `staged` and `duplicate` are to be
- * acknowledged; a `gap` retried once the batches from `replayFrom` are sent; a `rejected` one set aside, since sending it
- * again cannot help. A failure to reach the object is thrown, and worth retrying. Malformed input never creates an object.
+ * The transport's consumer: delivers one batch to its owner's index, and says by `delivery` what to do with the message
+ * (`ApplyResult`). Only `ack` may remove it. A `retry` must not count towards a limit that drops or dead-letters it: a
+ * rebuild can hold a batch `staged` for as long as it runs. A failure to reach the object is thrown, and is a retry too.
+ * Malformed input never creates an object.
  */
 export async function consumeFamilyBatch(index: UserIndexNamespace, message: unknown): Promise<ApplyResult> {
 	let batch: FamilyBatch;
 	try {
 		batch = parseFamilyBatch(message);
 	} catch (error) {
-		if (error instanceof SinkContractError) return { status: "rejected", reason: "invalid", detail: error.message };
+		if (error instanceof SinkContractError) return { status: "rejected", reason: "invalid", detail: error.message, delivery: "set_aside" };
 		throw error;
 	}
 	return index.getByName(userIndexName(batch.ownerId)).apply(batch);

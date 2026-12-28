@@ -5,20 +5,21 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, describe, expect, it } from "vitest";
 import { type Change, type FamilyBatch, MAX_BATCH_TEXT_BYTES, MAX_CHANGES, MAX_TEXT_BYTES, chatRevision, messageRevision } from "../src/sink/contract.ts";
-import { SearchSink, type SearchGuard, type SearchHit, type SinkStorage } from "../src/sink/search-sink.ts";
+import { RECLAIM_ROWS, RECLAIM_TEXT_BYTES, SearchSink, type SearchGuard, type SearchHit, type SinkStorage } from "../src/sink/search-sink.ts";
 
 const ANA = "o_ana";
 const F1 = "0f0f0f0f-0000-4000-8000-000000000001";
 const F2 = "0f0f0f0f-0000-4000-8000-000000000002";
 
-/** A Durable Object's storage, as the sink uses it, over `node:sqlite`. `failOn` makes a matching statement throw. */
+/** A Durable Object's storage, as the sink uses it, over `node:sqlite`. `failOn` makes a matching statement throw, after `failSkip` of them. */
 function sqlite(path = ":memory:") {
 	const db = new DatabaseSync(path);
-	const storage: SinkStorage & { db: DatabaseSync; failOn?: RegExp } = {
+	const storage: SinkStorage & { db: DatabaseSync; failOn?: RegExp; failSkip: number } = {
 		db,
+		failSkip: 0,
 		sql: {
 			exec<T>(query: string, ...bindings: (string | number | null)[]) {
-				if (storage.failOn?.test(query)) throw new Error("disk I/O error");
+				if (storage.failOn?.test(query) && storage.failSkip-- <= 0) throw new Error("disk I/O error");
 				const rows = db.prepare(query).all(...bindings) as T[];
 				return { toArray: () => rows };
 			},
@@ -90,7 +91,7 @@ function world(storage = sqlite()) {
 	const send = (changes: Change[], familyId = F1) => {
 		const seq = (next.get(familyId) ?? 0) + 1;
 		const result = sink.apply(batch(seq, changes, familyId));
-		expect(result).toEqual({ status: "applied", seq });
+		expect(result).toEqual({ status: "applied", delivery: "ack", seq });
 		next.set(familyId, seq);
 		truth.apply(changes);
 	};
@@ -115,6 +116,27 @@ const hitsOf = async (sink: SearchSink, query: string, guard: SearchGuard): Prom
 	if (page.status !== "ok") throw new Error(page.detail);
 	return page.hits;
 };
+
+/** Reclaims until nothing obsolete is left, and says how many chunks that took. */
+function drain(sink: SearchSink): number {
+	let chunks = 0;
+	while (sink.reclaimPending()) {
+		sink.reclaim();
+		if (++chunks > 10_000) throw new Error("reclaim does not finish");
+	}
+	return chunks;
+}
+
+const count = (storage: ReturnType<typeof sqlite>, table: "sink_doc" | "sink_fts" | "sink_claim" | "sink_obsolete") => (storage.db.prepare(`SELECT count(*) AS rows FROM ${table}`).get() as { rows: number }).rows;
+
+/** Stages a whole snapshot, sealed. */
+function begin(sink: SearchSink, snapshotSeq: number, changes: Change[] = [], familyId = F1): string {
+	const started = sink.beginRebuild(ANA, familyId, snapshotSeq);
+	if (started.status !== "ok") throw new Error(started.detail);
+	if (changes.length > 0) expect(sink.stageSnapshot(ANA, familyId, started.rebuildId, changes)).toEqual({ status: "ok" });
+	expect(sink.sealRebuild(ANA, familyId, started.rebuildId)).toMatchObject({ status: "ok" });
+	return started.rebuildId;
+}
 
 /** Everything the database holds as text, to show what a delete leaves behind. */
 const storedText = (storage: ReturnType<typeof sqlite>) => (storage.db.prepare("SELECT body FROM sink_fts").all() as { body: string }[]).map((row) => row.body).join("\n");
@@ -151,15 +173,6 @@ describe("what search finds", () => {
 		expect(storage.db.prepare("SELECT chat_id, message_id, revision, role, agent_id, updated_at FROM sink_doc WHERE chat_id = 'c2' OR message_id = '1' AND chat_id = 'c1' ORDER BY chat_id").all()).toEqual(
 			[["c1", "1"], ["c2", ""]].map(([chat_id, message_id]) => ({ chat_id, message_id, revision: null, role: null, agent_id: null, updated_at: null })),
 		);
-	});
-
-	it("takes a deleted word out of the index's pages too", () => {
-		const { storage, send } = world();
-		const pages = () => (storage.db.prepare("SELECT block FROM sink_fts_data").all() as { block: Uint8Array }[]).some((row) => Buffer.from(row.block).includes("zyzzyva"));
-		send([chat("c1", "Words"), message("c1", "1", "zyzzyva")]);
-		expect(pages()).toBe(true);
-		send([dropMessage("c1", "1")]);
-		expect(pages()).toBe(false);
 	});
 
 	it("does not show a message until its chat is there", async () => {
@@ -286,16 +299,16 @@ describe("receiving batches", () => {
 		const { sink, truth } = world();
 		const batches = [batch(1, [chat("c1", "Seq")]), batch(2, [message("c1", "1", "first gnu")]), batch(3, [message("c1", "1", "second gnu")]), batch(4, [dropMessage("c1", "1")])];
 		for (const b of batches) truth.apply(b.changes);
-		expect(sink.apply(batches[2]!)).toEqual({ status: "gap", seq: 0, replayFrom: 1 });
-		expect(sink.apply(batches[0]!)).toEqual({ status: "applied", seq: 1 });
-		expect(sink.apply(batches[2]!)).toEqual({ status: "gap", seq: 1, replayFrom: 2 });
-		expect(sink.apply(batches[1]!)).toEqual({ status: "applied", seq: 2 });
-		expect(sink.apply(batches[2]!)).toEqual({ status: "applied", seq: 3 });
+		expect(sink.apply(batches[2]!)).toEqual({ status: "gap", delivery: "retry", seq: 0, replayFrom: 1 });
+		expect(sink.apply(batches[0]!)).toEqual({ status: "applied", delivery: "ack", seq: 1 });
+		expect(sink.apply(batches[2]!)).toEqual({ status: "gap", delivery: "retry", seq: 1, replayFrom: 2 });
+		expect(sink.apply(batches[1]!)).toEqual({ status: "applied", delivery: "ack", seq: 2 });
+		expect(sink.apply(batches[2]!)).toEqual({ status: "applied", delivery: "ack", seq: 3 });
 		// A redelivery, with the fields in another order, changes nothing and does not undo what came after it.
 		const redelivered = JSON.parse(JSON.stringify(batches[1], ["changes", "v", "text", "type", "role", "seq", "updatedAt", "messageId", "chatId", "familyId", "ownerId"])) as FamilyBatch;
-		expect(sink.apply(redelivered)).toEqual({ status: "duplicate", seq: 3 });
-		expect(sink.apply(batches[3]!)).toEqual({ status: "applied", seq: 4 });
-		expect(sink.apply(batches[2]!)).toEqual({ status: "duplicate", seq: 4 });
+		expect(sink.apply(redelivered)).toEqual({ status: "duplicate", delivery: "ack", seq: 3 });
+		expect(sink.apply(batches[3]!)).toEqual({ status: "applied", delivery: "ack", seq: 4 });
+		expect(sink.apply(batches[2]!)).toEqual({ status: "duplicate", delivery: "ack", seq: 4 });
 		expect(await found(sink, "gnu", truth.guard)).toEqual([]);
 		expect(sink.apply(batch(2, [message("c1", "1", "something else")]))).toMatchObject({ status: "rejected", reason: "batch_conflict" });
 	});
@@ -347,7 +360,7 @@ describe("receiving batches", () => {
 		];
 		for (const input of bad) expect(sink.apply(input as FamilyBatch), JSON.stringify(input)?.slice(0, 200)).toMatchObject({ status: "rejected", reason: "invalid" });
 		expect(storage.db.prepare("SELECT (SELECT count(*) FROM sink_doc) + (SELECT count(*) FROM sink_owner) + (SELECT count(*) FROM sink_family) AS rows").get()).toEqual({ rows: 0 });
-		expect(sink.apply(batch(1, [message("c1", "1", "é".repeat(MAX_TEXT_BYTES / 2))]))).toEqual({ status: "applied", seq: 1 });
+		expect(sink.apply(batch(1, [message("c1", "1", "é".repeat(MAX_TEXT_BYTES / 2))]))).toEqual({ status: "applied", delivery: "ack", seq: 1 });
 	});
 });
 
@@ -358,7 +371,7 @@ describe("whose index it is", () => {
 	it("stays one owner's, across restarts", async () => {
 		const path = join(dir, "index.sqlite");
 		const first = new SearchSink(sqlite(path));
-		expect(first.apply(batch(1, [chat("c1", "quokka")]))).toEqual({ status: "applied", seq: 1 });
+		expect(first.apply(batch(1, [chat("c1", "quokka")]))).toEqual({ status: "applied", delivery: "ack", seq: 1 });
 		const storage = sqlite(path);
 		const reopened = new SearchSink(storage);
 		const approveAll: SearchGuard = async (candidates) => candidates;
@@ -375,12 +388,12 @@ describe("whose index it is", () => {
 	it("is the host's owner from the start when the host names one", () => {
 		const sink = new SearchSink(sqlite(), { ownerId: ANA });
 		expect(sink.apply(batch(1, [], F1, "o_bo"))).toMatchObject({ reason: "owner_mismatch" });
-		expect(sink.apply(batch(1, []))).toEqual({ status: "applied", seq: 1 });
+		expect(sink.apply(batch(1, []))).toEqual({ status: "applied", delivery: "ack", seq: 1 });
 	});
 });
 
 describe("rebuilding", () => {
-	const begin = (sink: SearchSink, snapshotSeq: number, familyId = F1) => {
+	const open = (sink: SearchSink, snapshotSeq: number, familyId = F1) => {
 		const started = sink.beginRebuild(ANA, familyId, snapshotSeq);
 		if (started.status !== "ok") throw new Error(started.detail);
 		return started.rebuildId;
@@ -398,7 +411,7 @@ describe("rebuilding", () => {
 		send([chat("c2", "Elsewhere okapi")], F2);
 		send(emit([message("c1", "2", "okapi two")]));
 		const snapshot = [chat("c1", "Zoo"), message("c1", "1", "okapi one"), message("c1", "2", "okapi two")];
-		const rebuildId = begin(sink, 2);
+		const rebuildId = open(sink, 2);
 		expect(sink.stageSnapshot(ANA, F1, rebuildId, snapshot.slice(0, 2))).toEqual({ status: "ok" });
 		expect(sink.commitRebuild(ANA, F1, rebuildId)).toMatchObject({ status: "rejected", reason: "rebuild_not_sealed" });
 		// Arrives while the snapshot is still being staged: the live rows take it.
@@ -411,10 +424,11 @@ describe("rebuilding", () => {
 		const before = await found(sink, "okapi", truth.guard);
 		expect(before.sort()).toEqual(["c1/1", "c1/3", "c2"]);
 		expect(sink.commitRebuild(ANA, F1, rebuildId)).toEqual({ status: "behind", replayFrom: 3, through: 4 });
-		expect(sink.apply(log[3]!)).toEqual({ status: "duplicate", seq: 4 });
-		expect(sink.apply(log[2]!)).toEqual({ status: "staged", seq: 3 });
-		expect(sink.apply(batch(6, []))).toEqual({ status: "gap", seq: 4, replayFrom: 4 });
-		expect(sink.apply(log[3]!)).toEqual({ status: "staged", seq: 4 });
+		expect(sink.apply(log[3]!)).toEqual({ status: "duplicate", delivery: "ack", seq: 4 });
+		// Replayed into the rebuild, and done with: the live rows hold it already.
+		expect(sink.apply(log[2]!)).toEqual({ status: "duplicate", delivery: "ack", seq: 4 });
+		expect(sink.apply(batch(6, []))).toEqual({ status: "gap", delivery: "retry", seq: 4, replayFrom: 4 });
+		expect(sink.apply(log[3]!)).toEqual({ status: "duplicate", delivery: "ack", seq: 4 });
 		// Once caught up, both take the next batch.
 		send(emit([message("c1", "4", "okapi four")]));
 		expect(sink.commitRebuild(ANA, F1, rebuildId)).toEqual({ status: "committed", seq: 5 });
@@ -428,23 +442,25 @@ describe("rebuilding", () => {
 	it("repairs an index that fell behind, or holds what the source does not", async () => {
 		const { sink, storage } = world();
 		sink.apply(batch(1, [chat("c1", "Stale"), message("c1", "1", "numbat"), message("c1", "2", "phantom numbat")]));
-		const rebuildId = begin(sink, 9);
+		const rebuildId = open(sink, 9);
 		sink.stageSnapshot(ANA, F1, rebuildId, [chat("c1", "Fresh"), message("c1", "1", "numbat")]);
 		sink.sealRebuild(ANA, F1, rebuildId);
-		expect(sink.apply(batch(10, [message("c1", "3", "tail numbat")]))).toEqual({ status: "staged", seq: 10 });
+		expect(sink.apply(batch(10, [message("c1", "3", "tail numbat")]))).toEqual({ status: "staged", delivery: "retry", seq: 1 });
 		expect(sink.commitRebuild(ANA, F1, rebuildId)).toEqual({ status: "committed", seq: 10 });
-		expect(sink.apply(batch(11, []))).toEqual({ status: "applied", seq: 11 });
+		expect(sink.apply(batch(11, []))).toEqual({ status: "applied", delivery: "ack", seq: 11 });
 		expect((await found(sink, "numbat", async (candidates) => candidates)).sort()).toEqual(["c1/1", "c1/3"]);
+		drain(sink);
 		expect(storedText(storage)).not.toMatch(/phantom|Stale/);
 	});
 
 	it("starts over when begun again", async () => {
 		const { sink, storage } = world();
-		const first = begin(sink, 0);
+		const first = open(sink, 0);
 		sink.stageSnapshot(ANA, F1, first, [chat("c1", "abandoned")]);
-		const second = begin(sink, 0);
+		const second = open(sink, 0);
 		expect(sink.stageSnapshot(ANA, F1, first, [])).toMatchObject({ reason: "unknown_rebuild" });
 		expect(sink.stageSnapshot(ANA, F1, second, [{ type: "chat.upsert" } as never])).toMatchObject({ reason: "invalid" });
+		drain(sink);
 		expect(storedText(storage)).toBe("");
 		for (const seq of [-1, 1.5, Number.NaN]) expect(sink.beginRebuild(ANA, F1, seq)).toMatchObject({ reason: "invalid" });
 	});
@@ -481,12 +497,280 @@ describe("rebuilding", () => {
 			// The index being rebuilt has got anywhere from nowhere to all of it, ahead of the snapshot or behind.
 			const had = roll(history.length + 1);
 			for (const b of history.slice(0, had)) sink.apply(b);
-			const rebuildId = begin(sink, at);
+			const rebuildId = open(sink, at);
 			expect(sink.stageSnapshot(ANA, F1, rebuildId, truth.snapshot())).toEqual({ status: "ok" });
 			sink.sealRebuild(ANA, F1, rebuildId);
 			for (const b of history.slice(at)) expect(sink.apply(b).status).not.toBe("gap");
 			expect(sink.commitRebuild(ANA, F1, rebuildId)).toEqual({ status: "committed", seq: history.length });
 			expect(await hitsOf(sink, "emu", direct.truth.guard), `snapshot at ${at}`).toEqual(expected);
+			drain(sink);
+			expect(await hitsOf(sink, "emu", direct.truth.guard), `snapshot at ${at}, reclaimed`).toEqual(expected);
 		}
+	});
+});
+
+describe("delivery of what only a rebuild holds", () => {
+	const six = batch(6, [message("c1", "6", "sixth puffin")]);
+	const filler = (seq: number) => batch(seq, [message("c1", String(seq), `puffin ${seq}`)]);
+	const base: Change[] = [chat("c1", "Cliffs")];
+	const approveAll: SearchGuard = async (candidates) => candidates;
+
+	/** Live at 1, a sealed rebuild at 5, and seq 6 in the rebuild only. */
+	function staged(storage = sqlite()) {
+		const sink = new SearchSink(storage, { ownerId: ANA });
+		expect(sink.apply(batch(1, base))).toEqual({ status: "applied", delivery: "ack", seq: 1 });
+		const rebuildId = begin(sink, 5, base);
+		expect(sink.apply(six)).toEqual({ status: "staged", delivery: "retry", seq: 1 });
+		return { sink, storage, rebuildId };
+	}
+
+	it("is never acknowledged, however often it is redelivered", async () => {
+		const { sink } = staged();
+		for (let i = 0; i < 3; i++) expect(sink.apply(six)).toEqual({ status: "staged", delivery: "retry", seq: 1 });
+		// Covered by the snapshot, never delivered before: nothing the live rows hold, so not done with either.
+		expect(sink.apply(filler(4))).toEqual({ status: "staged", delivery: "retry", seq: 1 });
+		expect(sink.apply(batch(8, []))).toEqual({ status: "gap", delivery: "retry", seq: 1, replayFrom: 2 });
+		expect(sink.apply(batch(6, [message("c1", "6", "other")]))).toMatchObject({ status: "rejected", reason: "batch_conflict", delivery: "set_aside" });
+		expect(await found(sink, "sixth", approveAll)).toEqual([]);
+	});
+
+	it("survives the rebuild being replaced, because the transport still has it", async () => {
+		const { sink } = staged();
+		const started = sink.beginRebuild(ANA, F1, 5);
+		if (started.status !== "ok") throw new Error(started.detail);
+		// The replacement does not hold seq 6, and says nothing that would let the transport drop it.
+		expect(sink.apply(six)).toEqual({ status: "gap", delivery: "retry", seq: 1, replayFrom: 2 });
+		expect(sink.stageSnapshot(ANA, F1, started.rebuildId, base)).toEqual({ status: "ok" });
+		sink.sealRebuild(ANA, F1, started.rebuildId);
+		expect(sink.commitRebuild(ANA, F1, started.rebuildId)).toEqual({ status: "committed", seq: 5 });
+		expect(await found(sink, "sixth", approveAll)).toEqual([]);
+		expect(sink.apply(six)).toEqual({ status: "applied", delivery: "ack", seq: 6 });
+		expect(await found(sink, "sixth", approveAll)).toEqual(["c1/6"]);
+	});
+
+	it("is acknowledged once a commit covers it, across crashes before and after", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pim-sink-"));
+		try {
+			const path = join(dir, "index.sqlite");
+			const { rebuildId, storage } = staged(sqlite(path));
+			storage.db.close();
+			// The process died after staging: the message is still the transport's.
+			const second = sqlite(path);
+			const reopened = new SearchSink(second, { ownerId: ANA });
+			expect(reopened.apply(six)).toEqual({ status: "staged", delivery: "retry", seq: 1 });
+			// It dies part way through the commit, which leaves the old rows live and the rebuild as it was.
+			second.failOn = /^INSERT OR REPLACE INTO sink_family/;
+			expect(() => reopened.commitRebuild(ANA, F1, rebuildId)).toThrow("disk I/O error");
+			second.failOn = undefined;
+			expect(reopened.apply(six)).toEqual({ status: "staged", delivery: "retry", seq: 1 });
+			expect(reopened.commitRebuild(ANA, F1, rebuildId)).toEqual({ status: "committed", seq: 6 });
+			second.db.close();
+			// And after the commit but before the acknowledgement.
+			const third = new SearchSink(sqlite(path), { ownerId: ANA });
+			expect(third.apply(six)).toEqual({ status: "duplicate", delivery: "ack", seq: 6 });
+			expect(await found(third, "sixth", approveAll)).toEqual(["c1/6"]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("is acknowledged once the live rows catch up without any commit", () => {
+		const { sink } = staged();
+		for (const seq of [2, 3, 4, 5]) expect(sink.apply(filler(seq))).toMatchObject({ status: "applied", delivery: "ack" });
+		expect(sink.apply(six)).toEqual({ status: "applied", delivery: "ack", seq: 6 });
+	});
+
+	it("loses nothing acknowledged, whatever order deliveries, rebuilds, commits and crashes come in", async () => {
+		const log = Array.from({ length: 12 }, (_, i) => batch(i + 1, [chat("c1", "Log"), message("c1", String(i + 1), `tern ${i + 1}`)]));
+		const all = log.map((_, i) => `c1/${i + 1}`).concat("c1").sort();
+		let state = 11;
+		const roll = (n: number) => (state = (state * 48271) % 2147483647) % n;
+		const seen = { staged: 0, replaced: 0, committed: 0 };
+		for (let run = 0; run < 60; run++) {
+			const storage = sqlite();
+			let sink = new SearchSink(storage, { ownerId: ANA });
+			const queue = new Set(log);
+			let rebuild: { id: string; next: number } | undefined;
+			const deliver = (b: FamilyBatch) => {
+				const result = sink.apply(b);
+				if (result.status === "staged") seen.staged++;
+				if (result.delivery === "ack") queue.delete(b);
+				expect(result.delivery).not.toBe("set_aside");
+			};
+			for (let step = 0; step < 60; step++) {
+				const waiting = [...queue];
+				const move = roll(10);
+				if (move < 4 && waiting.length > 0) deliver(waiting[roll(Math.min(waiting.length, 4))]!);
+				else if (move === 4) {
+					const at = roll(log.length);
+					if (rebuild) seen.replaced++;
+					const id = begin(sink, at, [chat("c1", "Log"), ...log.slice(0, at).map((b) => b.changes[1]!)]);
+					rebuild = { id, next: at };
+				} else if (move < 7 && rebuild && rebuild.next < log.length) {
+					// The orchestrator replays the tail from the producer's log; its answers acknowledge nothing.
+					sink.apply(log[rebuild.next]!);
+					rebuild.next++;
+				} else if (move === 7 && rebuild) {
+					if (sink.commitRebuild(ANA, F1, rebuild.id).status === "committed") {
+						seen.committed++;
+						rebuild = undefined;
+					}
+				} else if (move === 8) sink = new SearchSink(storage, { ownerId: ANA });
+				else sink.reclaim();
+			}
+			// The rebuild is abandoned: what the transport still holds must be enough.
+			for (let pass = 0; queue.size > 0; pass++) {
+				expect(pass, `run ${run} is stuck with ${[...queue].map((b) => b.seq)}`).toBeLessThan(log.length);
+				for (const b of [...queue]) deliver(b);
+			}
+			expect((await found(sink, "tern", approveAll)).concat(await found(sink, "log", approveAll)).sort(), `run ${run}`).toEqual(all);
+		}
+		// The runs reached what they are here to test.
+		expect(Math.min(seen.staged, seen.replaced, seen.committed)).toBeGreaterThan(10);
+	});
+});
+
+describe("reclaiming obsolete generations", () => {
+	const approveAll: SearchGuard = async (candidates) => candidates;
+	const rows = (chats: number, perChat: number, word: string, familyChat = "c"): Change[] =>
+		Array.from({ length: chats }, (_, c) => [chat(`${familyChat}${c}`, `${word} chat`), ...Array.from({ length: perChat }, (_, m) => message(`${familyChat}${c}`, String(m), `${word} ${m}`, m))]).flat();
+	const pages = (changes: Change[]) => Array.from({ length: Math.ceil(changes.length / MAX_CHANGES) }, (_, i) => changes.slice(i * MAX_CHANGES, (i + 1) * MAX_CHANGES));
+	const load = (sink: SearchSink, changes: Change[], familyId = F1, from = 1) => {
+		for (const [i, page] of pages(changes).entries()) expect(sink.apply(batch(from + i, page, familyId)).status).toBe("applied");
+	};
+
+	it("switches generations without deleting, then reclaims a large family in bounded chunks that interruptions do not undo", async () => {
+		const storage = sqlite();
+		let sink = new SearchSink(storage, { ownerId: ANA });
+		load(sink, rows(20, 1000, "before"));
+		load(sink, rows(1, 10, "bystander", "other"), F2);
+		const started = sink.beginRebuild(ANA, F1, 100);
+		if (started.status !== "ok") throw new Error(started.detail);
+		for (const page of pages(rows(20, 1000, "after"))) sink.stageSnapshot(ANA, F1, started.rebuildId, page);
+		sink.sealRebuild(ANA, F1, started.rebuildId);
+		const held = count(storage, "sink_doc");
+		expect(held).toBe(2 * 20 * 1001 + 11);
+
+		expect(sink.commitRebuild(ANA, F1, started.rebuildId)).toEqual({ status: "committed", seq: 100 });
+		expect(count(storage, "sink_doc")).toBe(held);
+		expect(sink.reclaimPending()).toBe(true);
+		// Remnants are never found, even by a guard that would pass them.
+		expect(await found(sink, "before", approveAll)).toEqual([]);
+
+		let chunks = 0;
+		let interrupted = 0;
+		while (sink.reclaimPending()) {
+			const rowsBefore = count(storage, "sink_doc");
+			if (chunks % 7 === 3) {
+				// Cut short part way through: the chunk is undone whole.
+				storage.failOn = /^DELETE FROM sink_doc/;
+				storage.failSkip = 50;
+				// While more obsolete rows are left than the failure skips.
+				if (rowsBefore > 20_100) {
+					interrupted++;
+					expect(() => sink.reclaim()).toThrow("disk I/O error");
+					expect(count(storage, "sink_doc")).toBe(rowsBefore);
+					expect(count(storage, "sink_fts")).toBe(rowsBefore);
+				}
+				storage.failOn = undefined;
+				storage.failSkip = 0;
+				sink = new SearchSink(storage, { ownerId: ANA });
+			}
+			sink.reclaim();
+			expect(rowsBefore - count(storage, "sink_doc")).toBeLessThanOrEqual(RECLAIM_ROWS);
+			// Live writes and searches go on between chunks.
+			if (chunks === 10) {
+				expect(sink.apply(batch(101, [message("c3", "new", "during reclaim")]))).toMatchObject({ status: "applied" });
+				expect(await found(sink, "during", approveAll)).toEqual(["c3/new"]);
+				expect(await found(sink, "bystander", approveAll, 50)).toHaveLength(11);
+			}
+			if (++chunks > 500) throw new Error("reclaim does not finish");
+		}
+		expect(chunks).toBeGreaterThanOrEqual(Math.ceil(20_020 / RECLAIM_ROWS));
+		expect(interrupted).toBeGreaterThan(10);
+		expect(count(storage, "sink_doc")).toBe(20_020 + 11 + 1);
+		expect(count(storage, "sink_fts")).toBe(20_020 + 11 + 1);
+		expect(count(storage, "sink_claim")).toBe(21);
+		expect(storedText(storage)).not.toMatch(/before/);
+		expect(await found(sink, "after 7", approveAll)).toHaveLength(20);
+		expect(sink.reclaim()).toEqual({ pending: false });
+	});
+
+	it("takes a reclaimed generation's words out of the index's pages, though interrupted", () => {
+		const storage = sqlite();
+		const sink = new SearchSink(storage, { ownerId: ANA });
+		const inPages = () => (storage.db.prepare("SELECT block FROM sink_fts_data").all() as { block: Uint8Array }[]).some((row) => Buffer.from(row.block).includes("zyzzyva"));
+		load(sink, [chat("c1", "Words"), message("c1", "1", "zyzzyva")]);
+		// Enough other text that merging the index takes several steps, with the deleted word sorting last.
+		load(sink, [chat("c2", "Bulk"), ...Array.from({ length: 900 }, (_, m) => message("c2", String(m), Array.from({ length: 600 }, (_, i) => `u${m}x${i}`).join(" ")))], F2);
+		sink.commitRebuild(ANA, F1, begin(sink, 1, [chat("c1", "Words")]));
+		storage.failOn = /VALUES \('merge'/;
+		expect(() => drain(sink)).toThrow("disk I/O error");
+		storage.failOn = undefined;
+		expect(count(storage, "sink_doc")).toBe(902);
+		expect(sink.reclaimPending()).toBe(true);
+		expect(inPages()).toBe(true);
+		drain(new SearchSink(storage, { ownerId: ANA }));
+		expect(inPages()).toBe(false);
+	});
+
+	it("bounds a chunk by its text as well as its rows", () => {
+		const storage = sqlite();
+		const sink = new SearchSink(storage, { ownerId: ANA });
+		const big = "x ".repeat(MAX_TEXT_BYTES / 2);
+		load(sink, [chat("c1", "Big"), ...Array.from({ length: 7 }, (_, i) => message("c1", String(i), big))]);
+		sink.commitRebuild(ANA, F1, begin(sink, 1));
+		const held = () => (storage.db.prepare("SELECT total(bytes) AS n FROM sink_doc").get() as { n: number }).n;
+		for (let chunks = 0; sink.reclaimPending(); chunks++) {
+			expect(chunks).toBeLessThan(20);
+			const before = held();
+			sink.reclaim();
+			expect(before - held()).toBeLessThanOrEqual(RECLAIM_TEXT_BYTES + MAX_TEXT_BYTES);
+		}
+		expect(count(storage, "sink_doc")).toBe(0);
+	});
+
+	it("never gives a new rebuild the number of rows still waiting to be deleted", async () => {
+		const storage = sqlite();
+		const sink = new SearchSink(storage, { ownerId: ANA });
+		load(sink, [chat("c1", "kite one")]);
+		// Replaced twice, then committed, with nothing reclaimed yet.
+		begin(sink, 1, [chat("c1", "kite two")]);
+		begin(sink, 1, [chat("c1", "kite three")]);
+		sink.commitRebuild(ANA, F1, begin(sink, 1, [chat("c1", "kite four")]));
+		// A rebuild abandoned for another family's write, too.
+		begin(sink, 1, [chat("c1", "kite five"), chat("shared", "kite shared")]);
+		load(sink, [chat("shared", "kite mine")], F2);
+		const last = begin(sink, 1, [chat("c1", "kite six")]);
+		drain(sink);
+		expect(sink.commitRebuild(ANA, F1, last)).toEqual({ status: "committed", seq: 1 });
+		drain(sink);
+		expect(await found(sink, "kite", approveAll)).toEqual(expect.arrayContaining(["c1", "shared"]));
+		expect(storedText(storage).split("\n").sort()).toEqual(["kite mine", "kite six"]);
+	});
+
+	it("lets no rebuild or remnant of one family turn another's live write away", async () => {
+		const storage = sqlite();
+		const sink = new SearchSink(storage, { ownerId: ANA });
+		load(sink, [chat("moved", "lark old")], F2);
+		// F2's rebuild finds the chat is not its own after all; the old rows wait to be reclaimed.
+		sink.commitRebuild(ANA, F2, begin(sink, 1, [], F2));
+		load(sink, [chat("moved", "lark new")]);
+		// A rebuild of F2 that may never commit claims a chat that F1 then writes.
+		const abandoned = begin(sink, 1, [chat("claimed", "lark wrong")], F2);
+		// Another rebuild is refused it, and a chat the other holds live.
+		for (const changes of [[chat("claimed", "no")], [chat("moved", "no")]]) {
+			const other = sink.beginRebuild(ANA, F1, 1);
+			if (other.status !== "ok") throw new Error(other.detail);
+			expect(sink.stageSnapshot(ANA, F1, other.rebuildId, changes)).toMatchObject(changes[0]!.chatId === "claimed" ? { reason: "chat_family_conflict" } : { status: "ok" });
+		}
+		expect(sink.apply(batch(2, [chat("claimed", "lark right")]))).toEqual({ status: "applied", delivery: "ack", seq: 2 });
+		expect(sink.commitRebuild(ANA, F2, abandoned)).toMatchObject({ reason: "unknown_rebuild" });
+		expect((await found(sink, "lark", approveAll)).sort()).toEqual(["claimed", "moved"]);
+		// The families stay apart: F2's live write to F1's chat is still refused.
+		expect(sink.apply(batch(2, [chat("claimed", "no")], F2))).toMatchObject({ reason: "chat_family_conflict", delivery: "set_aside" });
+		drain(sink);
+		expect((await found(sink, "lark", approveAll)).sort()).toEqual(["claimed", "moved"]);
+		expect(storedText(storage)).not.toMatch(/old|wrong/);
 	});
 });

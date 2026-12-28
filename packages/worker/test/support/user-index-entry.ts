@@ -2,13 +2,24 @@
 // so the RPC calls and the guard callback are the real ones. Nothing deploys it.
 import { chatRevision, messageRevision } from "@pim/live/sink/contract";
 import type { SearchCandidate } from "@pim/live/sink/search-sink";
-import { consumeFamilyBatch, type UserIndexStub } from "../../src/do/user-index.ts";
+import { consumeFamilyBatch, UserIndexDO as Index, type UserIndexStub } from "../../src/do/user-index.ts";
 
-export { UserIndexDO } from "../../src/do/user-index.ts";
+/** The object, plus a count of what it holds, which nothing but this test can ask for. */
+export class UserIndexDO extends Index {
+	stored(): { docs: number; remnants: number; pending: number } {
+		const { sql } = this.ctx.storage as unknown as { sql: SqlStorage };
+		const count = (query: string) => sql.exec<{ n: number }>(query).one().n;
+		return {
+			docs: count("SELECT count(*) AS n FROM sink_doc"),
+			remnants: count("SELECT count(*) AS n FROM sink_doc d JOIN sink_obsolete o ON o.family_id = d.family_id AND o.generation = d.generation"),
+			pending: count("SELECT (SELECT count(*) FROM sink_obsolete) + (SELECT count(*) FROM sink_purge) AS n"),
+		};
+	}
+}
 
 export interface Call {
 	/** `consume` delivers `message` as the transport would; anything else is a method of the named object. */
-	readonly method: "consume" | "fetch" | keyof UserIndexStub;
+	readonly method: "consume" | "fetch" | "stored" | keyof UserIndexStub;
 	readonly name?: string;
 	readonly message?: unknown;
 	readonly args?: unknown[];
@@ -34,8 +45,8 @@ export default {
 					if (!chat || (messageId && !message)) return [];
 					return [{ chatId, chatRevision: chatRevision(chat), ...(message ? { messageId, messageRevision: messageRevision(message) } : {}) }];
 				});
-			const method = stub[call.method] as (...args: unknown[]) => Promise<unknown>;
-			const args = call.method === "search" ? [...call.args!, guard] : call.args!;
+			const method = (stub as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[call.method]!;
+			const args = call.method === "search" ? [...call.args!, guard] : (call.args ?? []);
 			// Called on the stub, not through the taken-off function: an RPC method is found by the property it is called as.
 			return Response.json(await Reflect.apply(method, stub, args));
 		} catch (error) {

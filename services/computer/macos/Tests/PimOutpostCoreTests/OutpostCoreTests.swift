@@ -685,4 +685,26 @@ final class OutpostCoreTests: XCTestCase {
 		// Just verify it returns a snapshot without crashing; values depend on system but should be valid
 		XCTAssertNotNil(liveSnap.chromePath ?? "no-chrome")
 	}
+
+	func testCodingProjectsDirDefaultValidationAndCodableBackwardsCompatibility() throws {
+		let home = FileManager.default.homeDirectoryForCurrentUser.path
+		XCTAssertEqual(OutpostConfiguration.defaultCodingProjectsDir, home + "/Developer/Pim")
+
+		// Legacy config JSON without codingProjectsDir decodes cleanly and uses default ~/Developer/Pim.
+		let legacyJSON = """
+		{"origin":"https://pim.example.test","outpostId":"pc_mac1","outpostName":"Mac","grantedRoots":[],"browserMode":"isolated","launchAtLogin":false}
+		"""
+		let decoded = try JSONDecoder().decode(OutpostConfiguration.self, from: Data(legacyJSON.utf8))
+		XCTAssertNil(decoded.codingProjectsDir)
+		XCTAssertEqual(decoded.effectiveCodingProjectsDir, OutpostConfiguration.defaultCodingProjectsDir)
+
+		// Unsafe roots are refused; ordinary folders under home are accepted.
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem("/"))
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home))
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home + "/.ssh"))
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home + "/.pim/coding-workspaces"))
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home + "/Library"))
+		XCTAssertNil(OutpostConfiguration.codingProjectsDirProblem(home + "/Developer/Pim"))
+		XCTAssertNil(OutpostConfiguration.codingProjectsDirProblem(home + "/Code/Pim"))
+	}
 }

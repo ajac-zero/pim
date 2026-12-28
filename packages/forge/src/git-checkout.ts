@@ -42,7 +42,8 @@ export type CheckoutReadyMarker = {
  * A `rev-parse --git-dir` answer as a workspace path. Relative answers resolve under `repoDir`;
  * absolute answers are kept only when they already live under it (the cloud backends, whose paths
  * are the workspace's own). An outpost answers with its host's absolute path, which no workspace
- * API may use, so a plain clone's `<repoDir>/.git` stands in instead.
+ * API may use, so a plain clone's `<repoDir>/.git` stands in unless a linked worktree maps its
+ * verified admin dir at `<root>/.pim-gitdir` (`resolveWorkspaceGitDir`).
  */
 export const workspaceGitDir = (repoDir: string, out: string): string => {
 	const trimmed = out.trim();
@@ -50,6 +51,133 @@ export const workspaceGitDir = (repoDir: string, out: string): string => {
 	if (!trimmed.startsWith("/")) return `${repoDir.replace(/\/$/, "")}/${trimmed.replace(/^\.\//, "")}`;
 	return trimmed.startsWith(`${repoDir.replace(/\/$/, "")}/`) ? trimmed : `${repoDir.replace(/\/$/, "")}/.git`;
 };
+
+/**
+ * Resolves the workspace-accessible git admin directory for `repoDir`, supporting both regular
+ * `.git/` clones and personal Outpost linked Git worktrees whose `.git` is a file pointing to a
+ * Pim-owned bare mirror (exposed safely by the Outpost engine at `<root>/.pim-gitdir`).
+ */
+export async function resolveWorkspaceGitDir(
+	ws: { stat?(p: string): Promise<{ type: string }> } | null | undefined,
+	root: string,
+	repoDir: string,
+	gitDirOut: string,
+): Promise<string> {
+	const trimmed = gitDirOut.trim();
+	if (!trimmed) return "";
+	const cleanRepo = repoDir.replace(/\/$/, "");
+	if (!trimmed.startsWith("/")) return `${cleanRepo}/${trimmed.replace(/^\.\//, "")}`;
+	if (trimmed.startsWith(`${cleanRepo}/`)) return trimmed;
+	if (ws?.stat) {
+		const worktreeDir = `${root.replace(/\/$/, "")}/.pim-gitdir`;
+		const st = await ws.stat(worktreeDir).catch(() => null);
+		if (st?.type === "dir") return worktreeDir;
+	}
+	return `${cleanRepo}/.git`;
+}
+
+/**
+ * Parses `git worktree list --porcelain` into entries. When the primary worktree is bare (a
+ * Pim-owned shared mirror on a personal Outpost), returns the branch names checked out in OTHER
+ * sibling worktrees so concurrent threads sharing one mirror do not misclassify each other's
+ * branches as unbacked local side branches.
+ */
+export function parseWorktreeListPorcelain(stdout: string): { isBarePrimary: boolean; entries: { path: string; bare: boolean; branch: string | null }[] } {
+	const entries: { path: string; bare: boolean; branch: string | null }[] = [];
+	let current: { path: string; bare: boolean; branch: string | null } | null = null;
+	for (const line of stdout.split("\n")) {
+		if (line.startsWith("worktree ")) {
+			if (current) entries.push(current);
+			current = { path: line.slice("worktree ".length).trim(), bare: false, branch: null };
+		} else if (current && line.trim() === "bare") {
+			current.bare = true;
+		} else if (current && line.startsWith("branch ")) {
+			const ref = line.slice("branch ".length).trim();
+			current.branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+		}
+	}
+	if (current) entries.push(current);
+	return { isBarePrimary: entries[0]?.bare === true, entries };
+}
+
+/** Branches checked out in sibling worktrees of a shared bare mirror (empty for regular non-bare clones). */
+export function siblingBareWorktreeBranches(porcelain: string, currentTopLevel: string): Set<string> {
+	const { isBarePrimary, entries } = parseWorktreeListPorcelain(porcelain);
+	const branches = new Set<string>();
+	if (!isBarePrimary) return branches;
+	const normCurrent = currentTopLevel.replace(/\/+$/, "");
+	for (const entry of entries) {
+		if (entry.bare || !entry.branch) continue;
+		if (entry.path.replace(/\/+$/, "") === normCurrent) continue;
+		branches.add(entry.branch);
+	}
+	return branches;
+}
+
+/**
+ * On a personal Outpost (`PIM_OUTPOST_MIRRORS_DIR` set by `CodingWorkspaceEngine`), keeps one shared
+ * Pim-owned bare mirror per repository and attaches an independent per-thread Git worktree at `$repoDir`
+ * on the thread's branch. Remote branches are fetched into `refs/remotes/origin/*` (never `refs/heads/*`)
+ * so concurrent threads on independent branches never collide. Prints `worktree` on stdout when used,
+ * or nothing when `PIM_OUTPOST_MIRRORS_DIR` is absent (falling back to standard `git clone`).
+ */
+const OUTPOST_WORKTREE_SCRIPT = `d=\${PIM_OUTPOST_MIRRORS_DIR:-}
+{ [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ]; } || exit 0
+mirror="$d/$1.git"; lock="$d/$1.lock"; url="$2"; repoDir="$3"; ref="$4"; branch="$5"
+exec 9>"$lock" || exit 1
+if command -v flock >/dev/null 2>&1; then
+  flock -w 600 9 || exit 1
+else
+  n=0
+  until mkdir "$lock.d" 2>/dev/null; do
+    [ -n "$(find "$lock.d" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rmdir "$lock.d" 2>/dev/null
+    n=$((n + 1)); [ "$n" -gt 120 ] && exit 1
+    sleep 1
+  done
+  trap 'rmdir "$lock.d" 2>/dev/null' EXIT
+fi
+{ [ -d "$mirror" ] || git init --quiet --bare "$mirror"; } >&2 || exit 1
+git -C "$mirror" config gc.auto 0 >&2 || exit 1
+git -C "$mirror" config remote.origin.url "$url" >&2 || exit 1
+git -C "$mirror" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' >&2 || exit 1
+git -C "$mirror" fetch --quiet --prune "$url" '+refs/heads/*:refs/remotes/origin/*' >&2 || exit 1
+def=$(git -C "$mirror" ls-remote --symref "$url" HEAD 2>/dev/null | awk '$1=="ref:" && $3=="HEAD" { sub("^refs/heads/", "", $2); print $2; exit }')
+if [ -n "$def" ] && git -C "$mirror" show-ref --verify --quiet "refs/remotes/origin/$def"; then
+  git -C "$mirror" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$def" >&2 || true
+fi
+start=""
+if [ -n "$ref" ] && [ "$ref" != "HEAD" ]; then
+  if git -C "$mirror" rev-parse --verify --quiet "refs/remotes/origin/$ref^{commit}" >/dev/null; then
+    start=$(git -C "$mirror" rev-parse "refs/remotes/origin/$ref^{commit}")
+  elif git -C "$mirror" rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
+    start=$(git -C "$mirror" rev-parse "$ref^{commit}")
+  elif git -C "$mirror" fetch --quiet "$url" "$ref" >&2 2>/dev/null && git -C "$mirror" rev-parse --verify --quiet "FETCH_HEAD^{commit}" >/dev/null; then
+    start=$(git -C "$mirror" rev-parse "FETCH_HEAD^{commit}")
+  else
+    printf 'could not resolve ref %s\\n' "$ref" >&2
+    exit 1
+  fi
+else
+  for candidate in refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master; do
+    if git -C "$mirror" rev-parse --verify --quiet "$candidate^{commit}" >/dev/null; then
+      start=$(git -C "$mirror" rev-parse "$candidate^{commit}")
+      break
+    fi
+  done
+  if [ -z "$start" ]; then
+    firstRef=$(git -C "$mirror" for-each-ref --format='%(refname)' --count=1 refs/remotes/origin)
+    [ -n "$firstRef" ] && start=$(git -C "$mirror" rev-parse "$firstRef^{commit}")
+  fi
+fi
+[ -n "$start" ] || { printf 'repository has no resolvable HEAD commit\\n' >&2; exit 1; }
+git -C "$mirror" worktree prune >&2 || true
+if [ -n "$branch" ]; then
+  git -C "$mirror" worktree add --quiet -B "$branch" "$repoDir" "$start" >&2 || exit 1
+else
+  git -C "$mirror" worktree add --quiet --detach "$repoDir" "$start" >&2 || exit 1
+fi
+printf 'worktree'
+`;
 
 /** Where the checkout is in the sandbox of `handle`: `repoDir` when one is given, else `repo` under the workspace's own root (`workspaceRoot`). */
 export async function repoDirOf(compute: ComputeProvider, handle: ComputeHandle, repoDir?: string): Promise<string> {
@@ -326,7 +454,7 @@ export async function prepareCheckout(
 		}
 	};
 	const run = async (cmd: string[], opts: { env?: Record<string, string>; stdin?: string } = {}) => {
-		const talks = cmd.includes("clone") || cmd.includes("fetch");
+		const talks = cmd.includes("clone") || cmd.includes("fetch") || cmd.includes("pim-outpost-worktree");
 		const isCheckout = cmd.includes("checkout");
 		for (let attempt = 0; ; attempt++) {
 			const r = await d.compute.exec(handle, cmd, { cwd: root, timeoutMs: 10 * 60_000, ...(opts.env ? { env: opts.env } : {}), ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}) });
@@ -382,10 +510,10 @@ export async function prepareCheckout(
 	// The credential config is rewritten on every preparation, not only before a fresh clone: a resumed workspace may carry a global config written before its backend could resolve the helper path, and refreshGitCredentials has just written a fresh grant beside the helper. Without useHttpPath git doesn't tell the helper which repository it is asked for, and the helper then hands out nothing.
 	await writeCredentialConfig(d, handle, root, url, thread);
 
-	const present = (await d.compute.exec(handle, ["test", "-d", `${repoDir}/.git`], { cwd: root })).code === 0;
+	const present = (await d.compute.exec(handle, ["test", "-e", `${repoDir}/.git`], { cwd: root })).code === 0;
 	if (present) {
-		const gitDirRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--absolute-git-dir"], { cwd: root });
-		const gitDir = gitDirRes.code === 0 && gitDirRes.stdout.trim() ? gitDirRes.stdout.trim() : `${repoDir}/.git`;
+		const gitDirRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--git-dir"], { cwd: root });
+		const gitDir = gitDirRes.code === 0 && gitDirRes.stdout.trim() ? await resolveWorkspaceGitDir(ws, root, repoDir, gitDirRes.stdout) : `${repoDir}/.git`;
 		const readyMarker = await readMarkerJson<CheckoutReadyMarker>(ws, `${gitDir}/${CHECKOUT_READY_FILE}`);
 		const inProgressMarker = await readMarkerJson<RestoreInProgressMarker>(ws, `${gitDir}/${RESTORE_IN_PROGRESS_FILE}`);
 
@@ -469,20 +597,25 @@ export async function prepareCheckout(
 	// Fresh sandbox: resolve and validate expected autosave BEFORE cloning base so missing/corrupt backups fail immediately.
 	const plan = await resolvePlan();
 
-	// A clone borrows the objects of the machine's shared mirror when it keeps one; origin is still the broker's URL, whose credentials are this session's own.
-	const mirror = (await d.compute.exec(handle, ["sh", "-c", MIRROR_SCRIPT, "pim-mirror", createHash("sha256").update(repoName(thread.repo)!).digest("hex"), url], { cwd: root, timeoutMs: 10 * 60_000 }).catch(() => null)) ?? null;
-	const mirrorPath = mirror?.code === 0 ? mirror.stdout.trim() : "";
-	await run(["git", "clone", "--quiet", ...(mirrorPath ? ["--reference-if-able", mirrorPath] : []), url, repoDir]);
-	const clonedDefaultRes = await d.compute.exec(handle, ["git", "-C", repoDir, "symbolic-ref", "--short", "-q", "HEAD"], { cwd: root });
-	const clonedDefaultBranch = clonedDefaultRes.code === 0 ? clonedDefaultRes.stdout.trim() || null : null;
-	if (thread.ref) await run(["git", "-C", repoDir, "checkout", "--quiet", thread.ref]);
-	if (thread.branch) {
-		await run(["git", "-C", repoDir, "checkout", "--quiet", "-B", thread.branch]);
-		// Remove unused clone-created local branches (e.g. `main`) while keeping `refs/remotes/origin/*` intact, so a fresh clone after remote `main` advances never leaves a stray local `main` that looks like unbacked local user work — while any local `main` explicitly created later by the user is still retained fail-closed.
-		for (const staleLocal of new Set([clonedDefaultBranch, thread.ref].filter((b): b is string => Boolean(b && b !== thread.branch)))) {
-			const exists = await d.compute.exec(handle, ["git", "-C", repoDir, "show-ref", "--verify", "--quiet", `refs/heads/${staleLocal}`], { cwd: root });
-			if (exists.code === 0) {
-				await d.compute.exec(handle, ["git", "-C", repoDir, "branch", "-D", staleLocal], { cwd: root });
+	// On a personal Outpost, reuse a Pim-owned bare mirror and attach a per-thread Git worktree so concurrent threads work on independent branches without cloning the full object store each time.
+	const repoHash = createHash("sha256").update(repoName(thread.repo)!).digest("hex");
+	const outpostWorktree = await run(["sh", "-c", OUTPOST_WORKTREE_SCRIPT, "pim-outpost-worktree", repoHash, url, repoDir, thread.ref ?? "", thread.branch ?? ""]);
+	if (outpostWorktree.stdout.trim() !== "worktree") {
+		// Cloud/legacy fallback: borrow objects from the machine's shared mirror when it keeps one; origin is still the broker's URL, whose credentials are this session's own.
+		const mirror = (await d.compute.exec(handle, ["sh", "-c", MIRROR_SCRIPT, "pim-mirror", repoHash, url], { cwd: root, timeoutMs: 10 * 60_000 }).catch(() => null)) ?? null;
+		const mirrorPath = mirror?.code === 0 ? mirror.stdout.trim() : "";
+		await run(["git", "clone", "--quiet", ...(mirrorPath ? ["--reference-if-able", mirrorPath] : []), url, repoDir]);
+		const clonedDefaultRes = await d.compute.exec(handle, ["git", "-C", repoDir, "symbolic-ref", "--short", "-q", "HEAD"], { cwd: root });
+		const clonedDefaultBranch = clonedDefaultRes.code === 0 ? clonedDefaultRes.stdout.trim() || null : null;
+		if (thread.ref) await run(["git", "-C", repoDir, "checkout", "--quiet", thread.ref]);
+		if (thread.branch) {
+			await run(["git", "-C", repoDir, "checkout", "--quiet", "-B", thread.branch]);
+			// Remove unused clone-created local branches (e.g. `main`) while keeping `refs/remotes/origin/*` intact, so a fresh clone after remote `main` advances never leaves a stray local `main` that looks like unbacked local user work — while any local `main` explicitly created later by the user is still retained fail-closed.
+			for (const staleLocal of new Set([clonedDefaultBranch, thread.ref].filter((b): b is string => Boolean(b && b !== thread.branch)))) {
+				const exists = await d.compute.exec(handle, ["git", "-C", repoDir, "show-ref", "--verify", "--quiet", `refs/heads/${staleLocal}`], { cwd: root });
+				if (exists.code === 0) {
+					await d.compute.exec(handle, ["git", "-C", repoDir, "branch", "-D", staleLocal], { cwd: root });
+				}
 			}
 		}
 	}
@@ -494,7 +627,7 @@ export async function prepareCheckout(
 	}
 
 	const gitDirRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--git-dir"], { cwd: root });
-	const gitDir = gitDirRes.code === 0 && gitDirRes.stdout.trim() ? workspaceGitDir(repoDir, gitDirRes.stdout) : `${repoDir}/.git`;
+	const gitDir = gitDirRes.code === 0 && gitDirRes.stdout.trim() ? await resolveWorkspaceGitDir(ws, root, repoDir, gitDirRes.stdout) : `${repoDir}/.git`;
 	await writeReadyMarker(gitDir, plan);
 }
 
@@ -549,9 +682,9 @@ export async function restoreBundleIntoCheckout(
 		}
 	}
 
-	// Stage restore bundle and verification index inside `.git/` so they never appear as untracked files in the working tree (even when `stageRoot === repoDir`).
+	// Stage restore bundle and verification index inside `.git/` (or `/workspace/.pim-gitdir` for linked worktrees) so they never appear as untracked files in the working tree (even when `stageRoot === repoDir`).
 	const gitDirRes = await exec(["git", "-C", repoDir, "rev-parse", "--git-dir"]);
-	const gitDir = gitDirRes.code === 0 ? workspaceGitDir(repoDir, gitDirRes.stdout) : "";
+	const gitDir = gitDirRes.code === 0 ? await resolveWorkspaceGitDir(ws, stageRoot, repoDir, gitDirRes.stdout) : "";
 	const restoreOpId = randomBytes(6).toString("hex");
 	const restoreStageDir = gitDir ? `${gitDir}/pim-restore-${restoreOpId}` : stageRoot;
 	const bundle = `${restoreStageDir}/.pim-restore.bundle`;
@@ -630,6 +763,9 @@ export async function restoreBundleIntoCheckout(
 		const activeBranch = activeBranchRes.code === 0 ? activeBranchRes.stdout.trim() || null : null;
 		const originHeadSym = await exec(["git", "-C", repoDir, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
 		const originDefaultBranch = originHeadSym.code === 0 && originHeadSym.stdout.trim().startsWith("origin/") ? originHeadSym.stdout.trim().slice("origin/".length) : null;
+		const wtListRes = await exec(["git", "-C", repoDir, "worktree", "list", "--porcelain"]);
+		const topLevelRes = await exec(["git", "-C", repoDir, "rev-parse", "--show-toplevel"]);
+		const siblingBranches = wtListRes.code === 0 && topLevelRes.code === 0 ? siblingBareWorktreeBranches(wtListRes.stdout, topLevelRes.stdout.trim()) : new Set<string>();
 		const allLocalRefs = await exec(["git", "-C", repoDir, "for-each-ref", "--format=%(objectname)\t%(refname)", "refs/heads", "refs/tags", "refs/stash"]);
 		if (allLocalRefs.code === 0) {
 			for (const line of allLocalRefs.stdout.split("\n")) {
@@ -649,6 +785,7 @@ export async function restoreBundleIntoCheckout(
 				if (ref.startsWith("refs/heads/")) {
 					const name = ref.slice("refs/heads/".length);
 					if (name === activeBranch && (await isCommitDurablyCovered(sha))) continue;
+					if (siblingBranches.has(name)) continue;
 					const matchesBaseline = (thread.baseSha && sha === thread.baseSha) || (freshCloneHead && sha === freshCloneHead);
 					if (matchesBaseline && ((originDefaultBranch !== null && name === originDefaultBranch) || (thread.ref && name === thread.ref))) continue;
 					throw new RestoreError(

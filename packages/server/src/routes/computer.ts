@@ -142,7 +142,21 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 			...(s.ambiguous ? { ambiguous: true } : {}),
 			pairedAt,
 			error: null,
-			computer: info ? { agent: info.agent, hostname: info.hostname, platform: info.platform, arch: info.arch, user: info.user, root: info.root, browser: info.browser, screen: info.screen, desktop: info.desktop, connectedAt: info.connectedAt } : null,
+			computer: info
+				? {
+						agent: info.agent,
+						hostname: info.hostname,
+						platform: info.platform,
+						arch: info.arch,
+						user: info.user,
+						root: info.root,
+						...(info.codingProjectsDir ? { codingProjectsDir: info.codingProjectsDir } : {}),
+						browser: info.browser,
+						screen: info.screen,
+						desktop: info.desktop,
+						connectedAt: info.connectedAt,
+					}
+				: null,
 		};
 	};
 	const entries = async (computer: Computer, folder: string) => {
@@ -167,8 +181,24 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 			await ctx.app.relay.unpair(await ctx.principal());
 			return ok(await status(ctx), 200, noStore);
 		}),
+		route("PUT", "/api/computer/coding-root", async (ctx) => {
+			const { computer } = await withComputer(ctx, "coding");
+			const body = await ctx.json();
+			if (typeof body.projectsRoot !== "string" || !body.projectsRoot.trim()) throw new BadRequestError("projectsRoot is required");
+			const updated = await computer.call<{ projectsRoot: string; defaultProjectsRoot: string; stateDir: string }>("coding_ws_config_set", { projectsRoot: body.projectsRoot.trim() }).catch(answer);
+			return ok(updated, 200, noStore);
+		}),
 		// Multi-device Outposts: list, pair an additional outpost, rename, and revoke one outpost without affecting others.
 		route("GET", "/api/outposts", async (ctx) => ok({ outposts: await ctx.app.relay.listOutposts(await ctx.principal()) }, 200, noStore)),
+		route("PUT", "/api/outposts/:id/coding-root", async (ctx) => {
+			const p = await ctx.principal();
+			await ctx.app.identity.authz.enforce(p, "computer:use");
+			const body = await ctx.json();
+			if (typeof body.projectsRoot !== "string" || !body.projectsRoot.trim()) throw new BadRequestError("projectsRoot is required");
+			const { computer } = await ctx.app.relay.resolveOutpost(p, ctx.params[0]!, "coding");
+			const updated = await computer.call<{ projectsRoot: string; defaultProjectsRoot: string; stateDir: string }>("coding_ws_config_set", { projectsRoot: body.projectsRoot.trim() }).catch(answer);
+			return ok(updated, 200, noStore);
+		}),
 		route("POST", "/api/outposts", async (ctx) => {
 			const p = await ctx.principal();
 			const body = await ctx.json();

@@ -104,6 +104,10 @@ export type WorkspaceStatus = { state: WorkspaceState; diskBytes?: number; cpu?:
 export interface Workspace {
 	/** The directory the workspace's files live in, when it is not `WORKSPACE_ROOT`: the backends that share one machine between sessions give each a directory of its own (`workspaceRoot`). */
 	readonly root?: string;
+	/** True on a personal Outpost workspace where commands should retain the person's real `HOME` and toolchain environment rather than overriding `HOME` to the workspace root (except for a harness with `requiresIsolatedHome`). */
+	readonly preserveUserHome?: boolean;
+	/** Command prefix for invoking the session's git broker helper from the checkout root when it lives outside the project directory (for example `node "$PIM_GIT_HELPER"` on a personal Outpost). */
+	readonly gitHelperCommand?: string;
 	/** Runs a command, streaming its output and ending with one exit event. It never throws for a failing command; a non-zero exit is an event. Iterating starts the command and the timeout. */
 	exec(cmd: string[], o: ExecOptions): AsyncIterable<ExecEvent>;
 	/** Reads a whole file. Throws `WorkspaceFileError` when it does not exist or is a directory. */

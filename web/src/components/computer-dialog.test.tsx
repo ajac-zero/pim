@@ -11,6 +11,7 @@ import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ComputerDialog } from "~/components/computer-dialog";
 import { ComputerDisplayChip } from "~/components/computer-display-chip";
+import { ComputerSection } from "~/components/computer-settings";
 import type { ComputerDisplay, ComputerDisplays } from "~/lib/pim-api";
 
 afterEach(() => {
@@ -193,5 +194,77 @@ describe("how the keyboard reaches the desktop", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Terminal" }));
     expect(screen.queryByRole("button", { name: "Capture Keys" })).toBeNull();
     expect(screen.queryByRole("button", { name: "⌘→Ctrl" })).toBeNull();
+  });
+});
+
+describe("personal Outpost coding projects folder settings", () => {
+  it("shows the configured folder, saves changes to PUT /api/computer/coding-root, and surfaces validation errors", async () => {
+    let currentRoot = "/Users/ada/Developer/Pim";
+    const puts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === "/api/computer") {
+          return Response.json({
+            state: "online",
+            managed: false,
+            pairedAt: 1,
+            error: null,
+            computer: {
+              agent: "pim-computer/0.2.0",
+              hostname: "studio",
+              platform: "darwin",
+              arch: "arm64",
+              user: "ada",
+              root: "/Users/ada/pim",
+              codingProjectsDir: currentRoot,
+              browser: null,
+              screen: true,
+              desktop: true,
+              connectedAt: 1,
+            },
+          });
+        }
+        if (input === "/api/computer/coding-root" && init?.method === "PUT") {
+          const body = JSON.parse(String(init.body)) as {
+            projectsRoot: string;
+          };
+          puts.push(body.projectsRoot);
+          if (body.projectsRoot === "/") {
+            return Response.json(
+              { message: "cannot be the filesystem root" },
+              { status: 400 },
+            );
+          }
+          currentRoot = body.projectsRoot;
+          return Response.json({
+            projectsRoot: currentRoot,
+            defaultProjectsRoot: "/Users/ada/Developer/Pim",
+            stateDir: "/Users/ada/.pim/coding-workspaces",
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    mount(<ComputerSection />);
+    const input = (await screen.findByLabelText(
+      "Coding projects folder",
+    )) as HTMLInputElement;
+    expect(input.value).toBe("/Users/ada/Developer/Pim");
+
+    fireEvent.change(input, { target: { value: "/Users/ada/Code/Pim" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    await vi.waitFor(() => expect(puts).toEqual(["/Users/ada/Code/Pim"]));
+    expect(
+      (screen.getByRole("button", { name: "Save folder" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    fireEvent.change(input, { target: { value: "/" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "cannot be the filesystem root",
+    );
   });
 });

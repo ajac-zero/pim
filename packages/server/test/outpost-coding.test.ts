@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
-import type { Computer, OutpostRecord } from "@pim/app/relay";
+import { describe, expect, it, vi } from "vitest";
+import { BadRequestError } from "@pim/app/errors";
+import type { Ctx } from "@pim/app/http";
+import { ComputerError, type Computer, type OutpostRecord } from "@pim/app/relay";
 import { outpostDestinationInfo, outpostProviderId, parseOutpostProviderId, relayOutpostTransport } from "../src/outpost-coding.ts";
+import { computerRoutes } from "../src/routes/computer.ts";
 import { WorkspaceAgentComputeProvider } from "@pim/forge/workspace-agent";
 import { OutpostWorkspaceProvider } from "@pim/coding/workspace/outpost";
 
@@ -20,6 +23,7 @@ const record = (over: Partial<OutpostRecord>): OutpostRecord => ({
 		arch: "arm64",
 		user: "ada",
 		root: "/Users/ada/pim",
+		codingProjectsDir: "/Users/ada/Developer/Pim",
 		browser: null,
 		screen: false,
 		desktop: false,
@@ -40,8 +44,8 @@ describe("outpost destinations", () => {
 	});
 
 	it("says why an outpost cannot run coding yet, in its own terms", () => {
-		expect(outpostDestinationInfo(record({}))).toMatchObject({ supportsCoding: true, blockedReason: null, platform: "darwin" });
-		expect(outpostDestinationInfo(record({ online: false, incarnation: null, info: null }))).toMatchObject({ supportsCoding: false, blockedReason: "offline" });
+		expect(outpostDestinationInfo(record({}))).toMatchObject({ supportsCoding: true, blockedReason: null, platform: "darwin", codingProjectsDir: "/Users/ada/Developer/Pim" });
+		expect(outpostDestinationInfo(record({ online: false, incarnation: null, info: null }))).toMatchObject({ supportsCoding: false, blockedReason: "offline", codingProjectsDir: null });
 		const paused = record({ info: { ...record({}).info!, availability: "paused", capabilities: { coding_ws: { status: "enabled" }, exec: { status: "temporarily_unavailable", reason: "Outpost access is paused locally" } } } });
 		expect(outpostDestinationInfo(paused)).toMatchObject({ supportsCoding: true, blockedReason: "paused" });
 		const old = record({ info: { ...record({}).info!, capabilities: { coding_ws: { status: "unsupported", reason: "update me" } } } });
@@ -90,5 +94,48 @@ describe("relayOutpostTransport", () => {
 		made.push(provider.id);
 		await expect(provider.find("thread-1")).rejects.toThrow(/offline/);
 		expect(made).toEqual(["outpost:ada:pc1"]);
+	});
+});
+
+describe("coding-root configuration routes", () => {
+	it("authorizes and forwards PUT /api/computer/coding-root and PUT /api/outposts/:id/coding-root, returning 400 on invalid roots", async () => {
+		const routes = computerRoutes();
+		const primary = routes.find((r) => r.method === "PUT" && r.pattern.test("/api/computer/coding-root"))!;
+		const byId = routes.find((r) => r.method === "PUT" && r.pattern.test("/api/outposts/pc1/coding-root"))!;
+		expect(primary).toBeTruthy();
+		expect(byId).toBeTruthy();
+
+		const call = vi.fn(async (_op: string, args: Record<string, unknown>) => {
+			if (args.projectsRoot === "/") throw new ComputerError(502, "cannot be /", { code: "EINVAL" });
+			return { projectsRoot: String(args.projectsRoot), defaultProjectsRoot: "/Users/ada/Developer/Pim", stateDir: "/Users/ada/.pim/coding-workspaces" };
+		});
+		const acquire = vi.fn(async () => ({ call }));
+		const resolveOutpost = vi.fn(async () => ({ computer: { call } }));
+		const enforce = vi.fn(async () => {});
+		const makeCtx = (url: string, body: unknown, params: string[] = []) =>
+			({
+				principal: async () => ({ kind: "user", ownerId: "ada" }),
+				app: { identity: { authz: { enforce } }, relay: { acquire, resolveOutpost } },
+				json: async () => body,
+				url: new URL(url),
+				params,
+			}) as unknown as Ctx;
+
+		const ok1 = await primary.run(makeCtx("https://pim.test/api/computer/coding-root", { projectsRoot: "~/Code/Pim" }));
+		expect(ok1.status).toBe(200);
+		expect(enforce).toHaveBeenCalledWith({ kind: "user", ownerId: "ada" }, "computer:use");
+		expect(acquire).toHaveBeenCalledWith("ada", "coding");
+		expect(call).toHaveBeenCalledWith("coding_ws_config_set", { projectsRoot: "~/Code/Pim" });
+
+		const ok2 = await byId.run(makeCtx("https://pim.test/api/outposts/pc1/coding-root", { projectsRoot: "/Users/ada/Work/Pim" }, ["pc1"]));
+		expect(ok2.status).toBe(200);
+		expect(resolveOutpost).toHaveBeenCalledWith({ kind: "user", ownerId: "ada" }, "pc1", "coding");
+		expect(call).toHaveBeenCalledWith("coding_ws_config_set", { projectsRoot: "/Users/ada/Work/Pim" });
+
+		// Empty projectsRoot rejected with BadRequestError (400) before calling the device.
+		await expect(primary.run(makeCtx("https://pim.test/api/computer/coding-root", { projectsRoot: "   " }))).rejects.toBeInstanceOf(BadRequestError);
+
+		// Device EINVAL validation failure surfaces as BadRequestError (400).
+		await expect(primary.run(makeCtx("https://pim.test/api/computer/coding-root", { projectsRoot: "/" }))).rejects.toBeInstanceOf(BadRequestError);
 	});
 });

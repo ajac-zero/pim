@@ -298,6 +298,34 @@ final class OutpostAppController: ObservableObject {
 		saveUpdatedConfig(current)
 	}
 
+	func chooseCodingProjectsFolder() {
+		guard var current = config else { return }
+		let panel = NSOpenPanel()
+		panel.canChooseDirectories = true
+		panel.canChooseFiles = false
+		panel.canCreateDirectories = true
+		panel.allowsMultipleSelection = false
+		panel.prompt = "Choose Folder"
+		panel.message = "Choose the visible folder where new Pim coding threads create per-thread Git worktrees. Existing sessions stay where they are."
+		if panel.runModal() == .OK, let url = panel.url {
+			let chosen = url.standardizedFileURL.path
+			if let problem = OutpostConfiguration.codingProjectsDirProblem(chosen) {
+				lastError = problem
+				return
+			}
+			current.codingProjectsDir = chosen
+			saveUpdatedConfig(current)
+			startEngineIfConfigured()
+		}
+	}
+
+	func resetCodingProjectsFolder() {
+		guard var current = config else { return }
+		current.codingProjectsDir = nil
+		saveUpdatedConfig(current)
+		startEngineIfConfigured()
+	}
+
 	func setCapability(_ capability: OutpostCapability, enabled: Bool) {
 		guard var current = config else { return }
 		if enabled {
@@ -489,6 +517,7 @@ final class OutpostAppController: ObservableObject {
 			"origin": cfg.pimOrigin,
 			"token": token,
 			"grantedRoots": cfg.grantedRoots,
+			"codingProjectsDir": cfg.effectiveCodingProjectsDir(),
 		]
 		if let helperBin = resolveHelperBinary() {
 			bootstrapPayload["helperBin"] = helperBin
@@ -500,7 +529,7 @@ final class OutpostAppController: ObservableObject {
 
 		let process = Process()
 		process.executableURL = URL(fileURLWithPath: nodePath)
-		var args = [engineScript, "--url", cfg.pimOrigin, "--ipc-socket", socketPath, "--credential-stdin"]
+		var args = [engineScript, "--url", cfg.pimOrigin, "--ipc-socket", socketPath, "--credential-stdin", "--coding-root", cfg.effectiveCodingProjectsDir()]
 		if cfg.headless {
 			args.append("--headless")
 		}

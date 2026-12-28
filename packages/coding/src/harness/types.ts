@@ -184,6 +184,13 @@ export interface CliHarness {
 	readonly env: Readonly<Record<string, string>>;
 	/** What of `env` names a path under the home, for a workspace whose home is not `/workspace`: replaces those entries. */
 	homeEnv?(home: string): Record<string, string>;
+	/**
+	 * Narrow explicit exception for a CLI that reads its login strictly under `$HOME` with no vendor config-directory
+	 * env var (Antigravity `agy` hardcodes `$HOME/.gemini/antigravity-cli/`). On a personal Outpost, Pim runs ONLY a
+	 * harness with this flag under an isolated Pim-owned `HOME` so restored vault credentials never touch or overwrite
+	 * the person's existing personal CLI config.
+	 */
+	readonly requiresIsolatedHome?: boolean;
 	/** The hosts a workspace running it must reach, besides the git broker and package registries. */
 	readonly egress: readonly string[];
 	/**

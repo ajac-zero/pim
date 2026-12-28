@@ -104,7 +104,16 @@ export class ForgeWorker {
 	constructor(private readonly d: WorkerDeps) {
 		this.holder = d.holder ?? `worker-${randomUUID()}`;
 		this.clock = d.clock ?? Date.now;
-		this.provisioner = d.compute ? new Provisioner(d.store, (t) => d.computeForThread?.(t) ?? this.threadCompute(t), this.clock, undefined, (t) => ({ ...(d.computeSpec?.(t) ?? {}), ...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}) })) : null;
+		this.provisioner = d.compute
+			? new Provisioner(d.store, (t) => d.computeForThread?.(t) ?? this.threadCompute(t), this.clock, undefined, (t) => {
+					const base = d.computeSpec?.(t) ?? {};
+					return {
+						...(base.repo ? {} : t.repo ? { repo: { url: t.repo, ref: t.ref ?? "HEAD", branch: t.branch ?? "" } } : {}),
+						...base,
+						...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}),
+					};
+				})
+			: null;
 	}
 
 	/** How long the sandbox of a thread being provisioned may run, as its admission gave it (the session limit, or the month's minutes left); the sandbox host stops it then. */

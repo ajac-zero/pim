@@ -1,7 +1,8 @@
 import { type Harness, isLoginHarness } from "@pim/shared/harnesses";
-import { harnessEnv, type Restored, writeBackHarnessCredentials } from "../vault/inject";
+import { type Restored, writeBackHarnessCredentials } from "../vault/inject";
 import type { CodingVault } from "../vault/vault";
 import { type Workspace, type WorkspaceProvider, type WorkspaceRef, type WorkspaceSpec, workspaceRoot } from "../workspace/types";
+import { harnessExecEnv } from "./runner";
 import type { CliHarness, HarnessLoginFlow as CliLogin } from "./types";
 
 /**
@@ -217,7 +218,7 @@ export class HarnessLoginFlow {
 		const { harness } = this.#deps;
 		const paste = login.mode === "paste_code";
 		const home = workspaceRoot(this.#workspace);
-		const env = { HOME: home, ...harnessEnv(harness.id, home), ...harness.env, ...harness.homeEnv?.(home), ...(paste ? { PIM_LOGIN_CODE: loginCodeFile(home) } : {}) };
+		const env = harnessExecEnv(harness, this.#workspace!, home, paste ? { PIM_LOGIN_CODE: loginCodeFile(home) } : undefined);
 		const command = paste ? ["sh", "-c", LOGIN_SCRIPT, "pim-login", ...login.command] : [...login.command];
 		let code: number | null = null;
 		try {

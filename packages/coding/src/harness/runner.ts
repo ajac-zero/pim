@@ -47,6 +47,32 @@ export type HarnessAuth =
 	| { readonly mode: "env"; readonly env: Readonly<Record<string, string>>; readonly secrets?: readonly string[] }
 	| { readonly mode: "signed_out" };
 
+/**
+ * Builds the environment for running `harness` in `workspace`.
+ * - Cloud/sandbox workspaces (`!workspace.preserveUserHome`) always set `HOME: home` (unchanged isolation).
+ * - Personal Outpost workspaces (`workspace.preserveUserHome === true`) retain the user's real `HOME` and
+ *   scope Pim-managed credentials via vendor config env vars (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `VIBE_HOME`,
+ *   `XDG_CONFIG_HOME`), EXCEPT for harnesses that explicitly declare `requiresIsolatedHome: true` (Antigravity),
+ *   which pass `HOME: home` + `PIM_HARNESS_ISOLATED_HOME: "1"` so the device maps `HOME` to the session's
+ *   Pim-owned auth directory instead of touching the user's personal `~/.gemini/antigravity-cli`.
+ */
+export function harnessExecEnv(
+	harness: CliHarness,
+	workspace: Workspace,
+	home: string,
+	extra?: Readonly<Record<string, string>>,
+): Record<string, string> {
+	const useIsolatedHome = !workspace.preserveUserHome || harness.requiresIsolatedHome === true;
+	return {
+		...(useIsolatedHome ? { HOME: home } : {}),
+		...(workspace.preserveUserHome && harness.requiresIsolatedHome === true ? { PIM_HARNESS_ISOLATED_HOME: "1" } : {}),
+		...harnessEnv(harness.id, home),
+		...harness.env,
+		...harness.homeEnv?.(home),
+		...(extra ?? {}),
+	};
+}
+
 /** What a secret is replaced with wherever the CLI printed it. */
 const REDACTED = "[redacted]";
 
@@ -366,7 +392,7 @@ export class HarnessRunner {
 
 		const startedAt = Date.now();
 		// The environment the CLI runs with, its login already in the workspace and its key when it signs in with one: a quota probe runs with the same (./quota.ts).
-		const env = { HOME: home, ...harnessEnv(harness.id, home), ...harness.env, ...harness.homeEnv?.(home), ...(auth.mode === "env" ? auth.env : {}) };
+		const env = harnessExecEnv(harness, workspace, home, auth.mode === "env" ? auth.env : undefined);
 		const probeQuota = () => runHarnessQuotaProbe(harness, workspace, env, { secrets, signal: this.#controller.signal });
 		if (!this.#aborted) seen.quotaBefore = await probeQuota().catch(() => null);
 		if (!this.#aborted) {

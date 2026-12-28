@@ -91,6 +91,8 @@ public struct OutpostConfiguration: Codable, Equatable, Sendable {
 	public var pimOrigin: String
 	/// User-selected folder roots explicitly granted to agents. Never auto-exports the home directory.
 	public var grantedRoots: [String]
+	/// Visible projects folder for personal Outpost coding thread Git worktrees (defaults to `~/Developer/Pim` when nil).
+	public var codingProjectsDir: String?
 	public var enabledCapabilities: Set<OutpostCapability>
 	public var headless: Bool
 
@@ -99,6 +101,7 @@ public struct OutpostConfiguration: Codable, Equatable, Sendable {
 		name: String,
 		pimOrigin: String,
 		grantedRoots: [String] = [],
+		codingProjectsDir: String? = nil,
 		enabledCapabilities: Set<OutpostCapability> = [
 			.files, .exec, .terminal, .browser, .desktopRead, .desktopControl, .desktopStream, .apps, .triggers,
 		],
@@ -108,8 +111,22 @@ public struct OutpostConfiguration: Codable, Equatable, Sendable {
 		self.name = name
 		self.pimOrigin = pimOrigin
 		self.grantedRoots = grantedRoots
+		self.codingProjectsDir = codingProjectsDir
 		self.enabledCapabilities = enabledCapabilities
 		self.headless = headless
+	}
+
+	/// Default visible folder for personal Outpost coding thread worktrees (`~/Developer/Pim`).
+	public static func defaultCodingProjectsDir(homeDirectory: String = NSHomeDirectory()) -> String {
+		((homeDirectory as NSString).standardizingPath as NSString).appendingPathComponent("Developer/Pim")
+	}
+
+	/// Effective coding projects folder: the user's configured folder or `~/Developer/Pim`.
+	public func effectiveCodingProjectsDir(homeDirectory: String = NSHomeDirectory()) -> String {
+		if let configured = codingProjectsDir?.trimmingCharacters(in: .whitespacesAndNewlines), !configured.isEmpty {
+			return configured
+		}
+		return Self.defaultCodingProjectsDir(homeDirectory: homeDirectory)
 	}
 
 	/// Rejects granting the bare home directory or `/` accidentally unless explicitly confirmed outside default setup.
@@ -117,6 +134,61 @@ public struct OutpostConfiguration: Codable, Equatable, Sendable {
 		let normalized = (path as NSString).standardizingPath
 		let normalizedHome = (homeDirectory as NSString).standardizingPath
 		return normalized == "/" || normalized == normalizedHome
+	}
+
+	/// Validates a personal Outpost coding projects folder so cleanup can never target `/`, the home root,
+	/// system or sensitive account directories, a symlink, or an existing Git repository.
+	public static func codingProjectsDirProblem(_ path: String, homeDirectory: String = NSHomeDirectory()) -> String? {
+		let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+		if trimmed.isEmpty {
+			return "Choose a folder for coding projects."
+		}
+		let expanded = (trimmed as NSString).expandingTildeInPath
+		if !expanded.hasPrefix("/") {
+			return "Coding projects folder must be an absolute path."
+		}
+		let normalized = (expanded as NSString).standardizingPath
+		let normalizedHome = (homeDirectory as NSString).standardizingPath
+		let fm = FileManager.default
+		if let attrs = try? fm.attributesOfItem(atPath: normalized),
+		   let fileType = attrs[.type] as? FileAttributeType,
+		   fileType == .typeSymbolicLink {
+			return "Coding projects folder must be a real directory, not a symlink."
+		}
+		let resolved = URL(fileURLWithPath: normalized).resolvingSymlinksInPath().path
+		let resolvedHome = URL(fileURLWithPath: normalizedHome).resolvingSymlinksInPath().path
+		if resolved == "/" || resolved == resolvedHome || resolvedHome.hasPrefix(resolved + "/") {
+			return "Coding projects folder cannot be your home directory or filesystem root. Choose a subfolder such as ~/Developer/Pim."
+		}
+		for forbidden in ["/etc", "/private/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/Applications", "/opt", "/var", "/private/var", "/private"] {
+			if resolved == forbidden || (forbidden != "/var" && forbidden != "/private/var" && forbidden != "/private" && resolved.hasPrefix(forbidden + "/")) {
+				return "Coding projects folder cannot live under \(forbidden)."
+			}
+		}
+		for sub in [".ssh", ".gnupg", ".config", ".pim", ".pim-computer", "Library"] {
+			let forbidden = (resolvedHome as NSString).appendingPathComponent(sub)
+			if resolved == forbidden || resolved.hasPrefix(forbidden + "/") {
+				return "Coding projects folder cannot live inside ~/\(sub)."
+			}
+		}
+		var probe = resolved
+		while !fm.fileExists(atPath: probe) && probe != "/" {
+			let parent = (probe as NSString).deletingLastPathComponent
+			if parent == probe { break }
+			probe = parent
+		}
+		var cursor = probe
+		while true {
+			let gitMarker = (cursor as NSString).appendingPathComponent(".git")
+			if fm.fileExists(atPath: gitMarker) {
+				return "Coding projects folder cannot be an existing Git repository or inside one (\(cursor))."
+			}
+			if cursor == resolvedHome || cursor == "/" { break }
+			let parent = (cursor as NSString).deletingLastPathComponent
+			if parent == cursor { break }
+			cursor = parent
+		}
+		return nil
 	}
 }
 

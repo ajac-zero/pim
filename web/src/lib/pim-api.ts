@@ -798,6 +798,8 @@ export type ComputerStatus = {
     user: string;
     /** The folder on it that holds your files. */
     root: string;
+    /** The visible folder on it where personal Outpost coding threads create Git worktrees (default ~/Developer/Pim). */
+    codingProjectsDir?: string;
     /** The Chrome your agents browse with there, or null where it has none. */
     browser: string | null;
     /** Whether it streams its desktop, for you to use in the Computer dialog. */
@@ -2145,6 +2147,26 @@ export const pim = {
       body: JSON.stringify({ managed: true }),
     }),
   removeComputer: () => call<ComputerStatus>("/computer", { method: "DELETE" }),
+  /** Sets the visible coding projects folder on the connected computer for new coding threads. */
+  setComputerCodingRoot: (projectsRoot: string) =>
+    call<{
+      projectsRoot: string;
+      defaultProjectsRoot: string;
+      stateDir: string;
+    }>("/computer/coding-root", {
+      method: "PUT",
+      body: JSON.stringify({ projectsRoot }),
+    }),
+  /** Sets the visible coding projects folder on a specific paired Outpost for new coding threads. */
+  setOutpostCodingRoot: (id: string, projectsRoot: string) =>
+    call<{
+      projectsRoot: string;
+      defaultProjectsRoot: string;
+      stateDir: string;
+    }>(`/outposts/${encodeURIComponent(id)}/coding-root`, {
+      method: "PUT",
+      body: JSON.stringify({ projectsRoot }),
+    }),
   /** The computer's per-thread displays, and the chats queued for one. */
   computerDisplays: () => call<ComputerDisplays>("/computer/displays"),
   /** Takes a chat's display over (`user`, which pauses its agent there) or hands it back (`agent`). */

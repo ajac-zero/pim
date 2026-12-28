@@ -606,14 +606,19 @@ export function createCodingTools(deps: CodingToolsDeps): ToolRegistration[] {
 				const body = async () => {
 					const workspace = await deps.workspace();
 					const output = new Capture("head");
+					const useUserGitIdentity = workspace.preserveUserHome === true && deps.gitIdentity === undefined;
 					const exit = await run(workspace, ["git", "--no-pager", subcommand, ...gitArgs], {
 						timeoutMs: DEFAULT_TIMEOUT_S * 1000,
 						signal: context.abortSignal,
 						env: {
-							GIT_AUTHOR_NAME: identity.name,
-							GIT_AUTHOR_EMAIL: identity.email,
-							GIT_COMMITTER_NAME: identity.name,
-							GIT_COMMITTER_EMAIL: identity.email,
+							...(useUserGitIdentity
+								? {}
+								: {
+										GIT_AUTHOR_NAME: identity.name,
+										GIT_AUTHOR_EMAIL: identity.email,
+										GIT_COMMITTER_NAME: identity.name,
+										GIT_COMMITTER_EMAIL: identity.email,
+									}),
 							GIT_EDITOR: "true",
 							GIT_PAGER: "cat",
 							GIT_TERMINAL_PROMPT: "0",

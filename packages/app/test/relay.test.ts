@@ -849,6 +849,7 @@ describe("multi-device Outpost safety, uniqueness, and legacy compatibility", ()
 					version: 2,
 					headless: false,
 					availability: "permission_blocked",
+					codingProjectsDir: "/Users/anibal/Developer/Pim",
 					capabilities: {
 						files: { status: "enabled" },
 						desktop_read: { status: "permission_blocked", reason: "Screen Recording permission required" },
@@ -864,6 +865,7 @@ describe("multi-device Outpost safety, uniqueness, and legacy compatibility", ()
 				arch: "arm64",
 				headless: false,
 				availability: "permission_blocked",
+				codingProjectsDir: "/Users/anibal/Developer/Pim",
 				capabilities: {
 					files: { status: "enabled" },
 					desktop_read: { status: "permission_blocked", reason: "Screen Recording permission required" },
@@ -871,11 +873,12 @@ describe("multi-device Outpost safety, uniqueness, and legacy compatibility", ()
 				},
 			});
 
-			// Live capability update when permission is granted or user pauses locally.
+			// Live capability update when permission is granted, codingProjectsDir changes, or user pauses locally.
 			ws.send(
 				JSON.stringify({
 					type: "capabilities_update",
 					availability: "paused",
+					codingProjectsDir: "/Users/anibal/Code/Pim",
 					capabilities: {
 						files: { status: "temporarily_unavailable", reason: "Outpost access is paused locally" },
 						desktop_read: { status: "temporarily_unavailable", reason: "Outpost access is paused locally" },
@@ -884,6 +887,7 @@ describe("multi-device Outpost safety, uniqueness, and legacy compatibility", ()
 			);
 			await until(async () => (await findMac())?.info?.availability === "paused");
 			const paused = await findMac();
+			expect(paused?.info?.codingProjectsDir).toBe("/Users/anibal/Code/Pim");
 			expect(paused?.info?.capabilities?.files).toEqual({
 				status: "temporarily_unavailable",
 				reason: "Outpost access is paused locally",

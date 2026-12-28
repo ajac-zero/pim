@@ -63,7 +63,7 @@ export type ForgeConfig = {
 };
 
 /** One paired outpost as destinations read it: live state and why it cannot run a thread yet, when it cannot. */
-export type OutpostDestinationInfo = { computerId: string; name: string; online: boolean; platform: string; supportsCoding: boolean; blockedReason: string | null };
+export type OutpostDestinationInfo = { computerId: string; name: string; online: boolean; platform: string; supportsCoding: boolean; blockedReason: string | null; codingProjectsDir?: string | null };
 
 /** The pool id an outpost registers under: deterministic, so registering the same computer twice is the same pool. */
 export const outpostPoolId = (computerId: string): string => `outpost-${createHash("sha256").update(computerId).digest("hex").slice(0, 16)}`;

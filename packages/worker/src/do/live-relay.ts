@@ -28,6 +28,10 @@ interface Attachment {
 	message?: (data: string | Uint8Array) => void;
 	close?: () => void;
 	error?: () => void;
+	/** Set once the socket is done with: nothing writes an Outpost's record after that. */
+	retired?: boolean;
+	/** The last write of an Outpost's record, which the next one waits for. */
+	written?: Promise<void>;
 }
 
 /** One followed topic as persisted across hibernation: where the client resumes from. */
@@ -213,6 +217,8 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 			const owner = this.ownerId();
 			if (this.#droppedSilent && owner) this.runtime().app.relay.changed?.(owner);
 			this.#droppedSilent = false;
+			// An alarm that failed for good is not set again, so every wake that holds a computer makes sure of one.
+			if ([...this.#attachments.values()].some((record) => record.kind === "outpost")) await this.#watchSilence();
 		})().finally(() => {
 			this.#restoring = undefined;
 		});
@@ -277,27 +283,39 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		return Math.max(acceptedAt, this.ctx.getWebSocketAutoResponseTimestamp(socket)?.getTime() ?? 0);
 	}
 
-	async #sealOutpost(id: string, attachment: StoredOutpostAttachment): Promise<void> {
-		await this.ctx.storage.put(`attach:${id}`, await this.#seal(id, JSON.stringify(attachment)));
+	/**
+	 * Writes a computer's record again, after any write of it still under way, so that the latest is the one kept. Sealing takes a
+	 * while, and the socket may be closed or replaced meanwhile: a record deleted by then stays deleted.
+	 */
+	#rewrite(record: Attachment, attachment: StoredOutpostAttachment): void {
+		record.written = (record.written ?? Promise.resolve())
+			.then(async () => {
+				const sealed = await this.#seal(record.id, JSON.stringify(attachment));
+				// Nothing is awaited between this check and the put, so a delete asked for later also lands later.
+				if (!record.retired) await this.ctx.storage.put(`attach:${record.id}`, sealed);
+			})
+			.catch(() => undefined);
+	}
+
+	/** Deletes a socket's record for good. */
+	async #retire(record: Attachment): Promise<void> {
+		record.retired = true;
+		await this.ctx.storage.delete(`attach:${record.id}`).catch(() => undefined);
 	}
 
 	async #attachOutpost(socket: WorkerWebSocket, id: string, stored: StoredOutpostAttachment): Promise<void> {
 		const { token, session } = stored;
 		const acceptedAt = stored.acceptedAt ?? 0;
-		let closed = false;
 		const record: Attachment = { id, kind: "outpost" };
 		this.#attachments.set(socket, record);
 		const adapter = this.#adapter(socket, record);
 		const close = adapter.close;
 		adapter.heardAt = () => this.#heardAt(socket, acceptedAt);
 		if (session) Object.assign(adapter, { session });
-		adapter.keep = (said) => {
-			if (!closed) void this.#sealOutpost(id, { ...stored, session: said }).catch(() => undefined);
-		};
+		adapter.keep = (said) => this.#rewrite(record, { ...stored, session: said });
 		// A dead computer never finishes the close, so its record goes now: a later wake must not restore it over its replacement.
 		adapter.close = (code, reason) => {
-			closed = true;
-			void this.ctx.storage.delete(`attach:${id}`).catch(() => undefined);
+			void this.#retire(record);
 			close(code, reason);
 		};
 		await attachOutpostConnection(this.runtime().app, token, adapter);
@@ -309,11 +327,16 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		if (set === null || set > when) await this.ctx.storage.setAlarm(when);
 	}
 
+	/** Drops every computer gone silent, and sets the alarm for when the next one would be. */
+	async #watchSilence(): Promise<void> {
+		const next = this.runtime().app.relay.expireSilent();
+		if (next !== null) await this.#alarmBy(next);
+	}
+
 	/** Runs while a computer is connected: drops one gone silent, so its owner's open apps hear of it, and sleeps until the next could be. */
 	async alarm(): Promise<void> {
 		await this.#restore();
-		const next = this.runtime().app.relay.expireSilent();
-		if (next !== null) await this.#alarmBy(next);
+		await this.#watchSilence();
 	}
 
 	async #attachStored(socket: WorkerWebSocket, id: string, sealed: string): Promise<void> {
@@ -413,7 +436,7 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 			this.ctx.acceptWebSocket(server, [`t-${id}`]);
 			const acceptedAt = Date.now();
 			const stored: StoredOutpostAttachment = { kind: "outpost", token, acceptedAt };
-			await this.#sealOutpost(id, stored);
+			await this.ctx.storage.put(`attach:${id}`, await this.#seal(id, JSON.stringify(stored)));
 			await this.#attachOutpost(server, id, stored);
 			await this.#alarmBy(acceptedAt + SILENCE_LIMIT_MS + 1);
 			return new Response(null, { status: 101, webSocket: client } as never);
@@ -435,8 +458,9 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 	async webSocketClose(socket: WorkerWebSocket): Promise<void> {
 		const record = this.#attachments.get(socket);
 		this.#attachments.delete(socket);
+		const retired = record ? this.#retire(record) : undefined;
 		record?.close?.();
-		if (record) await this.ctx.storage.delete(`attach:${record.id}`).catch(() => undefined);
+		await retired;
 	}
 
 	async webSocketError(socket: WorkerWebSocket): Promise<void> {

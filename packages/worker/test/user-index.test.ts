@@ -1,0 +1,112 @@
+/** `UserIndexDO` in real workerd (Miniflare): SQLite FTS5 in a Durable Object, RPC with a guard callback, and what survives a restart. */
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { Miniflare } from "miniflare";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Call } from "./support/user-index-entry.ts";
+
+const packageRoot = resolve(import.meta.dirname, "..");
+const F1 = "0f0f0f0f-0000-4000-8000-000000000001";
+const F2 = "0f0f0f0f-0000-4000-8000-000000000002";
+
+let dir = "";
+let mf: Miniflare;
+
+async function start(): Promise<Miniflare> {
+	const started = new Miniflare({
+		modules: [{ type: "ESModule", path: `${dir}/out/user-index-entry.js`, contents: await readFile(`${dir}/out/user-index-entry.js`, "utf8") }],
+		modulesRoot: `${dir}/out`,
+		compatibilityFlags: ["nodejs_compat"],
+		compatibilityDate: "2025-04-01",
+		durableObjects: { USER_INDEX: { className: "UserIndexDO", useSQLite: true } },
+		durableObjectsPersist: `${dir}/state`,
+	});
+	await started.ready;
+	return started;
+}
+
+beforeAll(async () => {
+	dir = await mkdtemp(join(tmpdir(), "pim-user-index-"));
+	// A configuration of the test's own: the deployment's has no search binding.
+	await writeFile(join(dir, "wrangler.json"), JSON.stringify({ name: "pim-user-index-test", main: join(packageRoot, "test/support/user-index-entry.ts"), compatibility_date: "2025-04-01", compatibility_flags: ["nodejs_compat"] }));
+	await promisify(execFile)(join(packageRoot, "node_modules/.bin/wrangler"), ["deploy", "--dry-run", "--config", join(dir, "wrangler.json"), "--outdir", join(dir, "out")], { cwd: packageRoot, timeout: 280_000 });
+	mf = await start();
+}, 300_000);
+
+afterAll(async () => {
+	await mf?.dispose();
+	if (dir) await rm(dir, { recursive: true, force: true });
+});
+
+const call = async (body: Call): Promise<any> => (await mf.dispatchFetch("http://test/", { method: "POST", body: JSON.stringify(body) })).json();
+const consume = (seq: number, changes: unknown[], familyId = F1, ownerId = "o_ana") => call({ method: "consume", message: { v: 1, ownerId, familyId, seq, changes } });
+const rpc = (method: Call["method"], args: unknown[], name = "search:o_ana") => call({ method, args, name });
+const search = (query: string, truth: Call["truth"], name = "search:o_ana", ownerId = "o_ana") => call({ method: "search", name, args: [ownerId, { query }], truth });
+
+const chat = (chatId: string, title: string) => ({ type: "chat.upsert", chatId, agentId: "a_1", title, archived: false, updatedAt: 1 });
+const message = (chatId: string, messageId: string, text: string) => ({ type: "message.upsert", chatId, messageId, role: "user", text, updatedAt: 2 });
+const truthOf = (messages: Record<string, string>) => ({ c1: { agentId: "a_1", title: "Birds", archived: false, messages: Object.fromEntries(Object.entries(messages).map(([id, text]) => [id, { role: "user" as const, text }])) } });
+
+describe("UserIndexDO in workerd", () => {
+	it("indexes what the transport delivers and searches it through the guard", async () => {
+		expect(await consume(1, [chat("c1", "Birds"), message("c1", "1", "A grey heron at the Reunión pond")])).toEqual({ status: "applied", seq: 1 });
+		expect(await search("heron reunion", truthOf({ "1": "A grey heron at the Reunión pond" }))).toEqual({
+			status: "ok",
+			hits: [{ chatId: "c1", messageId: "1", agentId: "a_1", title: "Birds", archived: false, role: "user", snippet: "A grey heron at the Reunión pond", updatedAt: 2, href: "/chat/c1#message-1" }],
+			nextCursor: null,
+		});
+		expect(await search("heron", truthOf({ "1": "edited since" }))).toMatchObject({ status: "ok", hits: [] });
+		expect(await search("heron", {})).toMatchObject({ status: "ok", hits: [] });
+	});
+
+	it("takes a batch at the contract's text limits", async () => {
+		// Eight texts of one MiB: the longest a row holds, and the most a batch carries over RPC.
+		const large = (i: number) => message("big", String(i), `gannet${i} ${"x ".repeat(512 * 1024 - 8)}`);
+		expect(await consume(1, [chat("big", "Big"), ...Array.from({ length: 7 }, (_, i) => large(i)), message("big", "7", "gannet7")], F2, "o_cy")).toEqual({ status: "applied", seq: 1 });
+		expect(await consume(2, [message("big", "3", "replaced"), { type: "message.delete", chatId: "big", messageId: "4" }], F2, "o_cy")).toEqual({ status: "applied", seq: 2 });
+	});
+
+	it("is reached by RPC only", async () => {
+		const answer = await rpc("fetch", []);
+		expect(answer.thrown).toMatch(/fetch/i);
+		expect(JSON.stringify(answer)).not.toMatch(/heron/);
+	});
+
+	it("answers gaps and duplicates, and rolls a refused batch back", async () => {
+		expect(await consume(3, [])).toEqual({ status: "gap", seq: 1, replayFrom: 2 });
+		expect(await consume(1, [chat("c1", "Birds"), message("c1", "1", "A grey heron at the Reunión pond")])).toEqual({ status: "duplicate", seq: 1 });
+		expect(await consume(1, [message("c2", "1", "smuggled ibis"), message("c1", "9", "intruding ibis")], F2)).toMatchObject({ status: "rejected", reason: "chat_family_conflict" });
+		// Had the first change stayed, this would be another family's chat.
+		expect(await consume(2, [message("c2", "1", "stork")])).toEqual({ status: "applied", seq: 2 });
+		expect(await consume(3, [{ type: "message.upsert" }])).toMatchObject({ status: "rejected", reason: "invalid" });
+	});
+
+	it("belongs to the owner it is named for", async () => {
+		expect(await rpc("apply", [{ v: 1, ownerId: "o_bo", familyId: F1, seq: 3, changes: [] }])).toMatchObject({ status: "rejected", reason: "owner_mismatch" });
+		expect(await search("heron", truthOf({}), "search:o_ana", "o_bo")).toMatchObject({ status: "rejected", reason: "owner_mismatch" });
+		expect(await rpc("apply", [{ v: 1, ownerId: "o_ana", familyId: F1, seq: 1, changes: [] }], "runner:o_ana")).toMatchObject({ status: "rejected", reason: "owner_mismatch" });
+		// Another owner's object is another index.
+		expect(await search("heron", truthOf({ "1": "A grey heron at the Reunión pond" }), "search:o_bo", "o_bo")).toEqual({ status: "ok", hits: [], nextCursor: null });
+	});
+
+	it("rebuilds, and keeps index, watermark and owner across a restart", async () => {
+		const { rebuildId } = await rpc("beginRebuild", ["o_ana", F1, 2]);
+		expect(await rpc("stageSnapshot", ["o_ana", F1, rebuildId, [chat("c1", "Birds"), message("c1", "2", "an egret")]])).toEqual({ status: "ok" });
+		expect(await rpc("sealRebuild", ["o_ana", F1, rebuildId])).toEqual({ status: "ok", replayFrom: 3, through: 2 });
+		expect(await consume(3, [message("c1", "3", "a bittern")])).toEqual({ status: "applied", seq: 3 });
+		expect(await rpc("commitRebuild", ["o_ana", F1, rebuildId])).toEqual({ status: "committed", seq: 3 });
+
+		await mf.dispose();
+		mf = await start();
+
+		const truth = truthOf({ "1": "A grey heron at the Reunión pond", "2": "an egret", "3": "a bittern" });
+		expect((await search("egret", truth)).hits).toMatchObject([{ messageId: "2" }]);
+		expect((await search("bittern", truth)).hits).toMatchObject([{ messageId: "3" }]);
+		expect((await search("heron", truth)).hits).toEqual([]);
+		expect(await consume(5, [])).toEqual({ status: "gap", seq: 3, replayFrom: 4 });
+		expect(await consume(4, [], F1, "o_ana")).toEqual({ status: "applied", seq: 4 });
+	});
+});

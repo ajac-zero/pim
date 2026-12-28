@@ -33,6 +33,12 @@ let database = "";
 const DRIVER = `export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
+		// To the Gate as a browser sends it, with the Host the page was opened at. Miniflare would put its own address there.
+		if (url.pathname.startsWith("/api/")) {
+			const forwarded = new Request(request);
+			forwarded.headers.set("host", url.host);
+			return env.PIM.fetch(forwarded);
+		}
 		if (url.pathname === "/maintenance") return env.MAINTENANCE.getByName("maintenance").fetch("http://pim/run", { method: "POST" });
 		const space = url.searchParams.get("space") === "index" ? env.USER_INDEX : env.FAMILY;
 		const stub = space.getByName(url.searchParams.get("name"));
@@ -91,6 +97,7 @@ async function start({ search = false } = {}): Promise<void> {
 				modules: true,
 				script: DRIVER,
 				compatibilityDate,
+				serviceBindings: { PIM: "pim" },
 				durableObjects: { FAMILY: { className: "ConversationFamilyDO", scriptName: "pim" }, USER_INDEX: { className: "UserIndexDO", scriptName: "pim" }, MAINTENANCE: { className: "MaintenanceDO", scriptName: "pim" } },
 			},
 			{
@@ -665,11 +672,10 @@ type Found = { hits: Hit[]; index: { complete: boolean; families: number; behind
 type SearchState = { status: string; logBytes: number; recovery: unknown; awaitingMetadata: number };
 
 /** A request to the Gate itself, as the web app makes it. */
-async function gate<T = unknown>(person: Person, method: string, path: string, body?: unknown): Promise<{ status: number; body: T }> {
-	const worker = await mf.getWorker("pim");
-	const response = await worker.fetch(`http://localhost${path}`, {
+async function gate<T = unknown>(person: Person, method: string, path: string, body?: unknown, origin = "http://localhost"): Promise<{ status: number; body: T }> {
+	const response = await mf.dispatchFetch(`http://localhost${path}`, {
 		method,
-		headers: { cookie: `pim_session=${person.token}`, origin: "http://localhost", "content-type": "application/json" },
+		headers: { cookie: `pim_session=${person.token}`, origin, "content-type": "application/json" },
 		...(body === undefined ? {} : { body: JSON.stringify(body) }),
 	});
 	const text = await response.text();
@@ -830,6 +836,7 @@ async function forkOf(person: Person, chat: Chat, at: string): Promise<Chat> {
 		const ada = people.ada!;
 		const chat = await newChat(ada);
 		await create(chat, ada);
+		expect(await gate(ada, "PUT", `/api/sessions/${chat.id}`, { title: "Kingfisher notes" }, "https://elsewhere.example")).toMatchObject({ status: 403, body: { error: "csrf" } });
 		expect(await gate(ada, "PUT", `/api/sessions/${chat.id}`, { title: "Kingfisher notes" })).toMatchObject({ status: 200 });
 		await talk(ada, chat, "the kingfisher dives at dawn", "Noted about the dawn dive");
 		await found(ada, "kingfisher", (result) => result.hits.length === 2);

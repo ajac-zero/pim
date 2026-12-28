@@ -90,7 +90,10 @@ export function snapshotRoutes(pool: Pool): Route[] {
 			run: async ({ app, principal, url, params }): Promise<Reply> => {
 				const p = await principal();
 				await app.identity.authz.enforce(p, "api:read");
-				return ok(await transcriptPage(pool, p.ownerId, params[1]!, { kind: params[0] as "chat" | "coding", before: url.searchParams.get("before"), ...(limit(url) === undefined ? {} : { limit: limit(url)! }) }));
+				const page = { before: url.searchParams.get("before"), ...(limit(url) === undefined ? {} : { limit: limit(url)! }) };
+				// A chat kept elsewhere is read from whoever keeps it.
+				const kept = params[0] === "chat" ? await app.keptChats?.(p.ownerId, params[1]!) : undefined;
+				return ok(kept ? await kept.page(page) : await transcriptPage(pool, p.ownerId, params[1]!, { kind: params[0] as "chat" | "coding", ...page }));
 			},
 		},
 	];

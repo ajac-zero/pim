@@ -13,6 +13,8 @@ import type { Readable } from "node:stream";
 import { App } from "@pim/app/app";
 import { createChat, createFork } from "@pim/app/conversations";
 import { Db } from "@pim/app/db";
+import { Db as RuntimeDb } from "@pim/runtime/db";
+import { PartitionInbox } from "@pim/runtime/signals";
 import { S3ObjectStore } from "@pim/app/objects";
 import { migrateAll } from "@pim/server/migrate";
 import { LiveClient, type LiveSocket, type LiveUpdate } from "@pim/shared/live-client";
@@ -34,7 +36,7 @@ const DRIVER = `export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
 		// To the Gate as a browser sends it, with the Host the page was opened at. Miniflare would put its own address there.
-		if (url.pathname.startsWith("/api/")) {
+		if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/")) {
 			const forwarded = new Request(request);
 			forwarded.headers.set("host", url.host);
 			return env.PIM.fetch(forwarded);
@@ -89,7 +91,7 @@ async function start({ search = false } = {}): Promise<void> {
 	mf = new Miniflare({
 		durableObjectsPersist: persist,
 		handleRuntimeStdio: (stdout: Readable, stderr: Readable) => {
-			for (const stream of [stdout, stderr]) stream.on("data", (chunk: Buffer) => void (logged += chunk.toString()));
+			for (const stream of [stdout, stderr]) stream.on("data", (chunk: Buffer) => { logged += chunk.toString(); if (process.env.WLOG) process.stdout.write(chunk); });
 		},
 		workers: [
 			{
@@ -252,6 +254,16 @@ const idle = (chat: Chat) => until("the object to let go", async () => {
 	const status = await value(rpc<{ open: boolean; alarm: number | null }>(chat.scope, "status"));
 	return !status.open && status.alarm === null;
 });
+
+/** Waits until PostgreSQL has heard nothing for a while: no Runner or maintenance drain is under way. */
+async function quiet(forMs = 2_000): Promise<void> {
+	let seen = proxy.statements;
+	let since = Date.now();
+	await until("PostgreSQL to fall quiet", () => {
+		if (proxy.statements !== seen) [seen, since] = [proxy.statements, Date.now()];
+		return Date.now() - since >= forMs;
+	}, 90_000);
+}
 
 async function administer(...statements: string[]): Promise<void> {
 	const client = new pg.Client({ connectionString: adminUrl });
@@ -614,6 +626,8 @@ async function tearDown(): Promise<void> {
 		expect(await rpc(first.scope, "trimOutbox", latest + 1)).toMatchObject({ ok: false, status: 400 });
 
 		const through = latest - 3;
+		// The Runner a finished turn woke may still be draining.
+		await quiet();
 		const before = proxy.statements;
 		expect(await value(rpc(first.scope, "trimOutbox", through, { limit: 1 }))).toEqual({ trimmedThrough: 1, done: false });
 		await start();
@@ -963,5 +977,433 @@ async function forkOf(person: Person, chat: Chat, at: string): Promise<Chat> {
 		const response = await mf.dispatchFetch(`http://localhost/?space=index&name=search:${ownerId}`, { method: "POST", body: JSON.stringify({ method: "apply", args: [late] }) });
 		expect(await response.json()).toMatchObject({ status: "rejected", delivery: "set_aside" });
 		expect(await indexed(ownerId, "curlew")).toEqual([]);
+	});
+});
+
+// ---- the public gateway, as the web and native apps use it: nothing here names a family, a partition or an object ----
+
+type Row = { chatId: string; title: string | null; busy: boolean; unread: boolean; updatedAt: number; summary: { done?: boolean } | null };
+type Page = { messages: Message[]; nextBefore: string | null; queue: { id: number; content: unknown }[]; liveCursor: string | null };
+
+const get = async <T>(person: Person, path: string): Promise<T> => {
+	const answer = await gate<T>(person, "GET", path);
+	expect(answer.status, `GET ${path}: ${JSON.stringify(answer.body)}`).toBe(200);
+	return answer.body;
+};
+const post = async <T>(person: Person, path: string, body?: unknown, method = "POST"): Promise<T> => {
+	const answer = await gate<T>(person, method, path, body);
+	expect(answer.status, `${method} ${path}: ${JSON.stringify(answer.body)}`).toBeLessThan(300);
+	return answer.body;
+};
+const sidebarOf = async (person: Person, query = "") => (await get<{ sessions: Row[] }>(person, `/api/snapshot/sidebar${query}`)).sessions;
+const chatOf = (person: Person, chat: string, query = "") => get<Page>(person, `/api/snapshot/chat/${chat}${query}`);
+const textOfMessage = (message: Message) => message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+const transcriptOf = async (person: Person, chat: string) => (await chatOf(person, chat)).messages.filter((message) => !message.partial);
+/** What the agent finished saying: not what it was stopped or cut off in the middle of. */
+const answersOf = async (person: Person, chat: string) =>
+	(await transcriptOf(person, chat)).filter((message) => message.role === "assistant" && !["aborted", "error"].includes((message as { stopReason?: string }).stopReason ?? "")).map(textOfMessage).filter(Boolean);
+const newChatAtGate = async (person: Person) => (await post<{ id: string }>(person, "/api/sessions", {})).id;
+const sendAtGate = (person: Person, chat: string, text: string, extra: Record<string, unknown> = {}) => post<{ duplicate: boolean }>(person, `/api/sessions/${chat}/messages`, { commandId: randomUUID(), text, ...extra });
+const holderOf = async (chat: string) =>
+	(await pool.query("SELECT p.holder_id FROM pim_app.conversations c JOIN pim_runtime.partitions p ON p.owner_id = c.owner_id AND p.partition_id = c.partition_id WHERE c.public_chat_id = $1", [chat])).rows[0]?.holder_id as string | null | undefined;
+const answeredAtGate = (person: Person, chat: string, text: string) => until(`the answer ${text}`, async () => (await answersOf(person, chat)).includes(text), 60_000);
+const restAtGate = (person: Person, chat: string) => until("the chat to come to rest", async () => (await sidebarOf(person)).find((row) => row.chatId === chat)?.busy === false, 60_000);
+
+/** A person's app: one Live socket to the Gate, following the sidebar and at most one chat, each loaded from its snapshot first. */
+function client(person: Person) {
+	const view = { sidebar: new Map<string, Row>(), messages: new Map<string, Message>(), queue: [] as Page["queue"], snapshots: 0, unauthorized: false };
+	let chat: string | undefined;
+	let online = true;
+	let drop: (() => void) | undefined;
+	const apply = (update: LiveUpdate) => {
+		const data = update.data as { events?: { kind: string; data: unknown }[] };
+		for (const event of update.kind === "batch" ? data.events! : [{ kind: update.kind === "progress" ? "message.partial" : update.kind, data: update.data }]) {
+			if (update.topic === "sidebar") {
+				if (event.kind === "sidebar.summary") view.sidebar.set((event.data as Row).chatId, event.data as Row);
+				else if (event.kind === "sidebar.deleted") view.sidebar.delete((event.data as { chatId: string }).chatId);
+			} else if (update.topic === `chat:${chat}`) {
+				if (event.kind === "message" || event.kind === "message.partial") {
+					const { message, partial, replaces } = event.data as { message: Message; partial: boolean; replaces?: string };
+					if (replaces !== undefined) view.messages.delete(replaces);
+					view.messages.set(message.id, { ...message, partial });
+				} else if (event.kind === "message.removed") for (const id of (event.data as { ids: string[] }).ids) view.messages.delete(id);
+				else if (event.kind === "queue") view.queue = (event.data as { items: Page["queue"] }).items;
+			}
+		}
+	};
+	const live = new LiveClient({
+		openSocket: () => {
+			let ws: Awaited<ReturnType<typeof socketRequest>>["webSocket"] = null;
+			let closed = false;
+			const socket: LiveSocket = { onopen: null, onmessage: null, onclose: null, send: (data) => ws?.send(data), close: () => ws?.close(1000) };
+			const close = (code: number) => {
+				if (closed) return;
+				closed = true;
+				socket.onclose?.({ code });
+			};
+			void (async () => {
+				await until("the device to be online", () => online, 180_000);
+				const response = await mf.dispatchFetch("http://localhost/api/ws", { headers: { upgrade: "websocket", cookie: `pim_session=${person.token}`, origin: "http://localhost" } });
+				ws = response.webSocket;
+				if (!ws) return close(1006);
+				ws.accept();
+				ws.addEventListener("message", (event) => !closed && socket.onmessage?.({ data: event.data }));
+				ws.addEventListener("close", (event) => close(event.code));
+				drop = () => {
+					ws?.close(1000);
+					close(1006);
+				};
+				socket.onopen?.();
+			})().catch(() => close(1006));
+			return socket;
+		},
+		loadSnapshot: async (topic) => {
+			view.snapshots++;
+			if (topic === "sidebar") {
+				const page = await get<{ sessions: Row[]; liveCursor: string | null }>(person, "/api/snapshot/sidebar");
+				view.sidebar = new Map(page.sessions.map((row) => [row.chatId, row]));
+				return { liveCursor: page.liveCursor };
+			}
+			const page = await chatOf(person, topic.slice("chat:".length));
+			view.messages = new Map(page.messages.map((message) => [message.id, message]));
+			view.queue = page.queue;
+			return { liveCursor: page.liveCursor };
+		},
+		onUpdate: apply,
+		onUnauthorized: () => void (view.unauthorized = true),
+	});
+	const follow = (id?: string) => {
+		chat = id;
+		view.messages = new Map();
+		live.follow(["sidebar", ...(id ? [`chat:${id}`] : [])]);
+	};
+	follow();
+	return {
+		view,
+		follow,
+		said: () => [...view.messages.values()].filter((message) => message.role === "assistant").map(textOfMessage),
+		connected: () => until("the socket to follow", () => live.status === "live"),
+		disconnect: () => {
+			online = false;
+			drop?.();
+		},
+		reconnect: () => void (online = true),
+		stop: () => live.stop(),
+	};
+}
+
+(adminUrl ? describe : describe.skip)("conversation families behind the public gateway", () => {
+	beforeAll(() => setUp({ search: true, asLogin: true }), 300_000);
+	afterAll(tearDown);
+
+	let ferry: string;
+	const other = async () => ({ ...people.ada!, ...(await signIn(people.ada!.caller.ownerId)) });
+
+	it("lists a new chat at once, and lets a second device find, resume and control it while search is down, across a restart, losing and doubling nothing", { timeout: 240_000 }, async () => {
+		const laptopPerson = people.ada!;
+		const phonePerson = await other();
+		await fault("indexDown", true);
+		const laptop = client(laptopPerson);
+		await laptop.connected();
+		ferry = await newChatAtGate(laptopPerson);
+		// Kept in a family from the moment it exists, and listed by the time the create answers, with search and no Runner needed for that.
+		expect(await holderOf(ferry)).toBe("do:family");
+		expect((await sidebarOf(laptopPerson)).map((row) => row.chatId)).toContain(ferry);
+		expect((await gate(laptopPerson, "GET", "/api/search?q=ferry")).status).toBe(503);
+		laptop.follow(ferry);
+		await laptop.connected();
+		let asked = model.turns.length;
+		const commandId = randomUUID();
+		const started = Date.now();
+		await post(laptopPerson, `/api/sessions/${ferry}/messages`, { commandId, text: "when does the ferry leave" });
+		const turn = await turnFor("when does the ferry leave", asked);
+		turn.write("The ferry ");
+		await until("the first words on the first device", () => laptop.said().includes("The ferry "));
+		measured.gatewayFirstPartialMs = Date.now() - started;
+		laptop.disconnect();
+		turn.write("leaves ");
+
+		// The second device knows no chat id: it opens what the sidebar says is at work.
+		const phone = client(phonePerson);
+		await phone.connected();
+		const found = await until("the chat at work in the sidebar", () => [...phone.view.sidebar.values()].find((row) => row.busy));
+		expect(found.chatId).toBe(ferry);
+		phone.follow(found.chatId);
+		await until("the answer so far", () => phone.said().includes("The ferry leaves "));
+		turn.write("at noon");
+		await until("the next words", () => phone.said().includes("The ferry leaves at noon"));
+
+		// It queues a follow-up behind the run, and changes it before the agent reads it.
+		await sendAtGate(phonePerson, ferry, "and the way back", { whenBusy: "followUp" });
+		await sendAtGate(phonePerson, ferry, "never mind this one", { whenBusy: "followUp" });
+		const queued = await until("both queued", () => phone.view.queue.length === 2 && phone.view.queue);
+		await post(phonePerson, `/api/sessions/${ferry}/queue/${queued[0]!.id}`, { text: "and the last way back" }, "PUT");
+		await post(phonePerson, `/api/sessions/${ferry}/queue/${queued[1]!.id}`, undefined, "DELETE");
+		await until("the queue to show the changes", () => phone.view.queue.length === 1 && JSON.stringify(phone.view.queue).includes("last way back"));
+		// The same message sent again is taken once.
+		expect((await post<{ duplicate: boolean }>(phonePerson, `/api/sessions/${ferry}/messages`, { commandId, text: "when does the ferry leave" })).duplicate).toBe(true);
+		phone.stop();
+		laptop.stop();
+
+		// A restart mid-answer, with no client there.
+		await start({ search: true });
+		await fault("indexDown", true);
+		const retry = await until("the model to be asked again", () => model.turns[asked + 1], 90_000);
+		expect(retry.lastUser).toContain("when does the ferry leave");
+		retry.finish("The ferry leaves at noon.");
+		const followUp = await turnFor("and the last way back", asked + 2);
+		followUp.finish("The last one back is at five.");
+		await answeredAtGate(phonePerson, ferry, "The last one back is at five.");
+		await restAtGate(phonePerson, ferry);
+		const transcript = await transcriptOf(phonePerson, ferry);
+		expect(transcript.filter((message) => message.role === "user").map(textOfMessage)).toEqual(["when does the ferry leave", "and the last way back"]);
+		expect(await answersOf(phonePerson, ferry)).toEqual(["The ferry leaves at noon.", "The last one back is at five."]);
+		expect(model.turns.length).toBe(asked + 3);
+		// Nothing of it was written into PostgreSQL's runtime tables or projections.
+		expect((await pool.query("SELECT 1 FROM pim_runtime.entries e JOIN pim_app.conversations c ON c.partition_id = e.partition_id WHERE c.public_chat_id = $1", [ferry])).rows).toEqual([]);
+		expect((await pool.query("SELECT 1 FROM pim_projection.chat_transcript_projection WHERE chat_id = $1", [ferry])).rows).toEqual([]);
+
+		// The reply is unread until read, on whichever device, and Done is Done on both.
+		await until("the unread mark", async () => (await sidebarOf(phonePerson)).find((row) => row.chatId === ferry)?.unread === true);
+		const again = client(await other());
+		await again.connected();
+		await post(phonePerson, `/api/sessions/${ferry}/read`, {});
+		await until("the unread mark to go on the other device", () => again.view.sidebar.get(ferry)?.unread === false);
+		await post(phonePerson, `/api/sessions/${ferry}/done`, {});
+		await until("Done on the other device", () => again.view.sidebar.get(ferry)?.summary?.done === true);
+		expect((await sidebarOf(phonePerson, "?done=1")).map((row) => row.chatId)).toContain(ferry);
+		await post(phonePerson, `/api/sessions/${ferry}/reopen`, {});
+		again.stop();
+	});
+
+	it("catches search up once it returns, and finds what was said", { timeout: 180_000 }, async () => {
+		await fault("indexDown", false);
+		const result = await found(people.ada!, "ferry", (answer) => answer.index.complete && answer.hits.length > 0, 150_000);
+		expect(result.hits.every((hit) => hit.chatId === ferry)).toBe(true);
+	});
+
+	it("stops, forks, retries and compacts a family's chat through the Gate, and reads it from another chat", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await newChatAtGate(ada);
+		const device = client(ada);
+		device.follow(chat);
+		await device.connected();
+		let asked = model.turns.length;
+		await sendAtGate(ada, chat, "tell me a long story");
+		const turn = await turnFor("tell me a long story", asked);
+		turn.write("Once upon ");
+		await until("the words", () => device.said().includes("Once upon "));
+		await post(ada, `/api/sessions/${chat}/abort`, { commandId: randomUUID() });
+		await restAtGate(ada, chat);
+		turn.write("a time that was never written");
+		expect(JSON.stringify(await transcriptOf(ada, chat))).not.toContain("never written");
+
+		// A request the provider refuses holds the run; Try again asks the model again without saying the message twice.
+		model.refuseNext = 401;
+		asked = model.turns.length;
+		await sendAtGate(ada, chat, "a refused question");
+		await until("the refusal to show", async () => (await transcriptOf(ada, chat)).at(-1)?.role === "assistant" && model.refused.some((said) => said.includes("a refused question")));
+		await post(ada, `/api/sessions/${chat}/retry`, { commandId: randomUUID() });
+		(await turnFor("a refused question", asked)).finish("Answered on the second try");
+		await answeredAtGate(ada, chat, "Answered on the second try");
+		await restAtGate(ada, chat);
+		expect((await transcriptOf(ada, chat)).filter((message) => textOfMessage(message) === "a refused question")).toHaveLength(1);
+		expect(model.refused).toHaveLength(1);
+
+		// Retry from a message takes the chat back to it.
+		asked = model.turns.length;
+		await sendAtGate(ada, chat, "name a bird");
+		(await turnFor("name a bird", asked)).finish("Puffin");
+		await answeredAtGate(ada, chat, "Puffin");
+		await restAtGate(ada, chat);
+		const said = (await transcriptOf(ada, chat)).find((message) => textOfMessage(message) === "name a bird")!;
+		asked = model.turns.length;
+		await post(ada, `/api/sessions/${chat}/messages/${said.id}/retry`, { commandId: randomUUID() });
+		(await turnFor("name a bird", asked)).finish("Tern");
+		await answeredAtGate(ada, chat, "Tern");
+		await until("the old answer to go on the open device", () => !device.said().includes("Puffin"));
+		expect(await answersOf(ada, chat)).not.toContain("Puffin");
+		await restAtGate(ada, chat);
+
+		// A fork through the Gate stays in its parent's family and shows the chat up to where it was made.
+		const at = (await transcriptOf(ada, chat)).filter((message) => message.role === "assistant").at(-1)!;
+		const fork = (await post<{ id: string }>(ada, `/api/sessions/${chat}/fork`, { at: at.id })).id;
+		expect(await holderOf(fork)).toBe("do:family");
+		expect((await pool.query("SELECT count(DISTINCT partition_id)::int AS n FROM pim_app.conversations WHERE public_chat_id = ANY($1)", [[chat, fork]])).rows[0].n).toBe(1);
+		await until("the fork to hold what it was made from", async () => (await transcriptOf(ada, fork)).length === (await transcriptOf(ada, chat)).length);
+		asked = model.turns.length;
+		await sendAtGate(ada, fork, "only in the fork");
+		(await turnFor("only in the fork", asked)).finish("Forked answer");
+		await answeredAtGate(ada, fork, "Forked answer");
+		expect(await answersOf(ada, chat)).not.toContain("Forked answer");
+
+		// Another chat of the person's reads it with `read_chat`.
+		const reader = await newChatAtGate(ada);
+		asked = model.turns.length;
+		await sendAtGate(ada, reader, "what did the ferry chat say");
+		(await turnFor("what did the ferry chat say", asked)).call("codemode", { code: `text(await tools.read_chat({ id: "${ferry}" }));` });
+		const heard = await until("the other chat's words", () => model.turns.slice(asked + 1).find((next) => next.toolResult !== undefined));
+		expect(heard.toolResult).toContain("The last one back is at five.");
+		heard.finish("It said five.");
+		await answeredAtGate(ada, reader, "It said five.");
+
+		// Older messages come a page at a time.
+		const newest = await chatOf(ada, chat, "?limit=2");
+		expect(newest.messages).toHaveLength(2);
+		const older = await chatOf(ada, chat, `?limit=2&before=${newest.nextBefore}`);
+		expect(older.messages.map((message) => Number(message.id)).every((id) => id < Number(newest.messages[0]!.id))).toBe(true);
+
+		// Compaction once there is enough to summarize: the provider says the request is large.
+		for (const word of ["first", "second"]) {
+			asked = model.turns.length;
+			await sendAtGate(ada, chat, `${word} long passage ${"lorem ipsum ".repeat(6_000)}`);
+			(await turnFor(`${word} long passage`, asked)).finish(`${word} passage read`, 60_000);
+			await answeredAtGate(ada, chat, `${word} passage read`);
+			await restAtGate(ada, chat);
+		}
+		await until("the context to be known", async () => ((await get<{ context: { tokens: number } | null }>(ada, `/api/sessions/${chat}/context`)).context?.tokens ?? 0) > 20_000);
+		await post(ada, `/api/sessions/${chat}/compact`, { commandId: randomUUID() });
+		// The summary is asked of the model with no tools, which the stand-in answers "ok".
+		await until("the summary in the transcript", async () => (await transcriptOf(ada, chat)).some((message) => (message as { compaction?: unknown }).compaction !== undefined));
+		device.stop();
+	});
+
+	it("asks approval, times it out, hands out tasks, fires triggers and wakes, and notifies, all in families", { timeout: 300_000 }, async () => {
+		const ada = people.ada!;
+		await pool.query("INSERT INTO pim_app.tool_permissions (owner_id, app, tool, permission) VALUES ($1, '', 'http_request', 'ask') ON CONFLICT DO NOTHING", [ada.caller.ownerId]);
+		const chat = await newChatAtGate(ada);
+		const waiting = async () => (await pool.query("SELECT id FROM pim_app.approvals WHERE public_chat_id = $1 AND state = 'waiting'", [chat])).rows[0]?.id as string | undefined;
+		const charge = 'const r = await tools.http_request({ method: "POST", url: "http://effects.example.com/ok", body: "42" }); text(typeof r === "string" ? r : JSON.stringify(r));';
+		let asked = model.turns.length;
+		const effects = service.requests.length;
+		await sendAtGate(ada, chat, "charge the card");
+		(await turnFor("charge the card", asked)).call("codemode", { code: charge });
+		const approval = await until("the approval", waiting);
+		expect(JSON.stringify(await get(ada, "/api/approvals"))).toContain(approval);
+		await post(ada, `/api/approvals/${approval}/decision`, { approve: true });
+		const after = await until("the model to hear the result", () => model.turns.slice(asked + 1).find((next) => next.toolResult !== undefined));
+		expect(after.toolResult).toContain("charged");
+		after.finish("Charged once.");
+		await answeredAtGate(ada, chat, "Charged once.");
+		expect(service.requests.length).toBe(effects + 1);
+
+		// One nobody answers times out, and maintenance delivers that too.
+		asked = model.turns.length;
+		await restAtGate(ada, chat);
+		await sendAtGate(ada, chat, "charge it again");
+		(await turnFor("charge it again", asked)).call("codemode", { code: charge });
+		await until("the second approval", waiting);
+		await pool.query("UPDATE pim_app.approvals SET expires_at = now() - interval '1 second' WHERE state = 'waiting'");
+		await mf.dispatchFetch("http://localhost/maintenance");
+		const timedOut = await until("the model to hear nobody answered", () => model.turns.slice(asked + 1).find((next) => next.toolResult !== undefined), 60_000);
+		timedOut.finish("Nobody answered.");
+		await answeredAtGate(ada, chat, "Nobody answered.");
+		expect(service.requests.length).toBe(effects + 1);
+		await restAtGate(ada, chat);
+
+		// A task handed to a temporary agent runs in a family of its own, and its answer comes back to the chat that asked.
+		asked = model.turns.length;
+		await sendAtGate(ada, chat, "find the tide times");
+		(await turnFor("find the tide times", asked)).call("codemode", { code: `text(await tools.delegate({ tasks: [{ to: "Tide clerk", temporary: true, task: "List today's tides" }] }));` });
+		const clerk = await turnFor("List today's tides", asked);
+		const handedOut = await until("the tool to answer", () => model.turns.slice(asked + 1).find((next) => next !== clerk && next.toolResult?.includes("is on it")));
+		handedOut.finish("I asked the tide clerk.");
+		const child = (await pool.query("SELECT task_chat::text AS chat FROM pim_app.tasks WHERE started_by = $1", [chat])).rows[0].chat as string;
+		expect(await holderOf(child)).toBe("do:family");
+		clerk.finish("High water at nine.");
+		const update = await turnFor("Task update", asked);
+		expect(update.lastUser).toContain("High water at nine.");
+		update.finish("High water is at nine.");
+		await answeredAtGate(ada, chat, "High water is at nine.");
+		await restAtGate(ada, chat);
+
+		// A scheduled trigger fires into the chat.
+		await post(ada, "/api/agents", { name: "Tea keeper", instructions: "Say when it is tea time." });
+		asked = model.turns.length;
+		await post(ada, "/api/triggers", { label: "Tea", instruction: "Say it is tea time", source: { kind: "time", schedule: "once", at: new Date(Date.now() + 2_000).toISOString() }, destination: { type: "existing_chat", chatId: chat }, enabled: true });
+		await wait(2_500);
+		await mf.dispatchFetch("http://localhost/maintenance");
+		// The request may end with what changed in the prompt since, so the next one is taken and the transcript checked.
+		const tea = await until("the model to be asked", () => model.turns[asked]);
+		tea.finish("Tea time.");
+		await answeredAtGate(ada, chat, "Tea time.");
+		expect((await transcriptOf(ada, chat)).map(textOfMessage).join("\n")).toContain('[Trigger "Tea"');
+		await restAtGate(ada, chat);
+
+		// A coding thread's wake is written into the runtime's inbox: it is taken from there for a family, once.
+		asked = model.turns.length;
+		const partition = (await pool.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0];
+		const wake = { commandId: `wake:${randomUUID()}`, ownerId: ada.caller.ownerId, partitionId: partition.partition_id as string, conversationId: Number(partition.conversation_id), publicChatId: chat, piRequestId: `pi:${randomUUID()}`, kind: "coding_wake" as const, payload: { content: "The build finished", whenBusy: "followUp" }, submittedAt: new Date().toISOString() };
+		const inbox = new PartitionInbox(new RuntimeDb(pool));
+		await inbox.enqueueCommand(wake as never);
+		await inbox.enqueueCommand(wake as never);
+		await post(ada, `/api/sessions/${chat}/read`, {});
+		(await turnFor("The build finished", asked)).finish("Noted the build.");
+		await answeredAtGate(ada, chat, "Noted the build.");
+		await restAtGate(ada, chat);
+		expect((await transcriptOf(ada, chat)).filter((message) => textOfMessage(message) === "The build finished")).toHaveLength(1);
+		expect((await pool.query("SELECT 1 FROM pim_runtime.due_work WHERE partition_id = $1", [partition.partition_id])).rows).toEqual([]);
+
+		// A reply in a chat no one is reading is announced, from what the family stored.
+		await mf.dispatchFetch("http://localhost/maintenance");
+		await until("the reply's alert", async () => (await pool.query("SELECT 1 FROM pim_app.push_queue WHERE public_chat_id = $1 AND kind = 'reply' AND body LIKE '%Noted the build.%'", [chat])).rows[0]);
+	});
+
+	it("leaves a chat PostgreSQL already held where it is, and serves both", { timeout: 120_000 }, async () => {
+		const ada = people.ada!;
+		// Made as before this change: nothing placed it in a family.
+		const old = await app.conversations.create(ada.caller, {});
+		const device = client(ada);
+		device.follow(old);
+		await device.connected();
+		const asked = model.turns.length;
+		await sendAtGate(ada, old, "an old chat speaks");
+		const turn = await turnFor("an old chat speaks", asked);
+		turn.write("Still ");
+		await until("the old chat to stream", () => device.said().includes("Still "), 60_000);
+		turn.finish("here");
+		await answeredAtGate(ada, old, "Still here");
+		expect(await holderOf(old)).not.toBe("do:family");
+		expect((await pool.query("SELECT 1 FROM pim_projection.chat_transcript_projection WHERE chat_id = $1", [old])).rows.length).toBeGreaterThan(0);
+		await restAtGate(ada, old);
+		expect((await sidebarOf(ada)).map((row) => row.chatId)).toEqual(expect.arrayContaining([old, ferry]));
+		device.stop();
+	});
+
+	it("shows another person nothing of it, and a signed-out device nothing more", { timeout: 120_000 }, async () => {
+		const ada = people.ada!;
+		const bo = people.bo!;
+		expect((await sidebarOf(bo)).map((row) => row.chatId)).not.toContain(ferry);
+		expect((await chatOf(bo, ferry)).messages).toEqual([]);
+		expect((await gate(bo, "POST", `/api/sessions/${ferry}/messages`, { commandId: randomUUID(), text: "let me in" })).status).toBe(404);
+		expect((await gate(bo, "POST", `/api/sessions/${ferry}/fork`, { at: "1" })).status).toBe(404);
+		const spy = client(bo);
+		spy.follow(ferry);
+		await spy.connected();
+		const session = await other();
+		const mine = client(session);
+		mine.follow(ferry);
+		await mine.connected();
+		let asked = model.turns.length;
+		await sendAtGate(ada, ferry, "a private word");
+		(await turnFor("a private word", asked)).finish("kept private");
+		await until("the owner to hear it", () => mine.said().includes("kept private"));
+		expect(spy.said()).toEqual([]);
+		expect(spy.view.sidebar.has(ferry)).toBe(false);
+		spy.stop();
+		await post(session, "/auth/sign-out", {});
+		await until("the signed-out device's socket to close", () => mine.view.unauthorized);
+		expect((await gate(session, "GET", `/api/snapshot/chat/${ferry}`)).status).toBe(401);
+		asked = model.turns.length;
+		await sendAtGate(ada, ferry, "after the sign-out");
+		(await turnFor("after the sign-out", asked)).finish("not for that device");
+		await answeredAtGate(ada, ferry, "not for that device");
+		expect(mine.said()).not.toContain("not for that device");
+		mine.stop();
+
+		// A deleted chat is gone for every read, and its socket replays nothing.
+		expect((await gate(ada, "DELETE", `/api/sessions/${ferry}`)).status).toBe(200);
+		expect((await gate(ada, "GET", `/api/snapshot/chat/${ferry}`)).status).toBe(404);
+		expect((await sidebarOf(ada)).map((row) => row.chatId)).not.toContain(ferry);
 	});
 });

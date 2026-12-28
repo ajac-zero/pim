@@ -174,6 +174,9 @@ export class FakeDOContext implements WorkerDOState {
 	async blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
 		return callback();
 	}
+	waitUntil(promise: Promise<unknown>): void {
+		promise.catch(() => undefined);
+	}
 	acceptWebSocket(socket: WorkerWebSocket, tags?: string[]): void {
 		this.accepted.set(socket, [...(tags ?? [])]);
 	}

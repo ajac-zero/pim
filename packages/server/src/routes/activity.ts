@@ -7,7 +7,7 @@ import type { Activity, CallApproval, Turn, TurnStep } from "@pim/shared/activit
 import { isReplyReminder } from "@pim/shared/transcript";
 import type { MessagePart, TranscriptMessage } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
-import { transcriptPage } from "@pim/live/projections/snapshots";
+import { chatPage } from "../chat-pages.ts";
 import { scrub } from "./diagnostics.ts";
 
 const MINUTE = 60_000;
@@ -146,7 +146,7 @@ export function callsOf(ledger: readonly LedgerRow[]): { calls: Map<number, { mo
 
 /** A chat's turns, as of `now`, with the ledger's and the approvals' side of them. Null when there is no such chat or it has said nothing. */
 export async function chatTurns(app: App, ownerId: string, chat: string, now = Date.now()): Promise<{ turns: Turn[]; busy: boolean; updatedAt: number }> {
-	const page = await transcriptPage(app.db.pool, ownerId, chat, { limit: MESSAGES });
+	const page = await chatPage(app, ownerId, chat, { limit: MESSAGES });
 	const messages = page.messages.filter((m) => !m.partial) as TranscriptMessage[];
 	const from = messages.find((m) => m.role === "user")?.timestamp ?? now;
 	const { busy, updatedAt, approvals, ledger } = await app.db.owner(ownerId, async (tx) => ({

@@ -28,8 +28,8 @@ export class Turn {
 		}
 	}
 
-	#chunk(delta: unknown, finish: string | null = null): void {
-		this.#send({ id: "c1", object: "chat.completion.chunk", created: 0, model: "stand-in", choices: [{ index: 0, delta, finish_reason: finish }], ...(finish ? { usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } } : {}) });
+	#chunk(delta: unknown, finish: string | null = null, tokens = 10): void {
+		this.#send({ id: "c1", object: "chat.completion.chunk", created: 0, model: "stand-in", choices: [{ index: 0, delta, finish_reason: finish }], ...(finish ? { usage: { prompt_tokens: tokens, completion_tokens: 5, total_tokens: tokens + 5 } } : {}) });
 	}
 
 	write(content: string): void {
@@ -45,13 +45,14 @@ export class Turn {
 		this.#end("tool_calls");
 	}
 
-	finish(content = ""): void {
+	/** `tokens` is what the provider says the request held. */
+	finish(content = "", tokens = 10): void {
 		if (content) this.write(content);
-		this.#end("stop");
+		this.#end("stop", tokens);
 	}
 
-	#end(reason: string): void {
-		this.#chunk({}, reason);
+	#end(reason: string, tokens?: number): void {
+		this.#chunk({}, reason, tokens);
 		this.#send("[DONE]");
 		if (this.#done) return;
 		this.#done = true;
@@ -64,6 +65,10 @@ const textOf = (message: { content?: string | { text?: string }[] } | undefined)
 export class StandInModel {
 	/** Every request of a chat's agent, in order; the test answers them. */
 	readonly turns: Turn[] = [];
+	/** The next request of a chat's agent is refused with this status, as a provider refuses a request it cannot take. */
+	refuseNext: number | undefined;
+	/** The last message of each request refused. */
+	readonly refused: string[] = [];
 	/** When set, it answers each such request itself, as soon as it arrives, instead of the request joining `turns`. */
 	onTurn: ((turn: Turn) => void) | undefined;
 
@@ -73,6 +78,12 @@ export class StandInModel {
 		const tool = body.messages.slice(lastUser + 1).findLast((message) => message.role === "tool");
 		const turn = new Turn(textOf(body.messages[lastUser]), tool === undefined ? undefined : textOf(tool));
 		// A utility model's side job (a progress line) has no tools and is answered at once.
+		if (body.tools?.length && this.refuseNext !== undefined) {
+			const status = this.refuseNext;
+			this.refuseNext = undefined;
+			this.refused.push(turn.lastUser);
+			return new Response(JSON.stringify({ error: { message: "stand-in refusal", type: "invalid_request_error" } }), { status, headers: { "content-type": "application/json" } });
+		}
 		if (!body.tools?.length) turn.finish("ok");
 		else if (this.onTurn) this.onTurn(turn);
 		else this.turns.push(turn);
@@ -80,12 +91,13 @@ export class StandInModel {
 	}
 }
 
-/** An external service: every request that reaches it is kept, and answered only when the test releases it. */
+/** An external service: every request that reaches it is kept. A path ending `/ok` is answered; any other never is. */
 export class StandInService {
 	readonly requests: { method: string; key: string | null; body: string }[] = [];
 
-	async handle(request: { method: string; headers: { get(name: string): string | null }; text(): Promise<string> }): Promise<Response> {
+	async handle(request: { url: string; method: string; headers: { get(name: string): string | null }; text(): Promise<string> }): Promise<Response> {
 		this.requests.push({ method: request.method, key: request.headers.get("idempotency-key"), body: await request.text() });
+		if (new URL(request.url).pathname.endsWith("/ok")) return new Response("charged");
 		// Never answers: the effect happened and its outcome is unknown to the caller, as when the caller dies.
 		return new Promise<Response>(() => {});
 	}

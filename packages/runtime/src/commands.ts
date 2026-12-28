@@ -59,7 +59,11 @@ export type CommandHost = {
 
 /** A command the partition cannot ever run: it is completed, not retried. */
 export class CommandRejected extends Error {
-	constructor(message: string) {
+	constructor(
+		message: string,
+		/** `busy` where the agent is at work, which a person can stop or wait out. */
+		readonly code: "busy" | "rejected" = "rejected",
+	) {
 		super(message);
 		this.name = "CommandRejected";
 	}
@@ -135,7 +139,7 @@ const inputCommand = async (host: CommandHost, command: Command, context: Contex
 		await conversation.submit({ type: "input", content, requestId: command.piRequestId, ...(whenBusy === undefined ? {} : { whenBusy }) }, context);
 	} catch (error) {
 		// A message sent to be refused while the agent is at work was not taken, and never will be.
-		if (error instanceof ConversationBusy) throw new CommandRejected(`Conversation ${command.conversationId} is at work`);
+		if (error instanceof ConversationBusy) throw new CommandRejected(`Conversation ${command.conversationId} is at work`, "busy");
 		throw error;
 	}
 	if (told !== undefined) await told().catch((error) => host.report(error));
@@ -155,7 +159,7 @@ const retryFromCommand = async (host: CommandHost, command: Command, context: Co
 	if (!Number.isSafeInteger(from)) throw new CommandRejected(`Command ${command.commandId} names no message to retry from`);
 	const live = await host.harness.snapshot(LiveDoc, conversation.id, context);
 	if (live?.run !== undefined) {
-		if ((await host.heldGeneration(conversation, context)) === undefined) throw new CommandRejected(`Conversation ${command.conversationId} is at work`);
+		if ((await host.heldGeneration(conversation, context)) === undefined) throw new CommandRejected(`Conversation ${command.conversationId} is at work`, "busy");
 		await host.stopRun(conversation, context);
 	}
 	await refreshAgent(host, conversation, command, context);
@@ -198,7 +202,7 @@ const retryFromCommand = async (host: CommandHost, command: Command, context: Co
 const compactCommand = async (host: CommandHost, command: Command, context: Context) => {
 	const conversation = await conversationOf(host, command, context);
 	const live = await host.harness.snapshot(LiveDoc, conversation.id, context);
-	if (live?.run !== undefined || (live?.compactions?.length ?? 0) > 0) throw new CommandRejected(`Conversation ${command.conversationId} is at work`);
+	if (live?.run !== undefined || (live?.compactions?.length ?? 0) > 0) throw new CommandRejected(`Conversation ${command.conversationId} is at work`, "busy");
 	await refreshAgent(host, conversation, command, context);
 	await conversation.compact(undefined, context);
 };

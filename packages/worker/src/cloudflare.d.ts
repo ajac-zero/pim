@@ -100,6 +100,8 @@ interface WorkerDOState {
 	readonly container?: WorkerContainerLike;
 	/** The object's id: `name` is the name it was addressed by (`getByName`), the per-owner shard key (`runner:<ownerId>`, `live:<ownerId>`); absent or nameless for objects addressed otherwise. */
 	readonly id?: { readonly name?: string };
+	/** Keeps the object's isolate working on a promise nobody waits for. */
+	waitUntil(promise: Promise<unknown>): void;
 	/** Holds the object until the promise settles; how the object loads its state before serving. */
 	blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
 	/** Accepts the socket for hibernation: the object may sleep while it stays open, at no compute cost. */

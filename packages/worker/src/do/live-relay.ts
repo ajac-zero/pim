@@ -13,8 +13,9 @@ import { serveSays } from "@pim/server/live-says";
 import { servePimOsHooks } from "@pim/server/pimos-hooks";
 import { MemoryEventLog } from "@pim/live/server/log-store";
 import { envRecordOf, objectStoreOfEnv, publicUrlOf, workerPool, type WorkerEnv } from "../env.ts";
+import { chatOfTopic, FamilyEventLog } from "../family/live-log.ts";
 import { LocalPulse } from "../pulse.ts";
-import { keyringOfEnv, ownerIdOfShardName, runnerNameFor, wakeObject, wakeRunner } from "../runtime.ts";
+import { keepNewChatsInFamilies, keyringOfEnv, ownerIdOfShardName, runnerNameFor, wakeObject, wakeRunner } from "../runtime.ts";
 
 /** The paths whose WebSocket upgrades this object holds: Live for browsers, the computer connect for Outposts. */
 export const LIVE_PATHS = ["/live", "/api/ws"] as const;
@@ -60,6 +61,8 @@ interface RelayRuntime {
 	readonly hub: LiveHub;
 	readonly pulse: LocalPulse;
 	readonly bus: RelayBus;
+	/** The log the hub replays from, when it reads conversation families. */
+	readonly families?: FamilyEventLog;
 }
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -108,13 +111,15 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		// here, wakes nothing, and makes zero PostgreSQL queries — Neon can scale to zero and this
 		// object can hibernate. Hints still arrive on the pulse; a lost hint is repaired when any
 		// later hint for the topic lands (the bridge re-reads from its last delivered row).
-		const hub = new LiveHub(new MemoryEventLog({ pool }), pulse, new AppLiveIdentity(pool, secure), new LiveAuthorizer(), { heartbeatMs: 0, revalidateMs: 0 });
+		const families = new FamilyEventLog(this.env, new MemoryEventLog({ pool }));
+		const hub = new LiveHub(families, pulse, new AppLiveIdentity(pool, secure), new LiveAuthorizer(), { heartbeatMs: 0, revalidateMs: 0 });
 		const crypto = keyringOfEnv(this.env);
 		const app = new App(new Db(pool), objectStoreOfEnv(this.env), {
 			env: envRecordOf(this.env),
 			...(crypto ? { crypto } : {}),
 			...(typeof this.env.PIM_APP_SECRET_KEY === "string" ? { appKey: this.env.PIM_APP_SECRET_KEY } : {}),
 		}).limitSpaces();
+		keepNewChatsInFamilies(this.env, app);
 		publishRevocations(app, pulse);
 		app.relay.changed = (owner) => void pulse.publishNotice(owner, { kind: "computer" }).catch(() => undefined);
 		app.notices.connect(
@@ -130,7 +135,7 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		servePimOsHooks(app, wake);
 		const bus = this.relayBus();
 		app.relay.useBus(bus);
-		return { app, hub, pulse, bus };
+		return { app, hub, pulse, bus, families };
 	}
 
 	/** The relay bus this object serves Outposts on: the Relay registers each held socket here, the Runner isolate's calls arrive at `/internal/relay`, and every frame the object publishes is forwarded to the owner's Runner shard, whose subscribers are waiting on it. */
@@ -372,7 +377,13 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		await this.#restore();
 		const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
 		const { pulse, hub } = this.runtime();
-		if (pathname === "/internal/pulse") await pulse.publish(String(body.topic), body.hint as never);
+		if (pathname === "/internal/pulse") {
+			// A family's chat is told of by the family alone: PostgreSQL's projector numbers that topic apart, and its hints would be taken for the family's.
+			const topic = String(body.topic);
+			const ownerId = (body.hint as { ownerId?: string } | undefined)?.ownerId;
+			const families = this.runtime().families;
+			if (body.family !== undefined || chatOfTopic(topic) === undefined || !ownerId || !families || !(await families.keptByFamily(ownerId, topic))) await pulse.publish(topic, body.hint as never);
+		}
 		else if (pathname === "/internal/notice") await pulse.publishNotice(String(body.ownerId), body.notice as never);
 		else if (pathname === "/internal/revoke") await pulse.publishRevocation(String(body.ownerId), typeof body.sessionId === "string" ? body.sessionId : undefined);
 		else if (pathname === "/internal/say") await pulse.publishSay(String(body.ownerId), body.said as never);

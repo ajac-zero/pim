@@ -30,6 +30,9 @@ export type FamilySnapshot = {
 	liveCursor: string | null;
 };
 
+/** What a chat's sidebar line says of its run. */
+export type ChatStatus = { conversationId: number; publicChatId: string; version: number; busy: boolean; queued: number; compacting: boolean; compactionFailure: { task: number; error: string } | null };
+
 const PROJECTION_VERSION = 1;
 /** Live events kept per chat. A cursor older than these gets `snapshot_required`. */
 const RETAINED = 500;
@@ -42,15 +45,17 @@ const SCHEMA = [
 	"CREATE TABLE IF NOT EXISTS pim_host_scope (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), owner_id TEXT NOT NULL, partition_id TEXT NOT NULL, kind TEXT NOT NULL)",
 	"CREATE TABLE IF NOT EXISTS pim_host_commands (seq INTEGER PRIMARY KEY AUTOINCREMENT, command_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'accepted', result TEXT)",
 	// `published` says the chat is in PostgreSQL's directory, which is how anything else finds it.
-	"CREATE TABLE IF NOT EXISTS pim_host_chats (conversation_id INTEGER PRIMARY KEY, public_chat_id TEXT NOT NULL UNIQUE, published INTEGER NOT NULL DEFAULT 0, busy INTEGER NOT NULL DEFAULT 0, queue TEXT NOT NULL DEFAULT '[]')",
+	"CREATE TABLE IF NOT EXISTS pim_host_chats (conversation_id INTEGER PRIMARY KEY, public_chat_id TEXT NOT NULL UNIQUE, published INTEGER NOT NULL DEFAULT 0, busy INTEGER NOT NULL DEFAULT 0, queue TEXT NOT NULL DEFAULT '[]', compaction TEXT NOT NULL DEFAULT '{\"compacting\":false,\"compactionFailure\":null}')",
+	// Chats whose line in the sidebar is out of date, until it has been told (`../family/status.ts`).
+	"CREATE TABLE IF NOT EXISTS pim_host_status (conversation_id INTEGER PRIMARY KEY, version INTEGER NOT NULL)",
 	// The answer still being written is the row with the conversation's negative `partialId`.
 	"CREATE TABLE IF NOT EXISTS pim_host_messages (conversation_id INTEGER NOT NULL, entry_id INTEGER NOT NULL, part INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (conversation_id, entry_id, part))",
 	"CREATE TABLE IF NOT EXISTS pim_host_live (topic TEXT NOT NULL, seq INTEGER NOT NULL, part INTEGER NOT NULL, commit_seq INTEGER NOT NULL, kind TEXT NOT NULL, replaceable TEXT, data TEXT NOT NULL, PRIMARY KEY (topic, seq, part))",
 	"CREATE INDEX IF NOT EXISTS pim_host_live_by_commit ON pim_host_live (topic, commit_seq)",
-	// A person's decision, kept until the parked call it wakes has been seen to wake.
-	"CREATE TABLE IF NOT EXISTS pim_host_signals (approval_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, settled INTEGER NOT NULL DEFAULT 0)",
+	// A person's decision or a wake, kept until the parked call it wakes has been seen to wake.
+	"CREATE TABLE IF NOT EXISTS pim_host_signals (signal_key TEXT PRIMARY KEY, task_id INTEGER NOT NULL, settled INTEGER NOT NULL DEFAULT 0)",
 	// `wake_at` is when the Harness next has to be open (null: not until something is asked). `acked` is how far a consumer has taken the source outbox.
-	"CREATE TABLE IF NOT EXISTS pim_host_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), wake_at INTEGER, acked INTEGER NOT NULL DEFAULT 0, trim_limit INTEGER NOT NULL DEFAULT 100)",
+	"CREATE TABLE IF NOT EXISTS pim_host_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), wake_at INTEGER, acked INTEGER NOT NULL DEFAULT 0, trim_limit INTEGER NOT NULL DEFAULT 100, status_seq INTEGER NOT NULL DEFAULT 0)",
 	"INSERT INTO pim_host_state (singleton, wake_at) VALUES (1, 0) ON CONFLICT DO NOTHING",
 	// Commit batches whose durability was never confirmed, until each is reconciled by its id.
 	"CREATE TABLE IF NOT EXISTS pim_host_unconfirmed (batch_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
@@ -169,16 +174,38 @@ export class FamilyStore implements EventLog {
 		this.#db.sql.exec("UPDATE pim_host_chats SET published = 1 WHERE conversation_id = ?", conversationId);
 	}
 
-	signal(approvalId: string, taskId: number): void {
-		this.#db.sql.exec("INSERT INTO pim_host_signals (approval_id, task_id) VALUES (?, ?) ON CONFLICT DO NOTHING", approvalId, taskId);
+	signal(key: string, taskId: number): void {
+		this.#db.sql.exec("INSERT INTO pim_host_signals (signal_key, task_id) VALUES (?, ?) ON CONFLICT DO NOTHING", key, taskId);
 	}
 
-	unsettledSignals(): { approvalId: string; taskId: number }[] {
-		return this.#rows<{ approval_id: string; task_id: number }>("SELECT approval_id, task_id FROM pim_host_signals WHERE settled = 0").map((row) => ({ approvalId: row.approval_id, taskId: row.task_id }));
+	unsettledSignals(): { key: string; taskId: number }[] {
+		return this.#rows<{ signal_key: string; task_id: number }>("SELECT signal_key, task_id FROM pim_host_signals WHERE settled = 0").map((row) => ({ key: row.signal_key, taskId: row.task_id }));
 	}
 
-	settle(approvalId: string): void {
-		this.#db.sql.exec("UPDATE pim_host_signals SET settled = 1 WHERE approval_id = ?", approvalId);
+	settle(key: string): void {
+		this.#db.sql.exec("UPDATE pim_host_signals SET settled = 1 WHERE signal_key = ?", key);
+	}
+
+	// ---- what the sidebar has not been told ----
+
+	stale(): ChatStatus[] {
+		return this.#rows<{ conversation_id: number; public_chat_id: string; version: number; busy: number; queue: string; compaction: string }>(
+			"SELECT c.conversation_id, c.public_chat_id, s.version, c.busy, c.queue, c.compaction FROM pim_host_status s JOIN pim_host_chats c ON c.conversation_id = s.conversation_id ORDER BY c.conversation_id",
+		).map((row) => ({ conversationId: row.conversation_id, publicChatId: row.public_chat_id, version: row.version, busy: Boolean(row.busy), queued: (JSON.parse(row.queue) as unknown[]).length, ...(JSON.parse(row.compaction) as Pick<ChatStatus, "compacting" | "compactionFailure">) }));
+	}
+
+	/** The status has been told, unless it changed again meanwhile. */
+	reported(conversationId: number, version: number): void {
+		this.#db.sql.exec("DELETE FROM pim_host_status WHERE conversation_id = ? AND version = ?", conversationId, version);
+	}
+
+	/** Orders the statuses told of this partition's chats, one higher for each. */
+	nextStatusSeq(): number {
+		return this.#rows<{ status_seq: number }>("UPDATE pim_host_state SET status_seq = status_seq + 1 RETURNING status_seq")[0]!.status_seq;
+	}
+
+	#changed(conversationId: number): void {
+		this.#db.sql.exec("INSERT INTO pim_host_status (conversation_id, version) VALUES (?, 1) ON CONFLICT (conversation_id) DO UPDATE SET version = version + 1", conversationId);
 	}
 
 	// ---- the transcript and the live log, written with each commit ----
@@ -254,6 +281,8 @@ export class FamilyStore implements EventLog {
 		if (omitted.length > 0) emit({ kind: "message.removed", data: { ids: omitted.map(String) } });
 		for (const message of projectEntries([record])) {
 			const answer = message.role === "assistant";
+			// How full the chat's context is changes with each answer.
+			if (answer) this.#changed(conversationId);
 			if (answer) this.#drop(conversationId, partialId(conversationId));
 			this.#put(conversationId, Number(message.id), JSON.stringify(message));
 			emit({ kind: "message", data: { message, partial: false, ...(answer ? { replaces: String(partialId(conversationId)) } : {}) } });
@@ -267,6 +296,7 @@ export class FamilyStore implements EventLog {
 			const queue = JSON.stringify(items);
 			if (this.#chat(conversationId).queue === queue) return;
 			this.#db.sql.exec("UPDATE pim_host_chats SET queue = ? WHERE conversation_id = ?", queue, conversationId);
+			this.#changed(conversationId);
 			emit({ kind: "queue", data: { items }, replaceable: "queue" });
 			return;
 		}
@@ -275,7 +305,7 @@ export class FamilyStore implements EventLog {
 
 	/** The answer being written and whether the agent is at work, from a conversation's `pi.live`. */
 	#recordLive(conversationId: number, value: unknown, emit: (event: Emitted) => void): void {
-		const live = value as { run?: unknown; generation?: { message?: unknown } } | undefined;
+		const live = value as { run?: unknown; generation?: { message?: unknown }; compactions?: unknown[]; compactionFailure?: { taskId: unknown; error: string } } | undefined;
 		const id = partialId(conversationId);
 		const writing = live?.generation?.message;
 		const message = writing === undefined ? undefined : projectEntries([{ id, kind: "pi.assistant", model: [writing] } as never])[0];
@@ -290,8 +320,11 @@ export class FamilyStore implements EventLog {
 		const busy = live?.run !== undefined;
 		if (Boolean(this.#chat(conversationId).busy) !== busy) {
 			this.#db.sql.exec("UPDATE pim_host_chats SET busy = ? WHERE conversation_id = ?", busy ? 1 : 0, conversationId);
+			this.#changed(conversationId);
 			emit({ kind: "meta", data: { busy }, replaceable: "meta" });
 		}
+		const compaction = JSON.stringify({ compacting: (live?.compactions?.length ?? 0) > 0, compactionFailure: live?.compactionFailure === undefined ? null : { task: Number(live.compactionFailure.taskId), error: live.compactionFailure.error } });
+		if (this.#rows("UPDATE pim_host_chats SET compaction = ? WHERE conversation_id = ? AND compaction <> ? RETURNING 1", compaction, conversationId, compaction).length > 0) this.#changed(conversationId);
 	}
 
 	#chat(conversationId: number): { busy: number; queue: string } {

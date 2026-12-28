@@ -14,7 +14,7 @@ import type { FamilyScope } from "./store.ts";
 const PAGE = 500;
 
 /** `ConversationFamilyDO` as this Worker calls it over RPC. */
-export type FamilyStub = Pick<ConversationFamilyDO, "chatsChanged" | "searchWake" | "visibleMessages" | "readSearchBatch" | "searchDelivered" | "erase">;
+export type FamilyStub = Pick<ConversationFamilyDO, "deliver" | "page" | "snapshot" | "entries" | "submission" | "taskStatus" | "liveBounds" | "liveRead" | "liveResolve" | "chatsChanged" | "searchWake" | "visibleMessages" | "readSearchBatch" | "searchDelivered" | "erase">;
 
 export const familyOf = (env: WorkerEnv, scope: Pick<FamilyScope, "ownerId" | "partitionId">): FamilyStub => env.FAMILY!.getByName(familyNameFor(scope)) as unknown as FamilyStub;
 

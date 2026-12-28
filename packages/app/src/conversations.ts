@@ -13,6 +13,8 @@ import { isThinkingLevel, THINKING_LEVELS } from "@pim/shared/thinking";
  * is older than Done, and the previous release writes it), and `delegate`.
  */
 export type AdmitKind = CommandKind | "unarchive" | "delegate";
+/** Records where a new family is kept, in the transaction that makes its first chat. */
+export type PlaceChat = (tx: Tx, ownerId: string, partitionId: string) => Promise<void>;
 const RUNTIME_KINDS = new Set<string>(["user_message", "approval_decision", "task_wake", "trigger_fire", "coding_wake", "compaction_handoff", "abort", "fork", "queue_change", "retry_from", "compact"]);
 export type Admission = { commandId: string; piRequestId: string; duplicate: boolean; state: "inbox_accepted" | "runtime_committed" | "rejected"; chatId: string | null; result?: Record<string, unknown> };
 
@@ -43,6 +45,11 @@ export class Conversations {
 	readonly authz: Authorizer;
 	/** Per-space limits, when the deployment's application has them: a refused chat or run is not made. */
 	quota: Quota | undefined;
+	/**
+	 * Where a new chat's family is kept, decided in the transaction that makes the chat, so the two exist together. Unset, the runtime's
+	 * PostgreSQL partition is made at the chat's first command. A fork stays where its parent is.
+	 */
+	place: PlaceChat | undefined;
 	constructor(private readonly db: Db) {
 		this.authz = new Authorizer(db);
 	}
@@ -60,7 +67,7 @@ export class Conversations {
 		}
 		return this.db.owner(p.ownerId, async (tx) => {
 			if (!input.kind || input.kind === "normal") await this.quota?.admitNew(tx, p.ownerId, "sessions");
-			const id = await createChat(tx, p.ownerId, input);
+			const id = await createChat(tx, p.ownerId, input, undefined, this.place);
 			if (tags && tags.length > 0) await tx.query("UPDATE pim_app.conversations SET tags = $2::text[] WHERE public_chat_id = $1", [id, tags]);
 			return id;
 		});
@@ -140,7 +147,7 @@ export class Conversations {
 					[chatId, piRequestId],
 				);
 			} else if (input.kind === "delegate") {
-				result = await delegateTasks(tx, p, chatId!, input.commandId, payload);
+				result = await delegateTasks(tx, p, chatId!, input.commandId, payload, this.place);
 				chatId = result.taskChatId as string;
 			}
 			await tx.query("UPDATE pim_app.accepted_commands SET public_chat_id = $2, payload = payload || $3::jsonb WHERE command_id = $1", [input.commandId, chatId, JSON.stringify(result ? { _result: result } : {})]);
@@ -295,7 +302,7 @@ export class Conversations {
 		return this.db.owner(p.ownerId, async (tx) => {
 			const from = await requireChat(tx, chatId);
 			if (from.continued_to) return from.continued_to as string;
-			const id = await createChat(tx, p.ownerId, { agentId: from.agent_id, ...(from.ephemeral_agent ? { ephemeralAgent: from.ephemeral_agent, kind: "task" } : {}), title: from.title, summary, summaryOf: chatId, continuedFrom: chatId });
+			const id = await createChat(tx, p.ownerId, { agentId: from.agent_id, ...(from.ephemeral_agent ? { ephemeralAgent: from.ephemeral_agent, kind: "task" } : {}), title: from.title, summary, summaryOf: chatId, continuedFrom: chatId }, undefined, this.place);
 			await tx.query("UPDATE pim_app.conversations SET tags = $2::text[] WHERE public_chat_id = $1", [id, from.tags ?? []]);
 			await tx.query("UPDATE pim_app.conversations SET continued_to = $2, archived_at = coalesce(archived_at, now()) WHERE public_chat_id = $1", [chatId, id]);
 			// The Runner carries the summary into the new chat's first turn.
@@ -459,12 +466,13 @@ async function nextConversationId(tx: Tx, ownerId: string): Promise<number> {
 	return Number(rows[0].id);
 }
 
-export async function createChat(tx: Tx, ownerId: string, input: NewChat, partitionId?: string): Promise<string> {
+export async function createChat(tx: Tx, ownerId: string, input: NewChat, partitionId?: string, place?: PlaceChat): Promise<string> {
 	const id = input.id ?? randomUUID();
 	let partition = partitionId;
 	if (!partition) {
 		partition = randomUUID();
 		await tx.query("INSERT INTO pim_app.partitions (partition_id, owner_id) VALUES ($1, $2)", [partition, ownerId]);
+		await place?.(tx, ownerId, partition);
 	}
 	await tx.query(
 		`INSERT INTO pim_app.conversations (public_chat_id, owner_id, partition_id, conversation_id, agent_id, title, kind, summary, summary_of, continued_from, ephemeral_agent)
@@ -513,7 +521,7 @@ const clipTitle = (text: string) => (text.replace(/\s+/g, " ").trim().slice(0, 6
  * Hands out the tasks of one `delegate` call, each in a chat of its own (or that of the earlier task it `continues`) with the agent doing it, started by a first message from the agent
  * that asked. A task is one `{ agentId, text }`, or the payload is one itself (`title`, `text`, `agentId`). A replay of the call is a replay of the command, which gives none twice.
  */
-async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: string, payload: Record<string, unknown>, place: PlaceChat | undefined): Promise<Record<string, unknown>> {
 	type Handed = { agentId?: string; temporary?: TemporaryAgent; text?: string; title?: string; continues?: string; thinkingLevel?: unknown; self?: boolean; model?: { provider: string; id: string } };
 	const handed: Handed[] = Array.isArray(payload.tasks) ? (payload.tasks as Handed[]) : [{ agentId: payload.agentId as string | undefined, text: String(payload.text ?? payload.prompt ?? payload.title ?? ""), title: payload.title as string | undefined }];
 	if (handed.length === 0 || handed.length > MAX_TASKS) throw new BadRequestError(`A call hands out 1 to ${MAX_TASKS} tasks`);
@@ -579,7 +587,7 @@ async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: 
 			temporary = earlier.temporary as boolean;
 			await resume(tx, chat);
 		} else {
-			chat = await createChat(tx, p.ownerId, { id: uuidFrom(`${p.ownerId}\ntask\n${seed(i)}`), agentId: temporary ? undefined : (agentId ?? undefined), ...(one.temporary ? { ephemeralAgent: one.temporary } : {}), title: one.title ?? clipTitle(text), kind: "task" });
+			chat = await createChat(tx, p.ownerId, { id: uuidFrom(`${p.ownerId}\ntask\n${seed(i)}`), agentId: temporary ? undefined : (agentId ?? undefined), ...(one.temporary ? { ephemeralAgent: one.temporary } : {}), title: one.title ?? clipTitle(text), kind: "task" }, undefined, place);
 			if (one.self) {
 				// A fresh chat of your own agent: it inherits this chat's stored model and reasoning level unless the task chose its own, and is never a copy of this chat's transcript.
 				if (hasModelCol && one.model === undefined && asking?.model !== null && asking?.model !== undefined) await tx.query("UPDATE pim_app.conversations SET model = $2 WHERE public_chat_id = $1", [chat, JSON.stringify(asking.model)]);

@@ -1,31 +1,39 @@
 import { createHash } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type Conversation, ConversationBusy, type ConversationId, type DocumentId, type EntryId, Harness, LiveDoc, type SubmissionDraft, type TaskId } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type DocumentId, type EntryId, Harness, LiveDoc, type TaskId } from "@earendil-works/pi-durable";
 import { BadRequestError, ConflictError, httpStatus, NotFoundError, PimError, RefusedError, UnauthorizedError } from "@pim/app/errors";
 import { type Principal, PublicChatId } from "@pim/contracts/identity";
+import { serializeCursor } from "@pim/contracts/live-seam";
 import { LiveHub } from "@pim/live/server/hub";
 import { type AttachedLiveConnection, attachLiveConnection } from "@pim/live/server/ws-server";
+import { BUILTIN_COMMANDS, type Command as RuntimeCommand, type CommandHost, CommandRejected, type Input, removing } from "@pim/runtime/commands";
 import { Db as RuntimeDb } from "@pim/runtime/db";
 import { FAMILY_HOLDER, PartitionDirectory } from "@pim/runtime/directory";
 import { entryMedia, mediaKey } from "@pim/runtime/entry-media";
 import { ExternalOperations } from "@pim/runtime/external";
 import { pgIdSource } from "@pim/runtime/ids";
+import { ident } from "@pim/runtime/records";
 import { assessInspection, liveDueTimes } from "@pim/runtime/quiescence";
-import { type DurableSqliteStorage, partitionRow } from "@pim/runtime/sqlite-db";
+import { type DurableSqliteStorage, partitionRow, rows } from "@pim/runtime/sqlite-db";
 import { readSourcePage, type SourceCommit, type SourcePage, type SourceProgress, type SourceTrim, trimSourceOutbox } from "@pim/runtime/sqlite-outbox";
 import { reconcileSqliteCommit, SqlitePiStorage, sqliteMediaRefs } from "@pim/runtime/sqlite-storage";
 import { createAgentHost } from "@pim/server/agent-host";
 import { LiveAuthorizer } from "@pim/server/identity";
+import { contextOf } from "@pim/server/runtime-source";
 import { createWorkerCodemodeSandbox } from "../codemode.ts";
 import { envRecordOf, workerPool, type WorkerEnv } from "../env.ts";
+import { FOREVER } from "../family/routing.ts";
 import { FamilySearch } from "../family/search.ts";
-import { type FamilyScope, type FamilySnapshot, FamilyStore } from "../family/store.ts";
+import { reportStatus } from "../family/status.ts";
+import { type ChatStatus, type FamilyScope, type FamilySnapshot, FamilyStore } from "../family/store.ts";
 import { LocalPulse } from "../pulse.ts";
-import { keyringOfEnv, liveRelayBusOf, runtimeOf } from "../runtime.ts";
+import { keyringOfEnv, liveRelayBusOf, liveRelayNameFor, runtimeOf, wakeRunner } from "../runtime.ts";
 import { ARM_AHEAD_MS, armAlarm } from "../sink/alarm.ts";
 import type { MessageRef } from "../sink/family-truth.ts";
 import type { DeliveryReport, SearchQueueMessage } from "../sink/transport.ts";
+import { chatTopic, type LiveEvent, type ProjectionCursor } from "@pim/live/contracts";
+import type { Resolved } from "@pim/live/server/log-store";
 import { LIVE_PATHS } from "./live-relay.ts";
 
 export type { FamilyScope, FamilySnapshot };
@@ -41,15 +49,12 @@ export type FamilyReply<T> = { readonly ok: true; readonly value: T } | { readon
 /** What became of a command. `accepted` is stored durably here and will be applied by the object's alarm, without its caller. */
 export type FamilyAdmission = { readonly commandId: string; readonly state: "done" | "accepted"; readonly duplicate: boolean };
 
-type Input = Extract<SubmissionDraft, { type: "input" }>["content"];
 export type FamilyMessage = { readonly commandId: string; readonly publicChatId: string; readonly content: Input; readonly whenBusy?: "steer" | "followUp" | "reject" };
 
-type Command =
-	| { type: "create"; commandId: string; publicChatId: string }
-	| ({ type: "message" } & FamilyMessage)
-	| { type: "interrupt"; commandId: string; publicChatId: string }
-	| { type: "decision"; commandId: string; approvalId: string }
-	| { type: "fork"; commandId: string; publicChatId: string; from: string; at: number };
+/** A command of a chat as the application admitted it, handed over by the Worker's relay (`../family/deliver.ts`). */
+export type DeliveredCommand = { readonly commandId: string; readonly kind: string; readonly publicChatId: string; readonly piRequestId: string; readonly payload: Record<string, unknown> };
+
+type Command = { type: "create"; commandId: string; publicChatId: string } | ({ type: "command" } & DeliveredCommand);
 
 type Held = {
 	scope: FamilyScope;
@@ -59,7 +64,6 @@ type Held = {
 	harness: Harness;
 };
 
-const FOREVER = "9999-01-01T00:00:00Z";
 /** A streaming answer and tool output are committed, and so shown, a few times a second rather than at every token. */
 const PROGRESS = { partialIntervalMs: 250, outputIntervalMs: 250, persistWithinMs: 0 };
 /** The alarm kept armed while a run is driven, so an object that dies in it is woken again. */
@@ -70,6 +74,11 @@ const DRIVE_MS = 20_000;
 const LONG_WAIT_MS = 15_000;
 const ABORT_GRACE_MS = 10_000;
 const REVALIDATE_MS = 5_000;
+/** How long after a sidebar line or a socket could not be told it is tried again. */
+const RETELL_MS = 5_000;
+/** Events read at a time for the owner's sockets, and the largest sent with its hint rather than read back. */
+const RELAY_PAGE = 100;
+const RELAY_INLINE = 65_536;
 
 /** Whether pi has made its tables here. */
 const entriesExist = (storage: DurableSqliteStorage): boolean => storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pim_rt_entries'").toArray().length > 0;
@@ -77,7 +86,6 @@ const entriesExist = (storage: DurableSqliteStorage): boolean => storage.sql.exe
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const json = (body: unknown, status: number): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const report = (error: unknown) => console.error("family", error);
-const removing = (names: readonly string[]) => ({ remove: names.map((name) => ({ name }) as never) });
 
 /**
  * One conversation family (or an owner's home) as one Durable Object: pi-durable's Harness over `SqlitePiStorage` on the object's own SQLite, run with the production
@@ -89,7 +97,10 @@ const removing = (names: readonly string[]) => ({ remove: names.map((name) => ({
  *
  * What search holds of the family is exported from here too (`../family/search.ts`), in the same alarm and never in the chat's way.
  *
- * The methods are for this Worker's own code, through the `FAMILY` binding. No chat is routed to them yet: the public gateway and the PostgreSQL Runner are as they were.
+ * The methods are for this Worker's own code, through the `FAMILY` binding. A new chat of this Worker is kept here (`../family/routing.ts`): the Gate admits its
+ * commands into the application's ledger as for any chat, the Runner's relay hands them over (`deliver`), and the object applies each as the PostgreSQL Runner
+ * would (`@pim/runtime/commands`). What it streams goes to the owner's sockets through `LiveRelayDO` with no PostgreSQL in between, and each chat's sidebar line
+ * is told at the start and end of a run (`../family/status.ts`).
  */
 export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	readonly #sql: DurableSqliteStorage;
@@ -108,6 +119,12 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	#tail: Promise<unknown> = Promise.resolve();
 	#announcing: Promise<void> = Promise.resolve();
 	#failures = 0;
+	#reporting: Promise<void> = Promise.resolve();
+	/** Something PostgreSQL's side has to hear of: a chat finished, waits, or queued work for others. */
+	#wakeOwed = false;
+	/** Topics whose events have not reached the owner's sockets, and how far each has. */
+	readonly #unsent = new Set<string>();
+	readonly #sent = new Map<string, number>();
 
 	constructor(ctx: WorkerDOState, env: WorkerEnv) {
 		super(ctx, env);
@@ -135,11 +152,22 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			const { app } = runtimeOf(this.env);
 			const home = await app.db.owner(scope.ownerId, async (tx) => (await tx.query("SELECT home FROM pim_app.partitions WHERE owner_id = $1 AND partition_id = $2", [scope.ownerId, scope.partitionId])).rows[0]?.home);
 			if (home !== (scope.kind === "home")) throw new BadRequestError(`This partition is not the owner's ${scope.kind}`);
-			if (!this.#store.scope()) {
-				await this.#claim(scope);
-				this.#store.bind(scope);
-			}
+			await this.#bind(scope);
 			return this.#admit({ type: "create", commandId: input.commandId, publicChatId: input.publicChatId });
+		});
+	}
+
+	/**
+	 * A command the application admitted for a chat of this family: its ledger is the authority for who asked, so no session is checked again. Refusals are answers,
+	 * which end the command; anything else is thrown, and the relay hands it over again.
+	 */
+	deliver(scope: FamilyScope, command: DeliveredCommand): Promise<FamilyReply<FamilyAdmission>> {
+		return this.#reply(async () => {
+			this.#matches(scope);
+			await this.#appChat(scope, command.publicChatId, { deleted: command.kind === "abort" });
+			await this.#bind(scope);
+			const { commandId, kind, publicChatId, piRequestId, payload } = command;
+			return this.#admit({ type: "command", commandId, kind, publicChatId, piRequestId, payload });
 		});
 	}
 
@@ -151,7 +179,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			const { app } = runtimeOf(this.env);
 			// A message starts a run, which counts against the owner's day as it does when the Gate admits it.
 			const count = () => app.db.owner(scope.ownerId, async (tx) => void (await app.conversations.quota?.admitRun(tx, scope.ownerId)));
-			return this.#admit({ type: "message", commandId: message.commandId, publicChatId: message.publicChatId, content: message.content, ...(message.whenBusy ? { whenBusy: message.whenBusy } : {}) }, count);
+			const payload = { content: message.content, ...(message.whenBusy ? { whenBusy: message.whenBusy } : {}) };
+			return this.#admit({ type: "command", commandId: message.commandId, kind: "user_message", publicChatId: message.publicChatId, piRequestId: message.commandId, payload }, count);
 		});
 	}
 
@@ -160,7 +189,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		return this.#reply(async () => {
 			await this.#authorize(scope, caller, "api:write");
 			await this.#appChat(scope, input.publicChatId);
-			return this.#admit({ type: "interrupt", commandId: input.commandId, publicChatId: input.publicChatId });
+			return this.#admit({ type: "command", commandId: input.commandId, kind: "abort", publicChatId: input.publicChatId, piRequestId: input.commandId, payload: {} });
 		});
 	}
 
@@ -175,9 +204,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			const { app } = runtimeOf(this.env);
 			const parent = await app.db.owner(scope.ownerId, async (tx) => (await tx.query("SELECT forked_from::text AS parent FROM pim_app.conversations WHERE owner_id = $1 AND public_chat_id = $2", [scope.ownerId, input.publicChatId])).rows[0]?.parent);
 			if (parent !== input.from) throw new BadRequestError("The application did not make that chat as a fork of this one");
-			const at = Number(input.at);
-			if (!Number.isSafeInteger(at) || at < 1) throw new BadRequestError("A fork is made at one of the chat's entries");
-			return this.#admit({ type: "fork", commandId: input.commandId, publicChatId: input.publicChatId, from: input.from, at });
+			return this.#admit({ type: "command", commandId: input.commandId, kind: "fork", publicChatId: input.publicChatId, piRequestId: input.commandId, payload: { at: input.at, parent: input.from } });
 		});
 	}
 
@@ -187,7 +214,9 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			await this.#authorize(scope, caller, "approval:decide");
 			const approval = await this.#approval(scope.ownerId, input.approvalId);
 			if (approval.state === "waiting") throw new ConflictError("That approval has not been decided", "approval_waiting");
-			return this.#admit({ type: "decision", commandId: `approval:${input.approvalId}`, approvalId: input.approvalId });
+			const commandId = `approval:${input.approvalId}`;
+			const approved = approval.state === "approved" || approval.state === "timed_out_approved";
+			return this.#admit({ type: "command", commandId, kind: "approval_decision", publicChatId: approval.publicChatId, piRequestId: commandId, payload: { taskId: approval.taskId, approved, approvalId: input.approvalId } });
 		});
 	}
 
@@ -195,9 +224,69 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		return this.#reply(async () => {
 			await this.#authorize(scope, caller, "api:read");
 			await this.#appChat(scope, publicChatId);
-			if (this.#store.conversationOf(publicChatId) === undefined) throw new NotFoundError("No such chat in this family");
-			return this.#store.page(publicChatId, page);
+			return this.#page(publicChatId, page);
 		});
+	}
+
+	/** A page of a chat for this Worker's own readers (the transcript routes, `read_chat`), who checked whose it is. */
+	page(scope: FamilyScope, publicChatId: string, page: { before?: string; limit?: number } = {}): Promise<FamilyReply<FamilySnapshot>> {
+		return this.#reply(async () => {
+			this.#matches(scope);
+			await this.#appChat(scope, publicChatId);
+			return this.#page(publicChatId, page);
+		});
+	}
+
+	#page(publicChatId: string, page: { before?: string; limit?: number }): FamilySnapshot {
+		// A chat nothing has been said in yet has no conversation here.
+		if (this.#store.conversationOf(publicChatId) === undefined) return { messages: [], nextBefore: null, queue: [], busy: false, liveCursor: null };
+		return this.#store.page(publicChatId, page);
+	}
+
+	// ---- what the application reads of a chat kept here (`App.keptChats`) ----
+
+	/** The newest stored entries of a chat, newest first. */
+	entries(scope: FamilyScope, publicChatId: string, limit: number): Promise<{ kind?: string; model?: { role?: string; content?: unknown; directReply?: unknown; stopReason?: string }[] }[]> {
+		return this.#stored(scope, publicChatId, [], (conversationId) =>
+			rows<{ record: string }>(this.#sql, "SELECT record FROM pim_rt_entries WHERE conversation_id = ? ORDER BY id DESC LIMIT ?", conversationId, Math.max(1, Math.min(200, limit))).map((row) => JSON.parse(row.record) as { kind?: string }),
+		);
+	}
+
+	submission(scope: FamilyScope, publicChatId: string, requestId: string): Promise<{ status: string; reason?: unknown } | undefined> {
+		return this.#stored(scope, publicChatId, undefined, (conversationId) => {
+			const row = rows<{ status: string; record: string }>(this.#sql, "SELECT status, record FROM pim_rt_submissions WHERE conversation_id = ? AND request_id = ?", conversationId, ident(requestId))[0];
+			return row && { status: row.status, reason: (JSON.parse(row.record) as { reason?: unknown }).reason };
+		});
+	}
+
+	taskStatus(scope: FamilyScope, publicChatId: string, taskId: number): Promise<string | undefined> {
+		return this.#stored(scope, publicChatId, undefined, (conversationId) => rows<{ status: string }>(this.#sql, "SELECT status FROM pim_rt_tasks WHERE id = ? AND conversation_id = ?", taskId, conversationId)[0]?.status);
+	}
+
+	async #stored<T>(scope: FamilyScope, publicChatId: string, none: T, read: (conversationId: number) => T): Promise<T> {
+		this.#matches(scope);
+		const conversationId = this.#store.scope() ? this.#store.conversationOf(publicChatId) : undefined;
+		return conversationId === undefined ? none : read(conversationId);
+	}
+
+	// ---- the owner's sockets read the log from `LiveRelayDO` ----
+
+	liveBounds(scope: FamilyScope, publicChatId: string): Promise<{ head: number; min: number | null }> {
+		return this.#livelog(scope, publicChatId, { head: 0, min: null }, (topic) => this.#store.bounds(scope.ownerId, topic));
+	}
+
+	liveRead(scope: FamilyScope, publicChatId: string, after: number, limit: number): Promise<LiveEvent[]> {
+		return this.#livelog(scope, publicChatId, [], (topic) => this.#store.read(scope.ownerId, topic, after, limit));
+	}
+
+	liveResolve(scope: FamilyScope, publicChatId: string, cursor: ProjectionCursor): Promise<Resolved> {
+		return this.#livelog(scope, publicChatId, { missing: "expired" }, (topic) => this.#store.resolve(scope.ownerId, topic, cursor));
+	}
+
+	async #livelog<T>(scope: FamilyScope, publicChatId: string, none: T, read: (topic: string) => Promise<T>): Promise<T> {
+		this.#matches(scope);
+		// A deleted chat says nothing more, not even what it said.
+		return this.#store.scope() && !this.#search.isDeleted(publicChatId) ? read(chatTopic(publicChatId)) : none;
 	}
 
 	/** For operations and the integration: what is still owed. `search` is null where nothing is exported. */
@@ -267,6 +356,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				this.#sockets.clear();
 				this.#dirty.clear();
 				this.#streamed.clear();
+				this.#unsent.clear();
+				this.#sent.clear();
 				if (entriesExist(this.#sql)) for (const sha256 of sqliteMediaRefs(this.#sql)) await app.objects.objectStore.delete(mediaKey(scope.ownerId, sha256));
 				await this.ctx.storage.deleteAlarm();
 				await this.ctx.storage.deleteAll();
@@ -369,24 +460,31 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	}
 
 	/** The chat is the application's, not deleted, and in this partition: the application is the authority for all three. */
-	async #appChat(scope: FamilyScope, publicChatId: string): Promise<void> {
+	async #appChat(scope: FamilyScope, publicChatId: string, allow: { deleted?: boolean } = {}): Promise<void> {
 		if (!PublicChatId.safeParse(publicChatId).success) throw new BadRequestError("A chat is named by its UUID");
 		const { app } = runtimeOf(this.env);
-		const partition = await app.db.owner(scope.ownerId, async (tx) => (await tx.query("SELECT partition_id FROM pim_app.conversations WHERE owner_id = $1 AND public_chat_id = $2 AND deleted_at IS NULL", [scope.ownerId, publicChatId])).rows[0]?.partition_id as string | undefined);
+		const partition = await app.db.owner(scope.ownerId, async (tx) => (await tx.query("SELECT partition_id FROM pim_app.conversations WHERE owner_id = $1 AND public_chat_id = $2 AND (deleted_at IS NULL OR $3)", [scope.ownerId, publicChatId, allow.deleted === true])).rows[0]?.partition_id as string | undefined);
 		if (partition === undefined) throw new NotFoundError("No such chat");
 		if (partition !== scope.partitionId) throw new RefusedError("That chat is in another partition", "wrong_partition");
 	}
 
-	async #approval(ownerId: string, approvalId: string): Promise<{ state: string; taskId: number }> {
+	async #approval(ownerId: string, approvalId: string): Promise<{ state: string; taskId: number; publicChatId: string }> {
 		const { app } = runtimeOf(this.env);
 		const row = await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT public_chat_id, state, args FROM pim_app.approvals WHERE owner_id = $1 AND id = $2", [ownerId, approvalId])).rows[0] as { public_chat_id: string | null; state: string; args: { taskId?: unknown; guestOwner?: unknown } } | undefined);
 		if (!row?.public_chat_id || row.args.guestOwner !== undefined || this.#store.conversationOf(row.public_chat_id) === undefined) throw new NotFoundError("No such approval in this conversation family");
 		const taskId = Number(row.args.taskId);
 		if (!Number.isSafeInteger(taskId)) throw new BadRequestError("That approval names no parked call");
-		return { state: row.state, taskId };
+		return { state: row.state, taskId, publicChatId: row.public_chat_id };
 	}
 
 	// ---- commands ----
+
+	/** Bind the object to its scope and register the partition as its own, the first time something is asked of it. */
+	async #bind(scope: FamilyScope): Promise<void> {
+		if (this.#store.scope()) return;
+		await this.#claim(scope);
+		this.#store.bind(scope);
+	}
 
 	/** One at a time: admitting and applying commands, and opening and closing the Harness. */
 	#serial<T>(work: () => Promise<T>): Promise<T> {
@@ -441,15 +539,51 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	async #apply(command: Command): Promise<void> {
 		const held = await this.#open();
 		if (command.type === "create") return this.#createChat(held, command.publicChatId);
-		if (command.type === "decision") return this.#decide(held, command.approvalId);
-		if (command.type === "fork") return this.#fork(held, command);
-		const conversationId = this.#store.conversationOf(command.publicChatId);
-		const conversation = conversationId === undefined ? undefined : await held.harness.conversation(conversationId as ConversationId, BACKGROUND_CONTEXT);
-		if (!conversation) throw new NotFoundError("That chat has no conversation here: create it first");
-		if (command.type === "interrupt") return this.#interrupt(held, conversation, command.publicChatId);
-		// Checked again where it is applied: the chat may have been deleted since the message was accepted.
-		await this.#appChat(held.scope, command.publicChatId);
-		return this.#message(held, conversation, command);
+		const { kind, publicChatId, payload } = command;
+		// Checked again where it is applied: the chat may have been deleted since the command was accepted. A deleted chat can still be stopped.
+		if (kind !== "abort") await this.#appChat(held.scope, publicChatId);
+		if (kind === "fork") return this.#fork(held, { publicChatId, from: String(payload.parent), at: Number(payload.at) });
+		if (this.#store.conversationOf(publicChatId) === undefined) {
+			// Nothing has run in a chat that has no conversation.
+			if (kind === "abort") return;
+			await this.#createChat(held, publicChatId);
+		}
+		if (kind === "abort") await this.#withdraw(held.scope, publicChatId);
+		const handler = BUILTIN_COMMANDS[kind];
+		if (!handler) throw new BadRequestError(`No handler for command kind ${kind}`);
+		const runtimeCommand: RuntimeCommand = { seq: 0, commandId: command.commandId, piRequestId: command.piRequestId, kind, conversationId: this.#store.conversationOf(publicChatId)!, publicChatId, payload };
+		try {
+			await handler(this.#commandHost(held), runtimeCommand, BACKGROUND_CONTEXT);
+		} catch (error) {
+			if (error instanceof CommandRejected) throw new ConflictError(error.message, error.code);
+			throw error;
+		}
+	}
+
+	/** What the shared command handlers reach, as the Runner gives it (`@pim/runtime/commands`). */
+	#commandHost(held: Held): CommandHost {
+		const { scope, harness, storage, host } = held;
+		return {
+			ownerId: scope.ownerId,
+			partitionId: scope.partitionId,
+			harness,
+			storage,
+			chatAgent: host.chatAgent,
+			beforeUserMessage: host.beforeUserMessage,
+			report,
+			routed: async (publicChatId) => this.#store.conversationOf(publicChatId),
+			heldGeneration: async (conversation, context) => {
+				const live = await harness.snapshot(LiveDoc, conversation.id, context);
+				return live?.generation?.retry?.at === 0 ? live.run?.taskId : undefined;
+			},
+			resumeHeld: async (command, taskId) => {
+				await this.#recordSignal(held, { key: `resume:${command.commandId}`, kind: "resume", taskId: Number(taskId), payload: command.payload });
+				await this.#applySignals(held);
+			},
+			recordSignal: (signal) => this.#recordSignal(held, signal),
+			applySignals: () => this.#applySignals(held),
+			stopRun: (conversation) => this.#stopRun(conversation),
+		};
 	}
 
 	async #createChat(held: Held, publicChatId: string): Promise<void> {
@@ -482,52 +616,12 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	/** The application no longer has a chat: whatever it is doing stops. */
 	async #chatDeleted(publicChatId: string): Promise<void> {
-		if (this.#store.busyChats().some((chat) => chat.publicChatId === publicChatId)) await this.#admit({ type: "interrupt", commandId: `delete:${publicChatId}`, publicChatId });
+		if (this.#store.busyChats().some((chat) => chat.publicChatId === publicChatId)) await this.#admit({ type: "command", commandId: `delete:${publicChatId}`, kind: "abort", publicChatId, piRequestId: `delete:${publicChatId}`, payload: {} });
 	}
 
-	/** As the PostgreSQL Runner gives a conversation a person's message (`inputCommand` in `@pim/runtime/runner`). */
-	async #message(held: Held, conversation: Conversation, command: FamilyMessage): Promise<void> {
-		const { harness } = held;
-		const live = await harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT);
-		// A run held after its model request failed for good goes on with a new message.
-		const parked = live?.generation?.retry?.at === 0 ? live.run?.taskId : undefined;
-		// A command applied before, whose outcome was never recorded here, is looked up and not submitted again.
-		if (!(await held.storage.submissionByRequest(conversation.id, command.commandId, BACKGROUND_CONTEXT))) await this.#submit(held, conversation, command);
-		if (parked !== undefined) await harness.resumeTask(parked, BACKGROUND_CONTEXT);
-	}
-
-	async #submit(held: Held, conversation: Conversation, command: FamilyMessage): Promise<void> {
-		const { scope, host } = held;
-		await this.#refreshAgent(held, conversation, command.publicChatId);
-		let content = command.content;
-		const extra = await host.beforeUserMessage(scope.ownerId, command.publicChatId).catch((error) => void report(error));
-		if (extra?.before.length) content = [...extra.before, ...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content)] as Input;
-		try {
-			await conversation.submit({ type: "input", content, requestId: command.commandId, ...(command.whenBusy ? { whenBusy: command.whenBusy } : {}) }, BACKGROUND_CONTEXT);
-		} catch (error) {
-			if (error instanceof ConversationBusy) throw new ConflictError("The agent is at work", "busy");
-			throw error;
-		}
-		if (extra?.before.length) await extra.taken?.().catch(report);
-	}
-
-	/** The chat's model, effort and tools are read again before each message, as the PostgreSQL Runner does. */
-	async #refreshAgent({ scope, host }: Held, conversation: Conversation, publicChatId: string): Promise<void> {
-		const chosen = await host.chatAgent(scope.ownerId, publicChatId);
-		const wanted = chosen.explicit === false ? undefined : chosen.model;
-		const current = await conversation.agent(BACKGROUND_CONTEXT);
-		const change = {
-			...(chosen.hideTools !== undefined ? { tools: chosen.hideTools.length > 0 ? removing(chosen.hideTools) : null } : {}),
-			...(chosen.hideExtensions !== undefined ? { extensions: chosen.hideExtensions.length > 0 ? removing(chosen.hideExtensions) : null } : {}),
-			...(wanted != null && (wanted.provider !== current.model?.provider || wanted.modelId !== current.model?.modelId) ? { model: wanted } : {}),
-			...(chosen.thinkingLevel !== undefined && chosen.thinkingLevel !== current.thinkingLevel ? { thinkingLevel: chosen.thinkingLevel } : {}),
-		};
-		if (Object.keys(change).length > 0) await conversation.configure(change, BACKGROUND_CONTEXT);
-	}
-
-	async #interrupt({ scope }: Held, conversation: Conversation, publicChatId: string): Promise<void> {
+	/** What the agent waits on from the person is withdrawn with the run, as the Gate does for a chat it stops (`denyWaiting` in `@pim/app/conversations`). */
+	async #withdraw(scope: FamilyScope, publicChatId: string): Promise<void> {
 		const { app } = runtimeOf(this.env);
-		// What the agent waits on from the person is withdrawn with the run, as the Gate does for a chat it stops (`denyWaiting` in `@pim/app/conversations`).
 		await app.db.owner(scope.ownerId, (tx) =>
 			tx.query(
 				`UPDATE pim_app.approvals SET state = 'denied', decided_by = 'chat', decided_at = now(), args = args || '{"note":"Its chat was stopped."}'::jsonb
@@ -535,33 +629,34 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				[scope.ownerId, publicChatId],
 			),
 		);
+	}
+
+	async #stopRun(conversation: Conversation): Promise<void> {
 		const stopped = conversation.abort(BACKGROUND_CONTEXT).then(() => true);
 		stopped.catch(() => {});
 		// A run that ignores its abort is let go of: the abort mark is durable, and the next open's recovery ends it.
 		if (!(await Promise.race([stopped, sleep(ABORT_GRACE_MS).then(() => false)]))) await this.#close();
 	}
 
-	async #decide(held: Held, approvalId: string): Promise<void> {
-		const { scope, db } = held;
-		const { state, taskId } = await this.#approval(scope.ownerId, approvalId);
-		const approved = state === "approved" || state === "timed_out_approved";
-		// The tools read the decision here, as they do under the PostgreSQL Runner.
-		await db.read(scope.ownerId, "INSERT INTO pim_runtime.durable_signals (owner_id, partition_id, signal_key, kind, task_id, payload) VALUES ($1, $2, $3, 'approval', $4, $5::json) ON CONFLICT DO NOTHING", [
+	/** A decision or a wake, stored where the tools read it (`pim_runtime.durable_signals`) and here, until the call it wakes has woken. */
+	async #recordSignal({ scope, db }: Held, signal: Parameters<CommandHost["recordSignal"]>[0]): Promise<void> {
+		await db.read(scope.ownerId, "INSERT INTO pim_runtime.durable_signals (owner_id, partition_id, signal_key, kind, task_id, call_id, payload) VALUES ($1, $2, $3, $4, $5, $6, $7::json) ON CONFLICT DO NOTHING", [
 			scope.ownerId,
 			scope.partitionId,
-			`approval:${approvalId}`,
-			taskId,
-			JSON.stringify({ taskId, approved, approvalId }),
+			signal.key,
+			signal.kind,
+			signal.taskId,
+			signal.callId ?? null,
+			JSON.stringify(signal.payload ?? null),
 		]);
-		this.#store.signal(approvalId, taskId);
-		await this.#applySignals(held);
+		this.#store.signal(signal.key, signal.taskId);
 	}
 
 	async #applySignals({ harness }: Held): Promise<void> {
-		for (const { approvalId, taskId } of this.#store.unsettledSignals()) {
-			if (this.#requested.has(approvalId)) continue;
-			if ((await harness.resumeTask(taskId as TaskId, BACKGROUND_CONTEXT)) === "requested") this.#requested.add(approvalId);
-			else this.#store.settle(approvalId);
+		for (const { key, taskId } of this.#store.unsettledSignals()) {
+			if (this.#requested.has(key)) continue;
+			if ((await harness.resumeTask(taskId as TaskId, BACKGROUND_CONTEXT)) === "requested") this.#requested.add(key);
+			else this.#store.settle(key);
 		}
 	}
 
@@ -730,6 +825,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		if (!this.#store.scope()) return;
 		// One page of what was acknowledged: local, so it needs neither PostgreSQL nor the Harness.
 		this.#trim();
+		if (this.#unsent.size > 0) this.#announce();
+		await this.#report();
 		// Search goes beside execution, never before it.
 		const search = this.#search.round();
 		const wakeAt = this.#store.wakeAt();
@@ -772,8 +869,11 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		// The Harness was let go of while it was driven: open it again to recover.
 		if (driven && this.#held !== driven) return this.#wake(Date.now() + 500);
 		const assessment = this.#held && (await this.#assess(this.#held));
-		const owed = this.#store.pendingCommands().length > 0 || this.#store.unsettledSignals().some(({ approvalId }) => !this.#requested.has(approvalId));
+		const owed = this.#store.pendingCommands().length > 0 || this.#store.unsettledSignals().some(({ key }) => !this.#requested.has(key));
 		if (assessment?.tasksNeedOwner || owed) return this.#wake();
+		// A run parked for an approval or for tasks it handed out: the Runner hears of what it queued.
+		if (driven && this.#store.busyChats().length > 0) this.#wakeOwed = true;
+		await this.#report();
 		await this.#close();
 		const dueAt = assessment?.nextDueAt ?? null;
 		this.#store.setWakeAt(dueAt);
@@ -791,7 +891,10 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	/** `at` is when execution next needs the object, or null when it does not. */
 	#sleepUntil(at: number | null): Promise<void> {
 		const search = this.#search.deadline();
-		const due = at === null ? search : search === null ? at : Math.min(at, search);
+		// What the sidebar or a socket has not been told is tried again.
+		const owed = this.#unsent.size > 0 || this.#store.stale().length > 0 ? Date.now() + RETELL_MS : null;
+		const times = [at, search, owed].filter((time) => time !== null);
+		const due = times.length === 0 ? null : Math.min(...times);
 		return due === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(Math.max(due, Date.now() + ARM_AHEAD_MS));
 	}
 
@@ -809,7 +912,40 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	#committed(commit: SourceCommit, storage: SqlitePiStorage): void {
 		for (const topic of this.#store.record(commit)) this.#dirty.set(topic, commit.seq);
 		for (const marker of commit.progress ?? []) this.#streamed.set(marker.id, { marker, storage });
+		// A tool may have queued work for others, such as a task handed out: the Runner hears of it now.
+		if (commit.changes.some((change) => change.type === "entry" && change.record.model?.[0]?.role === "toolResult")) this.#wakeOwed = true;
 		queueMicrotask(() => this.#announce());
+	}
+
+	/** Tell the sidebar what changed, then wake the Runner when a run ended or queued something: it projects the chat feed, hands over commands and settles tasks. Never in the chat's way. */
+	#report(): Promise<void> {
+		this.#reporting = this.#reporting
+			.then(async () => {
+				const scope = this.#store.scope();
+				if (!scope) return;
+				for (const status of this.#store.stale()) {
+					if (!this.#search.isDeleted(status.publicChatId)) {
+						const { busy, queued, compacting, compactionFailure } = status;
+						const context = busy ? undefined : await this.#context(status).catch(() => undefined);
+						await reportStatus(this.env, scope, { publicChatId: status.publicChatId, conversationId: status.conversationId, seq: this.#store.nextStatusSeq(), busy, summary: { queued, compacting, compactionFailure, ...context } });
+						if (!busy) this.#wakeOwed = true;
+					}
+					this.#store.reported(status.conversationId, status.version);
+				}
+				if (!this.#wakeOwed) return;
+				this.#wakeOwed = false;
+				this.ctx.waitUntil(wakeRunner(this.env, scope.ownerId).catch(report));
+			})
+			.catch(report);
+		return this.#reporting;
+	}
+
+	/** How full a chat's context is, from its newest entries, while the Harness that stored them is open. */
+	async #context({ conversationId }: ChatStatus): Promise<Awaited<ReturnType<typeof contextOf>>> {
+		const storage = this.#held?.storage;
+		if (!storage) return undefined;
+		const newest = await storage.scanEntries({ conversationId: conversationId as ConversationId, order: "descending" }, 50, undefined, BACKGROUND_CONTEXT);
+		return contextOf(storage, conversationId, [...newest.items].reverse());
 	}
 
 	#announce(): void {
@@ -822,7 +958,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				}
 				const due = this.#search.deadline();
 				if (due !== null) await armAlarm(this.ctx.storage, due);
-				if (this.#dirty.size === 0) return;
+				if (this.#dirty.size === 0 && this.#unsent.size === 0) return;
 				const topics = [...this.#dirty];
 				this.#dirty.clear();
 				await this.#sql.sync();
@@ -833,9 +969,41 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 					// A deleted chat says nothing more, to those already following it either.
 					if (this.#search.isDeleted(topic.slice("chat:".length))) continue;
 					await this.#pulse.publish(topic, { ownerId: ownerId as never, cursor: this.#store.cursorText(seq) });
+					this.#unsent.add(topic);
 				}
+				await this.#relayLive();
+				void this.#report();
 			})
 			.catch(report);
+	}
+
+	/** Hand new events to the object that holds the owner's sockets, in order, with no PostgreSQL in between. */
+	async #relayLive(): Promise<void> {
+		const relay = this.env.LIVE_RELAY;
+		if (!relay) return this.#unsent.clear();
+		const { ownerId, partitionId } = this.#store.scope()!;
+		const stub = relay.getByName(liveRelayNameFor(ownerId));
+		for (const topic of this.#unsent) {
+			const { head } = await this.#store.bounds(ownerId, topic);
+			// After a restart only the newest is sent: a socket further behind reads the rest back.
+			let after = this.#sent.get(topic) ?? head - 1;
+			while (after < head) {
+				const events = await this.#store.read(ownerId, topic, after, RELAY_PAGE);
+				for (const event of events) {
+					const inline = JSON.stringify(event.data).length <= RELAY_INLINE ? { row: { seq: event.seq, kind: event.kind, data: event.data, replaceableKey: event.replaceableKey } } : {};
+					const response = await stub.fetch("http://live-relay/internal/pulse", {
+						method: "POST",
+						headers: { "content-type": "application/json", ...(this.env.PIM_INGRESS_SECRET ? { "x-pim-ingress-secret": this.env.PIM_INGRESS_SECRET } : {}) },
+						body: JSON.stringify({ topic, family: partitionId, hint: { ownerId, cursor: serializeCursor(event.cursor), ...inline } }),
+					});
+					if (!response.ok) throw new Error(`The sockets' object answered ${response.status}`);
+					after = event.seq;
+					this.#sent.set(topic, after);
+				}
+				if (events.length === 0) break;
+			}
+			this.#unsent.delete(topic);
+		}
 	}
 
 	async #showLive(chat: { conversationId: number; publicChatId: string }, read: () => Promise<unknown>): Promise<void> {

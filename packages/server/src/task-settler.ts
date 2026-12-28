@@ -37,9 +37,12 @@ const reasonOf = (record: string): string => {
 	}
 };
 
+/** A chat's newest entries, newest first, from the runtime's tables. */
+const entriesOf = async (db: RuntimeDb, ownerId: string, chat: string) =>
+	(await db.read<{ record: string }>(ownerId, "SELECT e.record FROM pim_runtime.entries e JOIN pim_runtime.conversation_partitions c ON c.owner_id = e.owner_id AND c.conversation_id = e.conversation_id WHERE e.owner_id = $1 AND c.public_chat_id = $2 ORDER BY e.id DESC LIMIT 10", [ownerId, chat])).rows.map((row) => JSON.parse(row.record) as { model?: object[]; kind?: string });
+
 /** What a finished task's agent answered, in the words the asking agent reads; undefined when its newest message is not a plain-text answer (a task from before agents answered that way). */
-async function answerOf(db: RuntimeDb, ownerId: string, chat: string): Promise<string | undefined> {
-	const entries = (await db.read<{ record: string }>(ownerId, "SELECT e.record FROM pim_runtime.entries e JOIN pim_runtime.conversation_partitions c ON c.owner_id = e.owner_id AND c.conversation_id = e.conversation_id WHERE e.owner_id = $1 AND c.public_chat_id = $2 ORDER BY e.id DESC LIMIT 10", [ownerId, chat])).rows.map((row) => JSON.parse(row.record) as { model?: object[]; kind?: string });
+function answerOf(entries: readonly { model?: object[]; kind?: string }[]): string | undefined {
 	const message = entries.find((entry) => entry.model?.[0] !== undefined && entry.kind !== "pi.system")?.model?.[0] as { role?: string; content?: { type: string; text?: string }[]; directReply?: unknown } | undefined;
 	if (message?.role !== "assistant" || message.directReply !== true) return undefined;
 	// A final answer with no text is no answer: the task is told so.
@@ -56,12 +59,15 @@ export async function settleTasks(o: SettlerOptions): Promise<boolean> {
 	const open = (o.ownerId === undefined ? (await o.pool.query<Open>("SELECT * FROM pim_app.tasks_open($1)", [200])).rows : (await o.pool.query<Open>("SELECT * FROM pim_app.tasks_open($1, $2)", [200, o.ownerId])).rows).filter((task) => inScope(task.owner_id));
 	for (const task of open) {
 		try {
-			const submission = (await o.db.read<{ status: string; record: string }>(task.owner_id, "SELECT s.status, s.record FROM pim_runtime.conversation_partitions c JOIN pim_runtime.submissions s ON s.owner_id = c.owner_id AND s.conversation_id = c.conversation_id WHERE c.owner_id = $1 AND c.public_chat_id = $2 AND s.request_id = $3", [task.owner_id, task.task_chat, `w:${task.wake_request}`])).rows[0];
+			// A task's chat kept elsewhere, such as in a conversation family, is read from whoever keeps it.
+			const kept = await o.app.keptChats?.(task.owner_id, task.task_chat);
+			const stored = kept ? undefined : (await o.db.read<{ status: string; record: string }>(task.owner_id, "SELECT s.status, s.record FROM pim_runtime.conversation_partitions c JOIN pim_runtime.submissions s ON s.owner_id = c.owner_id AND s.conversation_id = c.conversation_id WHERE c.owner_id = $1 AND c.public_chat_id = $2 AND s.request_id = $3", [task.owner_id, task.task_chat, `w:${task.wake_request}`])).rows[0];
+			const submission = kept ? await kept.submission(task.wake_request) : stored && { status: stored.status, reason: reasonOf(stored.record) };
 			if (!submission || (submission.status !== "done" && submission.status !== "unanswered")) continue;
 			if (submission.status === "done") {
 				if (task.waits_on_tasks) continue;
-				await o.app.conversations.settleTask(task.owner_id, task.task_id, undefined, await answerOf(o.db, task.owner_id, task.task_chat));
-			} else await o.app.conversations.settleTask(task.owner_id, task.task_id, reasonOf(submission.record));
+				await o.app.conversations.settleTask(task.owner_id, task.task_id, undefined, answerOf(kept ? await kept.entries(10) : await entriesOf(o.db, task.owner_id, task.task_chat)));
+			} else await o.app.conversations.settleTask(task.owner_id, task.task_id, typeof submission.reason === "string" && submission.reason ? submission.reason.slice(0, 200) : "unanswered");
 		} catch (error) {
 			o.onError?.(error);
 		}
@@ -69,8 +75,11 @@ export async function settleTasks(o: SettlerOptions): Promise<boolean> {
 	const waiting = (o.ownerId === undefined ? (await o.pool.query<{ owner_id: string; batch: string; waiter_task: string }>("SELECT * FROM pim_app.task_waits_open($1)", [100])).rows : (await o.pool.query<{ owner_id: string; batch: string; waiter_task: string }>("SELECT * FROM pim_app.task_waits_open($1, $2)", [100, o.ownerId])).rows).filter((call) => inScope(call.owner_id));
 	for (const call of waiting) {
 		try {
-			const over = (await o.db.read<{ status: string }>(call.owner_id, "SELECT status FROM pim_runtime.tasks WHERE owner_id = $1 AND id = $2", [call.owner_id, call.waiter_task])).rows[0];
-			if (over?.status === "terminal") await o.app.conversations.stopWaiting(call.owner_id, call.batch);
+			// The waiting call is a task of the chat that handed the batch out, which may be kept elsewhere.
+			const requester = o.app.keptChats ? await o.app.db.owner(call.owner_id, async (tx) => (await tx.query("SELECT started_by::text AS chat FROM pim_app.tasks WHERE batch = $1 LIMIT 1", [call.batch])).rows[0]?.chat as string | undefined) : undefined;
+			const kept = requester === undefined ? undefined : await o.app.keptChats!(call.owner_id, requester);
+			const status = kept ? await kept.taskStatus(Number(call.waiter_task)) : (await o.db.read<{ status: string }>(call.owner_id, "SELECT status FROM pim_runtime.tasks WHERE owner_id = $1 AND id = $2", [call.owner_id, call.waiter_task])).rows[0]?.status;
+			if (status === "terminal") await o.app.conversations.stopWaiting(call.owner_id, call.batch);
 		} catch (error) {
 			o.onError?.(error);
 		}

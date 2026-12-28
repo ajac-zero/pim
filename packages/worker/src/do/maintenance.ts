@@ -6,7 +6,11 @@ import { notifyPass, LOOKBACK_MS } from "@pim/server/notifier";
 import { vapidFromEnv } from "@pim/server/push";
 import { RENEW_MARGIN_MS } from "@pim/server/watches";
 import { closeWorkerPools, envRecordOf, objectStoreOfEnv, publicUrlOf, workerPool, type WorkerEnv } from "../env.ts";
+import { eraseFamilies, ownersBehind, relayChatChanges } from "../family/changes.ts";
 import { runtimeOf, wakeRunner } from "../runtime.ts";
+
+/** How long after a hand-over of chat changes is missed maintenance makes it. */
+const RELAY_RETRY_MS = 30_000;
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -59,7 +63,15 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 				await codemode.client.close().catch(() => undefined);
 			}
 		});
-		if ((await step(async () => (await sweepErasures(app, pool, objectStoreOfEnv(this.env), 5)).length)) > 0) didWork = true;
+		if ((await step(async () => (await sweepErasures(app, pool, objectStoreOfEnv(this.env), 5, undefined, (owner) => eraseFamilies(this.env, owner))).length)) > 0) didWork = true;
+		// Chat changes a conversation family's object was not told of when they were made.
+		if (this.env.FAMILY) {
+			await step(async () => {
+				const owners = await ownersBehind(pool);
+				for (const owner of owners) await relayChatChanges(this.env, owner).catch((error: unknown) => console.error("maintenance", "chat changes", (error as Error)?.name));
+				return owners.length;
+			});
+		}
 		await step(() => trimForgeOutbox(pool));
 		const notified = await step(() =>
 			notifyPass(app, pool, { vapid: vapidFromEnv(record), subject: record.PIM_VAPID_SUBJECT || publicUrlOf(this.env), allowPrivate: record.PIM_PUSH_ALLOW_PRIVATE === "1" }),
@@ -68,8 +80,11 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 	}
 
 	/** The next moment time-based work is due, or null when nothing is scheduled. */
-	protected nextDueAt(): Promise<number | null> {
-		return nextMaintenanceDueAt(workerPool(this.env, { name: "maintenance" }), { lookbackMs: LOOKBACK_MS, renewMarginMs: RENEW_MARGIN_MS });
+	protected async nextDueAt(): Promise<number | null> {
+		const pool = workerPool(this.env, { name: "maintenance" });
+		const due = await nextMaintenanceDueAt(pool, { lookbackMs: LOOKBACK_MS, renewMarginMs: RENEW_MARGIN_MS });
+		if (!this.env.FAMILY || (await ownersBehind(pool)).length === 0) return due;
+		return Math.min(due ?? Number.MAX_SAFE_INTEGER, Date.now() + RELAY_RETRY_MS);
 	}
 
 	/**

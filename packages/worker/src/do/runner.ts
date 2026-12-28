@@ -12,6 +12,7 @@ import { chatFeedSource } from "@pim/server/chat-feed-source";
 import { combineSources, forgeOutboxSource } from "@pim/server/forge-source";
 import { runtimeOutboxSource } from "@pim/server/runtime-source";
 import { createWorkerCodemodeSandbox } from "../codemode.ts";
+import { deliverRuntimeInbox, deliverToFamily } from "../family/deliver.ts";
 import { closeWorkerPools, envRecordOf, workerPool, type WorkerEnv } from "../env.ts";
 import { MemoryEventLog } from "@pim/live/server/log-store";
 import type { Pool } from "pg";
@@ -273,22 +274,33 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	}
 
 	#relay: CommandRelay | undefined;
+	#relayDb: RuntimeDb | undefined;
 
 	/** Hands admitted commands to the runtime inboxes until none hand over. Returns how many were handed and whether deferred or unconfirmed commands still need another round. */
 	protected async relayCommands(): Promise<{ handed: number; pending: boolean; deferred?: boolean }> {
 		if (!this.#relay) {
 			const pool = workerPool(this.env, { name: "runner" });
 			const db = new RuntimeDb(pool);
+			this.#relayDb = db;
 			const inbox = new PartitionInbox(db);
-			this.#relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: this.#ownerId ? `worker-runner:${this.#ownerId}` : "worker-runner", ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), onError: (e) => console.error("relay", e) });
+			this.#relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: this.#ownerId ? `worker-runner:${this.#ownerId}` : "worker-runner", ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), onError: (e) => console.error("relay", e), elsewhere: (command) => deliverToFamily(this.env, command) });
 		}
 		let handed = 0;
+		let undelivered = false;
+		if (this.env.FAMILY && this.#ownerId) {
+			// A failure here is tried again, and never holds up the commands the Gate admitted.
+			handed = await deliverRuntimeInbox(this.env, this.#relayDb!, this.#ownerId).catch((error: unknown) => {
+				console.error("relay", error);
+				undelivered = true;
+				return 0;
+			});
+		}
 		for (let pass = 0; pass < 100; pass++) {
 			const moved = await this.#relay.tick();
 			handed += moved;
 			if (moved === 0) break;
 		}
-		return { handed, pending: this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0, deferred: this.#relay.deferred > 0 };
+		return { handed, pending: undelivered || this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0, deferred: this.#relay.deferred > 0 };
 	}
 
 	/**

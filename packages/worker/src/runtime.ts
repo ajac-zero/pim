@@ -7,8 +7,11 @@ import { LiveHub } from "@pim/live/server/hub";
 import { MemoryEventLog } from "@pim/live/server/log-store";
 import type { Pulse } from "@pim/live/server/pulse";
 import { RelayNobody, type RelayBus, type RelayRequest, type RelayStreamMessage } from "@pim/app/relay";
-import { AppLiveIdentity, LiveAuthorizer, publishRevocations } from "@pim/server/identity";
+import { AppLiveIdentity, deliverApprovalDecisions, LiveAuthorizer, publishRevocations } from "@pim/server/identity";
 import { serveSays } from "@pim/server/live-says";
+import { PimError } from "@pim/app/errors";
+import { familyOf } from "./family/changes.ts";
+import { familyOfChat, placeInFamily } from "./family/routing.ts";
 import { envRecordOf, objectStoreOfEnv, publicUrlOf, workerPool, type WorkerEnv } from "./env.ts";
 import { LiveRelayPulse, LocalPulse } from "./pulse.ts";
 
@@ -112,10 +115,14 @@ export function runtimeOf(env: WorkerEnv): IsolateRuntime {
 		...(crypto ? { crypto } : {}),
 		...(typeof env.PIM_APP_SECRET_KEY === "string" ? { appKey: env.PIM_APP_SECRET_KEY } : {}),
 	}).limitSpaces();
+	keepNewChatsInFamilies(env, app);
+	app.keptChats = keptInFamilies(env);
 	const pulse = new LiveRelayPulse(liveRelayPost(env));
 	// The computers' sockets live in the relay object; this isolate reaches them over the bus, as a Runner process reaches a relay process over NATS.
 	app.relay.useBus(liveRelayBusOf(env));
 	publishRevocations(app, pulse);
+	// A decision wakes the call parked on it, as under the Node Gate.
+	deliverApprovalDecisions(app);
 	app.relay.changed = (owner) => void pulse.publishNotice(owner, { kind: "computer" }).catch(() => undefined);
 	app.notices.connect(
 		(owner, notice) => void pulse.publishNotice(owner, notice).catch(() => undefined),
@@ -125,6 +132,32 @@ export function runtimeOf(env: WorkerEnv): IsolateRuntime {
 	runtime = { app, pool, pulse, hub: hubOf(env, pool, pulse) };
 	runtimes.set(env, runtime);
 	return runtime;
+}
+
+/** The application's reads of a chat a conversation family keeps (`App.keptChats`). */
+function keptInFamilies(env: WorkerEnv): App["keptChats"] {
+	if (!env.FAMILY) return undefined;
+	return async (ownerId, publicChatId) => {
+		const scope = await familyOfChat(env, ownerId, publicChatId);
+		if (!scope) return undefined;
+		const family = familyOf(env, scope);
+		return {
+			page: async (options = {}) => {
+				const answer = await family.page(scope, publicChatId, { ...(options.before == null ? {} : { before: options.before }), ...(options.limit === undefined ? {} : { limit: options.limit }) });
+				if (!answer.ok) throw new PimError(answer.status, answer.code, answer.message);
+				const { busy: _busy, ...page } = answer.value;
+				return page;
+			},
+			entries: (limit) => family.entries(scope, publicChatId, limit),
+			submission: (requestId) => family.submission(scope, publicChatId, requestId),
+			taskStatus: (taskId) => family.taskStatus(scope, publicChatId, taskId),
+		};
+	};
+}
+
+/** A new chat of this Worker is kept in a conversation family, where the objects are bound (`./family/routing.ts`). */
+export function keepNewChatsInFamilies(env: WorkerEnv, app: App): void {
+	if (env.FAMILY) app.conversations.place = placeInFamily;
 }
 
 /** The Live hub over a pool and a pulse: what the snapshot reads authenticate against, and what the relay object serves sockets from. */

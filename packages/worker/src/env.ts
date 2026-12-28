@@ -9,6 +9,12 @@ import { R2ObjectStore } from "./r2-objects.ts";
  * no meaning here (workerd has no filesystem) and is ignored.
  */
 export interface WorkerEnv {
+	/** The conversation families (`family:<ownerId>:<partitionId>` objects of `ConversationFamilyDO`); nothing routes chats to them yet. */
+	readonly FAMILY?: WorkerDONamespace;
+	/** Each owner's search index (`search:<ownerId>` objects of `UserIndexDO`). */
+	readonly USER_INDEX?: WorkerDONamespace;
+	/** The queue between a family's export and its owner's index; the Worker's `queue` handler consumes it. */
+	readonly SEARCH_QUEUE?: { send(message: unknown): Promise<unknown> };
 	readonly LIVE_RELAY?: WorkerDONamespace;
 	readonly MAINTENANCE?: WorkerDONamespace;
 	readonly RUNNER?: WorkerDONamespace;

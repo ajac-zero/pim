@@ -190,7 +190,8 @@ async function announceReplies(app: App, pool: Pool, now: Date): Promise<number>
 			await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET notified_response_at = $2 WHERE public_chat_id = $1", [row.public_chat_id, at]));
 			continue;
 		}
-		const said = await app.db.owner(owner, async (tx) => {
+		const kept = await app.keptChats?.(owner, row.public_chat_id as string);
+		const said = kept ? lastSaid(await kept.entries(80)) : await app.db.owner(owner, async (tx) => {
 			const { rows: entries } = await tx.query("SELECT record FROM pim_runtime.entries WHERE owner_id = $1 AND conversation_id = (SELECT conversation_id FROM pim_runtime.conversation_partitions WHERE owner_id = $1 AND public_chat_id = $2) ORDER BY id DESC LIMIT 80", [owner, row.public_chat_id]);
 			return lastSaid(entries.map((e) => JSON.parse(e.record)));
 		});

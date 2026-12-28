@@ -1,7 +1,9 @@
 import { createFetchGate } from "@pim/app/gate";
-import { liveFetchSnapshot } from "@pim/live/server/ws-server";
 import { workerCompatRoutes } from "./routes.ts";
+import { searchRoutes } from "./search.ts";
+import { relayChatChanges } from "./family/changes.ts";
 import { gateBefore } from "@pim/server/limits";
+import { snapshotRoutes } from "@pim/server/gate-extras";
 import { databaseUrlOf, envRecordOf, ingressTrusted, publicUrlOf, workerPool, type WorkerEnv } from "./env.ts";
 import { LIVE_PATHS, OUTPOST_PATHS } from "./do/live-relay.ts";
 import { liveRelayNameFor, runnerNameFor, runtimeOf, wakeObject, wakeRunner } from "./runtime.ts";
@@ -17,7 +19,7 @@ function gateOf(env: WorkerEnv): ReturnType<typeof createFetchGate> {
 		const { app } = runtimeOf(env);
 		gate = createFetchGate(app, {
 			publicUrl: publicUrlOf(env),
-			first: workerCompatRoutes(envRecordOf(env), env.SANDBOXD),
+			first: [...searchRoutes(env), ...snapshotRoutes(runtimeOf(env).pool), ...workerCompatRoutes(envRecordOf(env), env.SANDBOXD)],
 			before: gateBefore(app, envRecordOf(env)),
 		});
 		gates.set(env, gate);
@@ -107,8 +109,8 @@ export async function workerFetch(request: Request, env: WorkerEnv, ctx?: Worker
 		response = json({ ok: true });
 	} else if (url.pathname.startsWith("/snapshot/") || url.pathname.startsWith("/api/snapshot/")) {
 		// The web app reads `/api/snapshot/...`; the Node deployments' ingress strips the `/api`, which a Worker has no ingress to do.
-		const snapshotRequest = url.pathname.startsWith("/api/") ? new Request(new URL(url.pathname.slice(4) + url.search, url), request) : request;
-		response = await liveFetchSnapshot(runtimeOf(env).hub, runtimeOf(env).pool, snapshotRequest);
+		const snapshotRequest = url.pathname.startsWith("/api/") ? request : new Request(new URL(`/api${url.pathname}${url.search}`, url), request);
+		response = await gateOf(env)(snapshotRequest);
 	} else {
 		response = await gateOf(env)(request);
 	}
@@ -118,7 +120,9 @@ export async function workerFetch(request: Request, env: WorkerEnv, ctx?: Worker
 		// Resolving the owner authenticates again, so it runs inside the wake: the answer never waits on it.
 		const wake = (async () => {
 			const ownerId = sayOwnerId ?? (await (deps.ownerOfMutating ?? defaultOwnerOfMutating)(env, request).catch(() => undefined));
-			await Promise.all([wakeRunner(env, ownerId), wakeObject(env, env.MAINTENANCE, "maintenance", "/wake")]);
+			// A title, Done, an agent or a delete this request changed reaches the families that hold those chats; maintenance retries what fails.
+			const relay = ownerId ? relayChatChanges(env, ownerId).catch((error: unknown) => console.error("chat changes", (error as Error)?.name)) : undefined;
+			await Promise.all([wakeRunner(env, ownerId), wakeObject(env, env.MAINTENANCE, "maintenance", "/wake"), relay]);
 		})().catch(() => undefined);
 		if (ctx) ctx.waitUntil(wake);
 		else void wake;

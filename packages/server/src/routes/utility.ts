@@ -11,7 +11,7 @@ import { createModels, type Message } from "@earendil-works/pi-ai";
 import type { App } from "@pim/app/app";
 import { PimError } from "@pim/app/errors";
 import type { Principal } from "@pim/contracts/identity";
-import { transcriptPage } from "@pim/live/projections/snapshots";
+import { chatPage } from "../chat-pages.ts";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { HANDOFF, INTRODUCTION, isReplyReminder, replyOfProjected, sentOfCall, type TranscriptMessage } from "@pim/shared/transcript";
 import { priceOf } from "../model-prices.ts";
@@ -370,7 +370,7 @@ export function suggestionsIn(answer: string): string[] {
 
 /** A chat's conversation as the utility model reads it, as the person who owns it; empty until something has been said in it. */
 export async function chatConversation(app: App, p: Principal, chatId: string, limit = 6000): Promise<string> {
-	return conversationText((await transcriptPage(app.db.pool, p.ownerId, chatId)).messages, limit);
+	return conversationText((await chatPage(app, p.ownerId, chatId)).messages, limit);
 }
 
 /**

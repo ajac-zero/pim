@@ -7,7 +7,8 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "pim",
 	"main": "src/index.ts",
-	"compatibility_date": "2025-04-01",
+	// pi-durable uses `FinalizationRegistry` as it loads, which workerd has from 2025-05-05.
+	"compatibility_date": "2025-05-05",
 	"compatibility_flags": ["nodejs_compat"],
 	"durable_objects": {
 		"bindings": [
@@ -17,7 +18,11 @@
 			// Codemode's sandboxd sidecar, per owner, on Cloudflare Containers (below).
 			// Delete this binding and the containers block, and set PIM_SANDBOXD_URL
 			// instead, to run codemode on an externally deployed sidecar.
-			{ "name": "SANDBOXD", "class_name": "SandboxdContainerDO" }
+			{ "name": "SANDBOXD", "class_name": "SandboxdContainerDO" },
+			// A conversation family's agent in its own object, and each owner's search index over them.
+			// Every new chat is kept in a family object; earlier chats stay in PostgreSQL.
+			{ "name": "FAMILY", "class_name": "ConversationFamilyDO" },
+			{ "name": "USER_INDEX", "class_name": "UserIndexDO" }
 		]
 	},
 	"migrations": [
@@ -28,8 +33,21 @@
 		{
 			"tag": "v2",
 			"new_sqlite_classes": ["SandboxdContainerDO"]
+		},
+		{
+			"tag": "v3",
+			"new_sqlite_classes": ["ConversationFamilyDO"]
+		},
+		{
+			"tag": "v4",
+			"new_sqlite_classes": ["UserIndexDO"]
 		}
 	],
+	// The families' search export (`wrangler queues create pim-search`, README §1).
+	"queues": {
+		"producers": [{ "binding": "SEARCH_QUEUE", "queue": "pim-search" }],
+		"consumers": [{ "queue": "pim-search", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 5 }]
+	},
 	"containers": [
 		{
 			// Each owner's sandboxd sidecar as a container behind SandboxdContainerDO

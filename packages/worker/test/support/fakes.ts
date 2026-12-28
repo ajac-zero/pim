@@ -87,6 +87,9 @@ export class FakeDOStorage implements WorkerDOStorage {
 		this.alarm = null;
 		this.alarmCalls.push(null);
 	}
+	async deleteAll(): Promise<void> {
+		this.entries.clear();
+	}
 	async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
 		return new Map([...this.entries].filter(([key]) => key.startsWith(options?.prefix ?? "")));
 	}
@@ -170,6 +173,9 @@ export class FakeDOContext implements WorkerDOState {
 
 	async blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
 		return callback();
+	}
+	waitUntil(promise: Promise<unknown>): void {
+		promise.catch(() => undefined);
 	}
 	acceptWebSocket(socket: WorkerWebSocket, tags?: string[]): void {
 		this.accepted.set(socket, [...(tags ?? [])]);

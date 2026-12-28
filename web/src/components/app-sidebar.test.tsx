@@ -638,3 +638,78 @@ it("names Agents above the chats, and opens it from there", async () => {
   await waitFor(() => expect(agents.getAttribute("aria-current")).toBe("page"));
   expect(chatLinks()).toEqual(["a"]);
 });
+
+it("adds matches found in messages to those found by title, and says when they may be incomplete", async () => {
+  const answers: Record<string, unknown> = {
+    tide: {
+      hits: [
+        { chatId: "tide tables", title: "tide tables", archived: false },
+        {
+          chatId: "boats",
+          title: "boats",
+          messageId: "7",
+          snippet: "the spring tide is on friday",
+          archived: false,
+        },
+      ],
+      index: {
+        complete: false,
+        behind: { lagging: 1 },
+        unindexedChats: 0,
+        changesPending: false,
+      },
+    },
+  };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://pim.test");
+    if (url.pathname !== "/api/search") {
+      return new Response("{}", { status: 404 });
+    }
+    const answer = answers[url.searchParams.get("q") ?? ""];
+    return answer
+      ? Response.json(answer)
+      : Response.json({ error: "search_unavailable" }, { status: 503 });
+  });
+  setup({ sessions: [chat("tide tables"), chat("boats"), chat("other")] });
+  fireEvent.click(await screen.findByRole("button", { name: "Search chats" }));
+  const field = screen.getByRole("textbox", { name: "Search chats" });
+  fireEvent.change(field, { target: { value: "tide" } });
+  const found = await screen.findByRole("region", { name: "In messages" });
+  // The title match stays where it is, and is not repeated for its title alone.
+  expect(chatLinks()).toEqual([
+    "tide tables",
+    "boatsthe spring tide is on friday",
+  ]);
+  expect(within(found).getByRole("status").textContent).toBe(
+    "Recent messages may not be searched yet.",
+  );
+
+  // A match found only in messages is not announced as no match.
+  answers.spring = answers.tide;
+  fireEvent.change(field, { target: { value: "spring" } });
+  await screen.findByText("the spring tide is on friday");
+  await waitFor(() =>
+    expect(screen.queryByText("No chats match your search.")).toBeNull(),
+  );
+
+  // The index not answering leaves title matching as it is.
+  fireEvent.change(field, { target: { value: "other" } });
+  await screen.findByText(
+    "Message search isn't answering. Titles still match.",
+  );
+  expect(chatLinks()).toEqual(["other"]);
+});
+
+it("shows nothing about messages where this Pim has no message index", async () => {
+  vi.stubGlobal("fetch", async () =>
+    Response.json({ error: "capability_unavailable" }, { status: 501 }),
+  );
+  setup({ sessions: [chat("boats")] });
+  fireEvent.click(await screen.findByRole("button", { name: "Search chats" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Search chats" }), {
+    target: { value: "boats" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  expect(screen.queryByRole("region", { name: "In messages" })).toBeNull();
+  expect(chatLinks()).toEqual(["boats"]);
+});

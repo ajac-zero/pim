@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 import type { App } from "@pim/app/app";
 import type { Principal } from "@pim/contracts/identity";
-import { transcriptPage } from "@pim/live/projections/snapshots";
+import { chatPage } from "./chat-pages.ts";
 import { conversationText } from "./routes/utility.ts";
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
@@ -29,7 +29,7 @@ export function chatTools(deps: { ownerId: string; read: Define }): ToolRegistra
 				? (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT title FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL AND kind <> 'visit'", [id])).rows))[0]
 				: undefined;
 			if (!chat) return text(`The person has no chat with id ${a.id}.`, true);
-			const said = conversationText((await transcriptPage(app.db.pool, ownerId, id)).messages, READ_CHAT_CHARS);
+			const said = conversationText((await chatPage(app, ownerId, id)).messages, READ_CHAT_CHARS);
 			return text(`Chat${chat.title ? ` "${chat.title}"` : ""}:\n\n${said || "(nothing was said)"}`);
 		},
 	);

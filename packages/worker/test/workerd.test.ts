@@ -1,7 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Miniflare } from "miniflare";
-import { buildWorker } from "./support/build.ts";
+import { buildWorker, compatibilityDate } from "./support/build.ts";
 
 /**
  * The local workerd proof: the wrangler-built bundle loaded by Miniflare, its Durable
@@ -28,7 +28,7 @@ beforeAll(async () => {
 		],
 		modulesRoot: dir,
 		compatibilityFlags: ["nodejs_compat"],
-		compatibilityDate: "2025-04-01",
+		compatibilityDate,
 		durableObjects: { LIVE_RELAY: "LiveRelayDO", MAINTENANCE: "MaintenanceDO", RUNNER: "RunnerDO" },
 		r2Buckets: ["OBJECTS"],
 		bindings: { PIM_DATABASE_URL: "postgres://pim:pim@127.0.0.1:1/pim", PIM_PUBLIC_URL: "http://localhost:8787" },
@@ -59,10 +59,10 @@ describe("the bundle in workerd", () => {
 		expect(ready.status).toBe(503);
 	});
 
-	it("routes /snapshot reads to the live handler", async () => {
+	it("routes /snapshot reads to the snapshot routes", async () => {
 		const res = await mf.dispatchFetch("http://localhost/snapshot/sidebar", { headers: { cookie: "pim_session=probe" } });
 		expect(res.status).toBe(500);
-		expect(await res.json()).toEqual({ error: "Unavailable" });
+		expect(await res.json()).toMatchObject({ error: "internal" });
 	});
 
 	it("serves the Durable Objects' status endpoints", async () => {

@@ -1,7 +1,5 @@
 import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord/json";
-import { applyImmutableBatches } from "@earendil-works/chord/delta";
 import {
 	type ConversationId,
 	type ConversationQuery,
@@ -28,31 +26,42 @@ import {
 	type SubmissionRecord,
 	type TaskId,
 	type TaskQuery,
-	type TaskRecord,
 } from "@earendil-works/pi-durable";
 import type { PartitionLease } from "@pim/contracts/runtime-seam";
 import pg from "pg";
 import { type Db, SCHEMA, setLocalSql } from "./db.ts";
 import { AmbiguousCommit, OwnershipLost, StorageRejected } from "./errors.ts";
 import type { EntryMedia } from "./entry-media.ts";
-import { IdAllocator } from "./ids.ts";
+import { IdAllocator } from "./id-allocator.ts";
+import { pgIdSource } from "./ids.ts";
+import {
+	aliveAt,
+	type AmbiguousOutcome,
+	type AnyTask,
+	type Batch,
+	changedDocumentIds,
+	copyAsCreate,
+	type DocContent,
+	docRecord,
+	documentActions,
+	type DocumentWrite,
+	ident,
+	identOrNull,
+	isCurrentOnly,
+	pageOf,
+	parse,
+	prepareBatch,
+	replayDocument,
+	scanStart,
+	scopeIdOf,
+} from "./records.ts";
+
+export type { AmbiguousOutcome } from "./records.ts";
 
 const S = SCHEMA;
 const MAX_ID = Number.MAX_SAFE_INTEGER;
 /** The shape version of `runtime_outbox` payloads; a projector reads it before it reads a payload. */
 export const PROJECTION_VERSION = 1;
-
-/**
- * An indexed string (a task or document kind, a document key, a request id) as it is stored: any JavaScript string,
- * lone surrogates included, becomes text PostgreSQL accepts, and two different strings never become the same text.
- */
-export const ident = (value: string): string => (value.isWellFormed() ? `w:${value}` : `j:${JSON.stringify(value)}`);
-const identOrNull = (value: string | undefined): string | null => (value === undefined ? null : ident(value));
-const parse = <T>(text: string): T => JSON.parse(text) as T;
-
-type AnyTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
-type DocumentWrite = Extract<StorageWrite, { type: "document.create" | "document.copy" | "document.change" | "document.retire" }>;
-type DocContent = Extract<StorageWrite, { type: "document.change" }>["content"];
 
 /** What a storage needs to know about the lease that lets it commit: who holds it, at which epoch, and whether it still looks valid locally. */
 export interface OwnerFence extends Pick<PartitionLease, "holderId" | "epoch"> {
@@ -111,7 +120,7 @@ export class PgPiStorage implements Storage {
 		this.#beforeCommit = options.beforeCommit;
 		this.#onFault = options.onFault;
 		this.#media = options.media;
-		this.#ids = new IdAllocator(this.db, this.ownerId, () => ({ partitionId: this.partitionId, epoch: this.fence.epoch }), options.idBlockSize);
+		this.#ids = new IdAllocator(pgIdSource(this.db, this.ownerId, () => ({ partitionId: this.partitionId, epoch: this.fence.epoch })), options.idBlockSize);
 	}
 
 	/**
@@ -472,23 +481,6 @@ const CHAIN = `WITH RECURSIVE chain(conversation_id, upper) AS (
 	WHERE c.parent_conversation_id IS NOT NULL AND LEAST(chain.upper, c.parent_at) >= $3::bigint
 )`;
 
-function scanStart(requested: ScanOrder | undefined, cursor: Cursor | undefined, fallback: ScanOrder): { order: ScanOrder; after: number | undefined } {
-	if (requested !== undefined && requested !== "ascending" && requested !== "descending") throw new TypeError(`Invalid scan order: ${String(requested)}`);
-	if (cursor === undefined) return { order: requested ?? fallback, after: undefined };
-	const { after, order: stored } = cursor;
-	if (typeof after !== "number" || !Number.isSafeInteger(after)) throw new TypeError("Invalid storage cursor");
-	if (stored !== undefined && stored !== "ascending" && stored !== "descending") throw new TypeError("Invalid storage cursor");
-	const order = stored ?? fallback;
-	if (requested !== undefined && requested !== order) throw new TypeError(`The cursor continues a ${order} scan; the query asks for ${requested}`);
-	return { order, after };
-}
-
-function pageOf<T extends { id: number }>(values: T[], limit: number, order: ScanOrder): Page<T, Cursor> {
-	if (values.length <= limit) return { items: values };
-	const items = values.slice(0, limit);
-	return { items, next: { after: items.at(-1)?.id ?? 0, order } };
-}
-
 /** Accumulates a parameterized WHERE over owner and partition; undefined filters add nothing. */
 class Where {
 	readonly values: unknown[] = [];
@@ -516,27 +508,14 @@ class Where {
 
 type DocRow = {
 	id: string;
-	kind: string;
-	doc_key: string | null;
 	created_at: string;
 	retired_at: string | null;
 	scope_kind: string;
-	scope_id: string | null;
 	history: string | null;
 	record: string;
 };
 
 const alive = (point: string): string => `(${point}::bigint IS NULL AND retired_at IS NULL OR created_at <= ${point}::bigint AND (retired_at IS NULL OR ${point}::bigint < retired_at))`;
-
-function scopeIdOf(scope: DocumentRecord["scope"]): number | undefined {
-	return scope.kind === "conversation" ? scope.conversationId : scope.kind === "task" ? scope.taskId : undefined;
-}
-
-function docRecord(row: DocRow): DocumentRecord {
-	return { ...parse<Record<string, unknown>>(row.record), createdAt: Number(row.created_at), ...(row.retired_at === null ? {} : { retiredAt: Number(row.retired_at) }) } as unknown as DocumentRecord;
-}
-
-const isCurrentOnly = (record: { scope: { kind: string }; history?: string }): boolean => record.scope.kind !== "conversation" || record.history === "latest";
 
 type Exec = (text: string, values: unknown[]) => Promise<pg.QueryResultRow[]>;
 
@@ -546,9 +525,7 @@ async function materialize(exec: Exec, ownerId: string, partitionId: string, id:
 	const row = found[0];
 	if (row === undefined) return undefined;
 	const record = docRecord(row);
-	if (at !== "current" && isCurrentOnly(record)) throw new Error(`Document ${id} does not retain historical content`);
-	const aliveNow = at === "current" ? record.retiredAt === undefined : record.createdAt <= at && (record.retiredAt === undefined || at < record.retiredAt);
-	if (!aliveNow) return undefined;
+	if (!aliveAt(record, at)) return undefined;
 	const bound = at === "current" ? MAX_ID : at;
 	const revisions = (await exec(
 		`SELECT seq, kind, version, content FROM ${S}.document_revisions
@@ -557,31 +534,8 @@ async function materialize(exec: Exec, ownerId: string, partitionId: string, id:
 		 ORDER BY seq`,
 		[ownerId, id, bound],
 	)) as { seq: string; kind: "base" | "delta"; version: number; content: string }[];
-	const base = revisions[0];
-	if (base?.kind !== "base") throw new Error(`Document ${id} is missing a required base`);
-	const deltas = revisions.slice(1);
-	for (const delta of deltas) {
-		if (delta.kind !== "delta" || delta.version !== base.version) throw new Error(`Document ${id} crosses a stored version boundary without a base`);
-	}
-	const value = applyImmutableBatches(parse(base.content) as never, (function* () {
-		for (const delta of deltas) yield parse(delta.content) as never;
-	})());
-	return { record, version: base.version, value: value as StoredDocument["value"], deltasSinceBase: deltas.length };
+	return replayDocument(record, revisions);
 }
-
-// ---- commit preparation ----
-
-type Batch = {
-	count: number;
-	conversations: ConversationRecord[];
-	entries: EntryRecord[];
-	tasks: AnyTask[];
-	submissions: SubmissionRecord[];
-	documents: DocumentWrite[];
-	changes: unknown[];
-	/** The largest record id the batch writes. */
-	maxId: number;
-};
 
 function rejection(error: unknown): unknown {
 	if (error instanceof StorageRejected) return error;
@@ -589,62 +543,6 @@ function rejection(error: unknown): unknown {
 		return new StorageRejected("Document address already has a current incarnation", { cause: error });
 	}
 	return error;
-}
-
-/** Split a batch by record type, keeping the last write of a task or submission written twice, and check what needs no database. */
-function prepareBatch(writes: readonly StorageWrite[]): Batch {
-	const batch: Batch = { count: writes.length, conversations: [], entries: [], tasks: [], submissions: [], documents: [], changes: [], maxId: 0 };
-	const tasks = new Map<number, AnyTask>();
-	const submissions = new Map<number, SubmissionRecord>();
-	const claimed = new Map<number, string>();
-	const claim = (id: number, table: string): void => {
-		if (id > batch.maxId) batch.maxId = id;
-		const earlier = claimed.get(id);
-		if (table === "conversation" || table === "entry" || table === "document") {
-			if (earlier !== undefined) throw new StorageRejected(`ID ${id} is written more than once`);
-		} else if (earlier !== undefined && earlier !== table) {
-			throw new StorageRejected(`ID ${id} is written as two record types`);
-		}
-		claimed.set(id, table);
-	};
-	for (const write of writes) {
-		switch (write.type) {
-			case "conversation":
-				claim(write.value.id, "conversation");
-				batch.conversations.push(write.value);
-				batch.changes.push({ type: "conversation", id: write.value.id, conversationId: write.value.id });
-				break;
-			case "entry":
-				claim(write.value.id, "entry");
-				batch.entries.push(write.value);
-				batch.changes.push({ type: "entry", id: write.value.id, conversationId: write.value.conversationId, kind: write.value.kind });
-				break;
-			case "task":
-				claim(write.value.id, "task");
-				tasks.set(write.value.id, write.value);
-				batch.changes.push({ type: "task", id: write.value.id, conversationId: write.value.conversationId, kind: write.value.kind, status: write.value.state.status });
-				break;
-			case "submission":
-				claim(write.value.id, "submission");
-				submissions.set(write.value.id, write.value);
-				batch.changes.push({ type: "submission", id: write.value.id, conversationId: write.value.conversationId, status: write.value.status });
-				break;
-			case "document.create":
-			case "document.copy":
-				claim(write.record.id, "document");
-				batch.documents.push(write);
-				batch.changes.push({ type: write.type, id: write.record.id, ...(write.record.scope.kind === "conversation" ? { conversationId: write.record.scope.conversationId } : {}) });
-				break;
-			case "document.change":
-			case "document.retire":
-				batch.documents.push(write);
-				batch.changes.push({ type: write.type, id: write.id });
-				break;
-		}
-	}
-	batch.tasks = [...tasks.values()];
-	batch.submissions = [...submissions.values()];
-	return batch;
 }
 
 /** Record every new id in the owner-wide table; a duplicate of another record's id fails the batch. */
@@ -767,18 +665,12 @@ async function writeSubmissions(client: pg.PoolClient, t: string, p: string, bat
 	);
 }
 
-type DocAction = { create?: DocumentWrite & { type: "document.create" }; content?: DocContent; retire: boolean };
-
 async function writeDocuments(client: pg.PoolClient, t: string, p: string, batch: Batch, seq: number): Promise<void> {
 	if (batch.documents.length === 0) return;
 	const exec: Exec = async (text, values) => (await client.query(text, values)).rows;
 	// Copies read the source as committed before this batch.
 	const resolved: DocumentWrite[] = [];
-	const changed = new Set<number>();
-	for (const write of batch.documents) {
-		if (write.type === "document.create" || write.type === "document.copy") changed.add(write.record.id);
-		else changed.add(write.id);
-	}
+	const changed = changedDocumentIds(batch.documents);
 	for (const write of batch.documents) {
 		if (write.type !== "document.copy") {
 			resolved.push(write);
@@ -786,40 +678,14 @@ async function writeDocuments(client: pg.PoolClient, t: string, p: string, batch
 		}
 		try {
 			if (changed.has(write.source.id)) throw new Error(`Fork source document ${write.source.id} is changed in the copy batch`);
-			const stored = await materialize(exec, t, p, write.source.id, write.source.at);
-			if (stored === undefined) throw new Error(`Fork source document ${write.source.id} cannot be read`);
-			const a = stored.record;
-			const b = write.record;
-			if (a.scope.kind !== "conversation" || b.scope.kind !== "conversation" || a.kind !== b.kind || a.key !== b.key || a.history !== b.history || a.fork !== b.fork) {
-				throw new Error(`Fork source document ${write.source.id} does not match the copied record`);
-			}
-			resolved.push({ type: "document.create", record: write.record, content: { kind: "base", version: stored.version, value: stored.value } });
+			resolved.push(copyAsCreate(write, await materialize(exec, t, p, write.source.id, write.source.at)));
 		} catch (error) {
 			if (error instanceof StorageRejected) throw error;
 			throw new StorageRejected(`Document copy ${write.record.id} was rejected`, { cause: error });
 		}
 	}
 
-	const actions = new Map<number, DocAction>();
-	for (const write of resolved) {
-		const id = write.type === "document.create" ? write.record.id : (write as { id: number }).id;
-		let action = actions.get(id);
-		if (action === undefined) {
-			action = { retire: false };
-			actions.set(id, action);
-		}
-		if (write.type === "document.create") {
-			if (action.create !== undefined || action.content !== undefined) throw new StorageRejected(`Document ${id} has more than one content command`);
-			action.create = write;
-			action.content = write.content;
-		} else if (write.type === "document.change") {
-			if (action.content !== undefined) throw new StorageRejected(`Document ${id} has more than one content command`);
-			action.content = write.content;
-		} else if (write.type === "document.retire") {
-			if (action.retire) throw new StorageRejected(`Document ${id} is retired more than once`);
-			action.retire = true;
-		}
-	}
+	const actions = documentActions(resolved);
 
 	const existingIds = [...actions].filter(([, a]) => a.create === undefined).map(([id]) => id);
 	const existing = new Map<number, DocRow & { last_version: number | null }>();
@@ -883,8 +749,6 @@ async function insertRevision(client: pg.PoolClient, t: string, p: string, id: n
 }
 
 // ---- ambiguous commit reconciliation ----
-
-export type AmbiguousOutcome = { readonly committed: true; readonly seq: number } | { readonly committed: false };
 
 /**
  * Find out whether a batch whose COMMIT acknowledgement was lost landed. A commit takes the partition row as its first

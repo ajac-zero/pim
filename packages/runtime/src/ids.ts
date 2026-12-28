@@ -1,12 +1,8 @@
-import type { Id } from "@earendil-works/pi-durable";
 import { type Db, SCHEMA } from "./db.ts";
+import type { IdBlock, IdSource } from "./id-allocator.ts";
 
 const S = SCHEMA;
 export const MAX_SAFE_ID = Number.MAX_SAFE_INTEGER;
-export const DEFAULT_BLOCK_SIZE = 256;
-
-/** The block of ids a partition's owner holds, [next, last]. */
-export type IdBlock = { first: number; last: number };
 
 /** Lease `size` ids from the owner's sequence. Ids a holder does not use are gaps; they are never reissued. */
 export async function leaseIdBlock(db: Db, ownerId: string, size: number, holder?: { partitionId: string; epoch: bigint }): Promise<IdBlock> {
@@ -46,63 +42,10 @@ export async function seedIdHighWater(db: Db, ownerId: string, max: number): Pro
 	});
 }
 
-/**
- * Mints ids from a block, leasing a new one when it runs out. Active token streams in different partitions draw from
- * their own blocks, so minting touches the shared allocator row once per `size` ids, not once per id. An allocator is
- * dropped when its storage closes: the next owner leases a fresh, higher block, which keeps ids increasing per partition.
- */
-export class IdAllocator {
-	readonly #db: Db;
-	readonly #ownerId: string;
-	readonly #size: number;
-	readonly #holder: () => { partitionId: string; epoch: bigint } | undefined;
-	#block: IdBlock | undefined;
-	#next = 0;
-	#leasing: Promise<void> | undefined;
-	#ceiling = 0;
-
-	constructor(db: Db, ownerId: string, holder: () => { partitionId: string; epoch: bigint } | undefined, size = DEFAULT_BLOCK_SIZE) {
-		this.#db = db;
-		this.#ownerId = ownerId;
-		this.#holder = holder;
-		this.#size = size;
-	}
-
-	/** Start from the owner's current high-water mark: every id already committed is at or below it. */
-	startAt(highWater: number): void {
-		this.#ceiling = Math.max(this.#ceiling, highWater);
-	}
-
-	/** The largest id this allocator knows the owner sequence has already passed. */
-	get ceiling(): number {
-		return this.#ceiling;
-	}
-
-	/**
-	 * Ids at or above the owner's high-water mark were committed from outside this allocator's blocks (an import, or a
-	 * caller's explicit id). Raise the mark past them, and drop the local block so the next id is minted above them.
-	 */
-	async observe(max: number): Promise<void> {
-		if (max <= this.#ceiling) return;
-		await seedIdHighWater(this.#db, this.#ownerId, max);
-		this.#ceiling = max;
-		this.#block = undefined;
-	}
-
-	async mint<I extends Id<string>>(): Promise<I> {
-		for (;;) {
-			const block = this.#block;
-			if (block !== undefined && this.#next <= block.last) return this.#next++ as I;
-			this.#leasing ??= leaseIdBlock(this.#db, this.#ownerId, this.#size, this.#holder())
-				.then((leased) => {
-					this.#block = leased;
-					this.#next = leased.first;
-					this.#ceiling = Math.max(this.#ceiling, leased.last);
-				})
-				.finally(() => {
-					this.#leasing = undefined;
-				});
-			await this.#leasing;
-		}
-	}
+/** The owner's sequence in PostgreSQL, as the allocator and the adapters outside PostgreSQL take it. `holder` is recorded beside each block. */
+export function pgIdSource(db: Db, ownerId: string, holder: () => { partitionId: string; epoch: bigint } | undefined = () => undefined): IdSource {
+	return {
+		lease: (size) => leaseIdBlock(db, ownerId, size, holder()),
+		seed: (max) => seedIdHighWater(db, ownerId, max),
+	};
 }

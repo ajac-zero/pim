@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use tungstenite::Message;
 
 use super::*;
+use crate::state::Popover;
 
 const DONE: &str = "/api/snapshot/sidebar?limit=50&done=1";
 
@@ -62,6 +63,10 @@ impl Socket {
 
 /// Signed in with the sidebar read and followed over Live, against a Pim whose answers are what `fake` says.
 fn boot(fake: Arc<Fake>) -> (Harness, Socket) {
+    boot_sized(fake, (1180.0, 1000.0))
+}
+
+fn boot_sized(fake: Arc<Fake>, size: (f32, f32)) -> (Harness, Socket) {
     let (url, socket) = Socket::serve();
     *fake.alias.lock().unwrap() = Some(url.clone());
     let scene = |s: &mut Pim| {
@@ -69,7 +74,7 @@ fn boot(fake: Arc<Fake>) -> (Harness, Socket) {
         // So that the list is known to be the engine's once it has chats.
         s.sidebar = Arc::default();
     };
-    let mut h = Harness::boot_with(fake, Arc::new(MemoryStore::new()), scene, false);
+    let mut h = Harness::boot_sized(fake, Arc::new(MemoryStore::new()), scene, false, size);
     h.rt.update(|s, _| {
         let client = s.client_for(Credentials::new(ServerUrl::parse(&url).unwrap(), TOKEN));
         s.attach(client);
@@ -258,6 +263,66 @@ fn an_open_done_chat_deleted_elsewhere_while_offline_leaves_the_list() {
     assert!(!h.has("sb-chat-old") && h.has("sb-chat-c5"));
     h.click("chats-filter-active");
     assert!(!h.has("sb-chat-old"));
+}
+
+/// An old Done chat from the second page of the list, left in a background tab. The Done view is never opened.
+fn old_done_chat_in_a_background_tab(size: (f32, f32)) -> (Harness, Socket) {
+    let fake = Fake::new();
+    let first = "/api/snapshot/sidebar?limit=50";
+    fake.answer("GET", first, 200, page(vec![chat("c1", "Plan the Lisbon trip", false, scenes::NOW)], Some("9:c1")));
+    fake.answer("GET", &format!("{first}&after=9%3Ac1"), 200, page(vec![chat("old", "Very old", true, 1)], None));
+    let (mut h, socket) = boot_sized(fake, size);
+    h.until("the older page", |s| s.session("old").is_some());
+    h.rt.update(|s, _| {
+        s.open_chat("old");
+        s.open_chat("c1");
+    });
+    h.frames(3);
+    // By the next read of the list it is further back than the first page.
+    h.fake.answer("GET", first, 200, page(vec![chat("c1", "Plan the Lisbon trip", false, scenes::NOW)], None));
+    (h, socket)
+}
+
+#[test]
+fn a_background_tab_reopened_elsewhere_while_offline_offers_mark_done_when_selected() {
+    let (mut h, socket) = old_done_chat_in_a_background_tab((1180.0, 1000.0));
+    h.fake.answer("GET", "/api/sessions/old", 200, json!({ "id": "old", "done": false }));
+    reconnect(&mut h, &socket);
+    missed(&socket);
+    h.until("the reopened chat", |s| s.session("old").is_some_and(|c| !c.done));
+
+    h.chord('2');
+    assert_eq!(h.rt.state.active_chat_id(), Some("old"));
+    let tree = h.rt.accessibility_json().to_string();
+    assert!(tree.contains("Mark done") && !tree.contains("Reopen chat"));
+    assert_eq!(h.rt.state.session("old").unwrap().display_title(), "Very old", "the tab keeps its title");
+    h.click("done-toggle");
+    h.until_sent("mark done", "POST", "/api/sessions/old/done", 1);
+    assert_eq!(h.fake.count("POST", "/api/sessions/old/reopen"), 0);
+}
+
+#[test]
+fn a_background_tab_deleted_elsewhere_while_offline_offers_neither_when_selected() {
+    // The wide window's session popover, and the narrow one's chat menu.
+    for size in [(1180.0, 1000.0), (390.0, 844.0)] {
+        let (mut h, socket) = old_done_chat_in_a_background_tab(size);
+        h.fake.answer("GET", "/api/sessions/old", 404, json!({ "error": "not_found" }));
+        reconnect(&mut h, &socket);
+        missed(&socket);
+        h.until("the deleted chat to go", |s| s.session("old").is_none());
+
+        h.chord('2');
+        assert_eq!(h.rt.state.active_chat_id(), Some("old"));
+        let gone = |h: &Harness| assert!(!h.has("done-toggle") && h.rt.state.session("old").is_none(), "the deleted chat is offered again");
+        every_frame(&mut h, gone, |_| true);
+        h.rt.update(|s, _| s.toggle_popover(Popover::SessionInfo));
+        h.frames(10);
+        assert!(h.has("pop-canvas-toggle"), "the menu is open");
+        gone(&h);
+        h.rt.update(|s, _| s.toggle_done());
+        h.frames(10);
+        assert_eq!(h.fake.count("POST", "/api/sessions/old/"), 0);
+    }
 }
 
 #[test]

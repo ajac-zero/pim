@@ -1112,6 +1112,13 @@ impl Pim {
         self.menu = None;
         self.pending_model = None;
         self.pending_thinking = None;
+        if let Some(conn) = &self.conn {
+            let chats = self.tabs.tabs.iter().filter_map(|t| match &t.kind {
+                TabKind::Chat { chat_id } => Some(chat_id.clone()),
+                _ => None,
+            });
+            conn.engine.hold(chats.collect());
+        }
         match self.tabs.active_tab().kind.clone() {
             TabKind::NewTab => {
                 self.chat = None;
@@ -1689,8 +1696,8 @@ impl Pim {
     }
 
     pub fn toggle_done(&mut self) {
-        let Some(id) = self.active_chat_id().map(str::to_string) else { return };
-        let done = self.session(&id).is_some_and(|s| s.done);
+        // A chat the list has no row for is not known to be Done or not, or even to exist still.
+        let Some((id, done)) = self.active_chat_id().and_then(|id| self.session(id)).map(|s| (s.id.clone(), s.done)) else { return };
         self.run(move |c| if done { c.reopen(&id) } else { c.mark_done(&id) }, |_, _, _| {});
     }
 

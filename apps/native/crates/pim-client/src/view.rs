@@ -52,7 +52,7 @@ impl SidebarState {
                 continue;
             }
             match self.sessions.iter().find(|s| s.id == row.chat_id) {
-                Some(known) if known.updated_at >= row.updated_at => {}
+                Some(known) if known.updated_at > row.updated_at || (known.updated_at == row.updated_at && !known.kept) => {}
                 _ => self.upsert(row),
             }
         }

@@ -2,7 +2,7 @@
 //! over HTTP, keeps recent chats in a cache and tells the UI what changed. It owns every socket, timer and request,
 //! so the UI thread never waits on the network. All its decisions are made by [`LiveCore`] and the `view` types.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use tungstenite::{Message as WsMessage, WebSocket};
 use crate::api::Client;
 use crate::error::Error;
 use crate::live::*;
-use crate::model::{ChatPage, SidebarPage};
+use crate::model::{ChatPage, Session, SidebarPage};
 use crate::view::*;
 
 /// How many messages the first page of a chat holds, and how many chats the sidebar loads.
@@ -82,6 +82,7 @@ enum Msg {
     Stop,
     Probe,
     Forget(String),
+    Hold(Vec<String>),
     Snapshot { topic: String, ask: u64, reason: SnapshotReason, result: Box<Result<Loaded, Error>> },
     SidebarOlder { epoch: u64, page: SidebarPage },
     LoadDone { token: u64, query: String, after: Option<String> },
@@ -91,10 +92,10 @@ enum Msg {
 }
 
 enum Loaded {
-    /// The first page, and Pim's word on an open chat that is not on it: whether it is Done, or `None` when it is gone.
+    /// The first page, and Pim's word on each open chat that is not on it: whether it is Done, or `None` when it is gone.
     Sidebar {
         page: Box<SidebarPage>,
-        open: Option<(String, Option<bool>)>,
+        said: HashMap<String, Option<bool>>,
     },
     Chat(Box<ChatPage>),
 }
@@ -141,6 +142,12 @@ impl Engine {
     /// Reads a page of the Done chats into the sidebar's list, and answers with [`Event::DonePage`] naming `token`.
     pub fn load_done(&self, token: u64, query: &str, after: Option<&str>) {
         let _ = self.tx.send(Msg::LoadDone { token, query: query.to_string(), after: after.map(str::to_string) });
+    }
+
+    /// The chats open in tabs. A list read again keeps the row of each one that is not on its first page, once Pim has
+    /// said it is still there and whether it is Done.
+    pub fn hold(&self, chats: Vec<String>) {
+        let _ = self.tx.send(Msg::Hold(chats));
     }
 
     /// Asks the server for something that is not a topic, such as watching a file. Dropped when the socket is not open.
@@ -192,6 +199,8 @@ struct Inner {
     /// Counts the sidebar's snapshots: a page asked for under an older one may hold what has since changed.
     epoch: u64,
     chat: Option<ChatView>,
+    /// The chats open in tabs.
+    tabs: Vec<String>,
     cache: ChatCache,
     deleted: HashSet<String>,
     done: bool,
@@ -224,6 +233,7 @@ impl Inner {
             sidebar_loaded: false,
             epoch: 0,
             chat: None,
+            tabs: Vec::new(),
             cache: ChatCache::new(CHAT_CACHE_SIZE),
             deleted: HashSet::new(),
             done: false,
@@ -391,6 +401,7 @@ impl Inner {
                 self.cache.forget(&id);
                 self.deleted.insert(id);
             }
+            Msg::Hold(chats) => self.tabs = chats,
             Msg::Stop => {
                 let out = self.core.stop();
                 self.perform(out);
@@ -563,7 +574,7 @@ impl Inner {
         std::thread::spawn(move || {
             let result = match topic.strip_prefix("chat:") {
                 Some(id) => client.chat_page(id, CHAT_PAGE, None).map(|page| Loaded::Chat(Box::new(page))),
-                None => client.sidebar_page(SIDEBAR_PAGE, None).map(|page| Loaded::Sidebar { page: Box::new(page), open: None }),
+                None => client.sidebar_page(SIDEBAR_PAGE, None).map(|page| Loaded::Sidebar { page: Box::new(page), said: HashMap::new() }),
             };
             let _ = tx.send(Msg::Snapshot { topic, ask, reason, result: Box::new(result) });
         });
@@ -571,18 +582,23 @@ impl Inner {
 
     fn snapshot_arrived(&mut self, topic: &str, ask: u64, reason: SnapshotReason, result: Result<Loaded, Error>) {
         let outcome = match result {
-            Ok(Loaded::Sidebar { page, open }) => {
-                // An open chat from far back in the list is not on the first page. What was known of it may have changed
-                // while nothing was heard, so Pim is asked before the new list replaces the old.
-                let held = self.chat.as_ref().and_then(|c| self.sidebar.session(&c.id)).filter(|s| page.sessions.iter().all(|r| r.chat_id != s.id)).cloned();
-                if let Some(held) = &held
-                    && open.as_ref().is_none_or(|(id, _)| *id != held.id)
-                {
-                    let (client, tx, id, topic) = (self.client.clone(), self.tx.clone(), held.id.clone(), topic.to_string());
+            Ok(Loaded::Sidebar { page, mut said }) => {
+                // A chat open in a tab, or followed, from far back in the list is not on the first page. What was known of
+                // it may have changed while nothing was heard, so Pim is asked before the new list replaces the old.
+                let open: BTreeSet<&str> = self.tabs.iter().map(String::as_str).chain(self.chat.as_ref().map(|c| c.id.as_str())).collect();
+                let held: Vec<Session> =
+                    open.into_iter().filter(|id| page.sessions.iter().all(|r| r.chat_id != *id)).filter_map(|id| self.sidebar.session(id)).cloned().collect();
+                let unasked: Vec<String> = held.iter().filter(|s| !said.contains_key(&s.id)).map(|s| s.id.clone()).collect();
+                if !unasked.is_empty() {
+                    let (client, tx, topic) = (self.client.clone(), self.tx.clone(), topic.to_string());
                     std::thread::spawn(move || {
-                        let result = client.chat_done(&id).map(|done| Loaded::Sidebar { page, open: Some((id, done)) });
+                        let asked = unasked.into_iter().try_for_each(|id| -> Result<(), Error> {
+                            said.insert(id.clone(), client.chat_done(&id)?);
+                            Ok(())
+                        });
                         // A failure other than a refused token retries the whole snapshot.
-                        let result = result.map_err(|e| if e.is_unauthorized() { e } else { Error::Network(e.message()) });
+                        let result =
+                            asked.map(|()| Loaded::Sidebar { page, said }).map_err(|e| if e.is_unauthorized() { e } else { Error::Network(e.message()) });
                         let _ = tx.send(Msg::Snapshot { topic, ask, reason, result: Box::new(result) });
                     });
                     return;
@@ -591,21 +607,19 @@ impl Inner {
                 self.sidebar_loaded = true;
                 self.epoch += 1;
                 self.deleted.clear();
-                if let (Some(mut held), Some((_, done))) = (held, open) {
-                    match done {
+                for mut row in held {
+                    match said.get(&row.id).copied().flatten() {
                         Some(done) => {
-                            (held.done, held.busy, held.unread) = (done, false, false);
-                            // A millisecond older than it was, so that any row read from Pim since replaces it.
-                            held.updated_at -= 1;
-                            self.sidebar.sessions.push(held);
-                            self.sidebar.sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+                            (row.done, row.busy, row.unread, row.kept) = (done, false, false, true);
+                            self.sidebar.sessions.push(row);
                         }
                         None => {
-                            self.cache.forget(&held.id);
-                            self.deleted.insert(held.id);
+                            self.cache.forget(&row.id);
+                            self.deleted.insert(row.id);
                         }
                     }
                 }
+                self.sidebar.sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
                 self.load_older(page.next_after.clone());
                 if let Some(chat) = self.chat.as_mut() {
                     chat.busy = self.sidebar.session(&chat.id).is_some_and(|s| s.busy);

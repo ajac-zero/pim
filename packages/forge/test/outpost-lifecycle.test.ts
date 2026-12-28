@@ -10,6 +10,7 @@ import { RoutingComputeProvider, type ComputeProvider } from "../src/compute";
 import { AutosaveError, inspectWorkspaceState } from "../src/checkpoint";
 import { CHECKOUT_READY_FILE, prepareCheckout, unverifiedLinkedWorktrees, verifiedSiblingWorktreeBranches } from "../src/git-checkout";
 import { WorkspaceAgentComputeProvider } from "../src/workspace-agent";
+import type { TurnPort } from "../src/ports";
 import { execFileSync } from "node:child_process";
 import { ada, ScriptedPort, stack, startReq } from "./stack";
 
@@ -443,18 +444,27 @@ describe("an executed Outpost thread's retained workspace", () => {
 			return new WorkspaceAgentComputeProvider(new OutpostWorkspaceProvider({ transport: engineTransport(wtEngine), id: providerId }));
 		});
 		try {
-			const port = new ScriptedPort([
-				async (turn) => {
-					const r = await wtRouting.exec(turn.workspace!, ["sh", "-c", "printf 'from-a\\n' > a.txt && git add a.txt && git commit -qm 'commit a' && printf 'dirty-a' > scratch-a.txt"], { cwd: "/workspace/repo" });
-					if (r.code !== 0) throw new Error(`turn A failed: ${r.stderr}`);
-					return { outcome: "completed", text: "thread A done" };
-				},
-				async (turn) => {
-					const r = await wtRouting.exec(turn.workspace!, ["sh", "-c", "printf 'from-b\\n' > b.txt && git add b.txt && git commit -qm 'commit b' && printf 'dirty-b' > scratch-b.txt"], { cwd: "/workspace/repo" });
-					if (r.code !== 0) throw new Error(`turn B failed: ${r.stderr}`);
-					return { outcome: "completed", text: "thread B done" };
-				},
+			const f = s.forgeWith({ compute: wtRouting, repoDir: undefined });
+			const a = await f.start(ada, startReq("wt-thread-a", { harness: "claude-code", pool: "outpost-ada-pc" }));
+			const b = await f.start(ada, startReq("wt-thread-b", { harness: "claude-code", pool: "outpost-ada-pc" }));
+			const labels = new Map([
+				[a.threadId, "a"],
+				[b.threadId, "b"],
 			]);
+			// Dispatch by threadId rather than FIFO order because a and b step concurrently via Promise.all.
+			const port: TurnPort = {
+				run: async (turn) => {
+					const tag = labels.get(turn.threadId);
+					if (!tag) throw new Error(`unexpected threadId: ${turn.threadId}`);
+					const r = await wtRouting.exec(
+						turn.workspace!,
+						["sh", "-c", `printf 'from-${tag}\\n' > ${tag}.txt && git add ${tag}.txt && git commit -qm 'commit ${tag}' && printf 'dirty-${tag}' > scratch-${tag}.txt`],
+						{ cwd: "/workspace/repo" },
+					);
+					if (r.code !== 0) throw new Error(`turn ${tag.toUpperCase()} failed: ${r.stderr}`);
+					return { outcome: "completed", text: `thread ${tag.toUpperCase()} done` };
+				},
+			};
 			const w = s.worker({
 				repoDir: undefined,
 				turns: { "claude-code": port },
@@ -465,10 +475,7 @@ describe("an executed Outpost thread's retained workspace", () => {
 				computeForThread: (t) => wtRouting.resolve(`outpost:${t.ownerId}:${String(t.placement!.computerId)}`)!,
 				computeForHandle: (h) => wtRouting.resolve(h.provider),
 			});
-			const f = s.forgeWith({ compute: wtRouting, repoDir: undefined });
 
-			const a = await f.start(ada, startReq("wt-thread-a", { harness: "claude-code", pool: "outpost-ada-pc" }));
-			const b = await f.start(ada, startReq("wt-thread-b", { harness: "claude-code", pool: "outpost-ada-pc" }));
 			await Promise.all([w.step(a.threadId), w.step(b.threadId)]);
 
 			const rowA = (await s.store.get(a.threadId))!;

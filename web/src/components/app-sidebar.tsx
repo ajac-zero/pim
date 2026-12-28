@@ -47,6 +47,7 @@ import {
   Trash2,
   X,
 } from "~/components/icons";
+import { MessageMatches } from "~/components/message-matches";
 import { ProfileMenu } from "~/components/profile-popover";
 import { Shortcut } from "~/components/shortcut";
 import { BotRequests, iconButtonClass, Tip } from "~/components/sidebar-panels";
@@ -644,6 +645,14 @@ export function ChatsPanel({
                   activeId={activeId}
                   searching={!!search}
                   awaitingApproval={awaitingApproval}
+                  onNavigate={onNavigate}
+                />
+              )}
+              {searching && (
+                <MessageMatches
+                  search={search}
+                  listed={new Set(current.map((session) => session.id))}
+                  activeId={activeId}
                   onNavigate={onNavigate}
                 />
               )}

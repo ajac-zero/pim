@@ -114,18 +114,12 @@ describe("workerFetch routing", () => {
 		expect(await res.json()).toMatchObject({ error: "not_found" });
 	});
 
-	it("routes /snapshot reads to the live snapshot handler, not the Gate", async () => {
-		// With no reachable database the snapshot handler answers its own 500; the Gate would 404.
-		const res = await workerFetch(new Request("http://localhost/snapshot/sidebar", { headers: { cookie: "pim_session=x" } }), envWith());
-		expect(res.status).toBe(500);
-		expect(await res.json()).toEqual({ error: "Unavailable" });
-	});
-
-	it("routes /api/snapshot reads, as the web app calls them, to the live snapshot handler too", async () => {
-		for (const path of ["/api/snapshot/sidebar?limit=5", "/api/snapshot/chat/abc"]) {
+	it("answers snapshot reads, with and without /api, from the Gate's snapshot routes as Node does", async () => {
+		// With no reachable database the route answers the Gate's 500; a path no route serves would be a 404.
+		for (const path of ["/snapshot/sidebar", "/api/snapshot/sidebar?limit=5", "/api/snapshot/chat/abc"]) {
 			const res = await workerFetch(new Request(`http://localhost${path}`, { headers: { cookie: "pim_session=x" } }), envWith());
 			expect(res.status, path).toBe(500);
-			expect(await res.json()).toEqual({ error: "Unavailable" });
+			expect(await res.json()).toMatchObject({ error: "internal" });
 		}
 	});
 

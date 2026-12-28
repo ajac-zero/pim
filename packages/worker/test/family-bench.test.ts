@@ -1,16 +1,20 @@
 /**
- * A matched local benchmark of one streamed chat turn on the Worker's PostgreSQL path (the Gate, `RunnerDO`, the
- * projection, `LiveRelayDO`) and on a conversation family (`ConversationFamilyDO` over its own SQLite), in the same
+ * A matched local benchmark of one streamed chat turn on the Worker's two paths, both driven as the web app drives them:
+ * a signed-in `POST /api/sessions/:id/messages` to the Gate and a `chat:` topic followed on `/api/ws`, in the same
  * workerd, against the same PostgreSQL, stand-in model and WebSocket client, with the same pacing of streamed commits.
- * The turns alternate, so both see the same machine and the same length of history. All data is made up.
+ * One chat is PostgreSQL's (made without placement, so `RunnerDO` runs it and the projector feeds `LiveRelayDO`), the
+ * other was made through the Gate and so is kept in a conversation family (`RunnerDO` hands each command to its
+ * `ConversationFamilyDO`, whose events reach the socket through `LiveRelayDO`). The turns alternate, so both see the same
+ * machine and the same length of history. All data is made up.
  *
  * It asserts nothing about speed and is skipped unless `PIM_BENCH=1`: `pnpm --filter @pim/worker bench` with
  * `PIM_WORKERD_E2E_DATABASE_URL`. `PIM_BENCH_TURNS` (30), `PIM_BENCH_PG_DELAY_MS` (0, one way, to stand for a database a
  * network away) and `PIM_BENCH_SEARCH=1` (the family exports to search as it goes) change the run.
  *
  * What it cannot say: local SQLite's `sync()` is a disk write, where Cloudflare also waits for replicas, so the family's
- * commit times are optimistic; PostgreSQL is on the same machine, so the baseline's are too; nothing is evicted,
- * placed or cold-started as on Cloudflare; and the family is called over RPC, as no gateway routes chats to it yet.
+ * commit times are optimistic; PostgreSQL is on the same machine and has no synchronous standby, so the baseline's are
+ * too; nothing is evicted, placed or cold-started as on Cloudflare; Durable Object calls stay in one process, with no
+ * network between objects; and the model is a stand-in that answers as the test writes.
  */
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -205,47 +209,35 @@ describe.skipIf(!process.env.PIM_BENCH || !adminUrl)("a chat turn: PostgreSQL ag
 		const token = await app.identity.createSession(account.ownerId);
 		const caller = await app.identity.authenticate(token);
 		const cookie = `pim_session=${token}`;
-		const chat = async () => {
-			const id = await app.conversations.create(caller as never, { title: "Tide tables" });
-			const partitionId = (await pool.query("SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $1", [id])).rows[0].partition_id as string;
-			return { id, scope: { ownerId: account.ownerId, partitionId, kind: "family" as const } };
+		const gate = async <T>(path: string, body: unknown): Promise<{ status: number; body: T }> => {
+			const response = await mf.dispatchFetch(`http://localhost${path}`, { method: "POST", headers: { cookie, origin: "http://localhost", "content-type": "application/json" }, body: JSON.stringify(body) });
+			return { status: response.status, body: (await response.json()) as T };
 		};
-		const gateChat = await chat();
-		const familyChat = await chat();
-		const familyName = `family:${account.ownerId}:${familyChat.scope.partitionId}`;
+		// PostgreSQL's chat is made as before families; the family's is made through the Gate, which places it.
+		const pgChat = await app.conversations.create(caller as never, { title: "Tide tables" });
+		const familyChat = (await gate<{ id: string }>("/api/sessions", { title: "Tide tables" })).body.id;
+		const partitionId = (await pool.query("SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $1", [familyChat])).rows[0].partition_id as string;
+		const holder = async (id: string) => (await pool.query("SELECT p.holder_id FROM pim_app.conversations c LEFT JOIN pim_runtime.partitions p ON p.owner_id = c.owner_id AND p.partition_id = c.partition_id WHERE c.public_chat_id = $1", [id])).rows[0].holder_id as string | null;
+		expect([await holder(pgChat), await holder(familyChat)]).toEqual([null, "do:family"]);
+		const familyName = `family:${account.ownerId}:${partitionId}`;
 		const rpc = async <T>(method: string, ...args: unknown[]): Promise<T> => (await (await mf.dispatchFetch(`http://localhost/?name=${familyName}`, { method: "POST", body: JSON.stringify({ method, args }) })).json()) as T;
-		const call = async <T>(method: string, ...args: unknown[]) => {
-			const reply = await rpc<{ ok: boolean; value: T; message?: string }>(method, familyChat.scope, ...args);
-			if (!reply.ok) throw new Error(reply.message);
-			return reply.value;
-		};
-		await call("create", caller, { commandId: "create", publicChatId: familyChat.id });
 		const counted = () => rpc<Counted>("counted");
 
-		const follow = async (path: string, chatId: string) => {
-			const response = await mf.dispatchFetch(`http://localhost${path}`, { headers: { upgrade: "websocket", cookie } });
+		const path = async (chatId: string) => {
+			const response = await mf.dispatchFetch("http://localhost/api/ws", { headers: { upgrade: "websocket", cookie, origin: "http://localhost" } });
 			const socket = response.webSocket!;
 			const frames: { at: number; data: string }[] = [];
 			socket.accept();
 			socket.addEventListener("message", (event) => void frames.push({ at: performance.now(), data: String(event.data) }));
 			socket.send(JSON.stringify({ type: "subscribe", topic: `chat:${chatId}` }));
 			await wait(500);
-			return { socket, frames };
+			return {
+				socket,
+				frames,
+				send: async (text: string) => expect((await gate(`/api/sessions/${chatId}/messages`, { commandId: randomUUID(), text })).status).toBe(202),
+			};
 		};
-		const paths = {
-			postgres: {
-				...(await follow("/live", gateChat.id)),
-				send: async (text: string) => {
-					const response = await mf.dispatchFetch(`http://localhost/api/sessions/${gateChat.id}/messages`, { method: "POST", headers: { cookie, origin: "http://localhost", "content-type": "application/json" }, body: JSON.stringify({ commandId: randomUUID(), text }) });
-					expect(response.status).toBe(202);
-					await response.text();
-				},
-			},
-			family: {
-				...(await follow(`/live?name=${familyName}`, familyChat.id)),
-				send: async (text: string) => void (await call("submit", caller, { commandId: randomUUID(), publicChatId: familyChat.id, content: text })),
-			},
-		};
+		const paths = { postgres: await path(pgChat), family: await path(familyChat) };
 
 		const samples: Record<keyof typeof paths, Sample[]> = { postgres: [], family: [] };
 		const commits: Record<keyof typeof paths, number[]> = { postgres: [], family: [] };

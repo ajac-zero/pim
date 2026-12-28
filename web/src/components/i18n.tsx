@@ -481,6 +481,11 @@ const translations = {
     commandMove: "move",
     commandOpen: "open",
     noChatsMatch: "No chats match your search.",
+    inMessages: "In messages",
+    messageSearchBehind: "Recent messages may not be searched yet.",
+    messageSearchPartial: "Older chats are matched by title only.",
+    messageSearchUnavailable:
+      "Message search isn't answering. Titles still match.",
     noChatsYet: "No chats yet.",
     noRecentChats: "No recent chats.",
     noChatsNeedYou: "No chats are waiting for you.",
@@ -2749,6 +2754,11 @@ const translations = {
     commandMove: "mover",
     commandOpen: "abrir",
     noChatsMatch: "Ningún chat coincide con la búsqueda.",
+    inMessages: "En los mensajes",
+    messageSearchBehind: "Puede que falten mensajes recientes.",
+    messageSearchPartial: "En los chats antiguos solo se buscan los títulos.",
+    messageSearchUnavailable:
+      "La búsqueda en mensajes no responde. Los títulos sí.",
     noChatsYet: "Aún no hay chats.",
     noRecentChats: "No hay chats recientes.",
     noChatsNeedYou: "Ningún chat espera tu respuesta.",

@@ -76,7 +76,10 @@ export class StandInModel {
 		const body = (await request.json()) as { tools?: unknown[]; messages: { role: string; content?: string | { text?: string }[] }[] };
 		const lastUser = body.messages.findLastIndex((message) => message.role === "user");
 		const tool = body.messages.slice(lastUser + 1).findLast((message) => message.role === "tool");
-		const turn = new Turn(textOf(body.messages[lastUser]), tool === undefined ? undefined : textOf(tool));
+		// What a host adds about the prompt follows the person's words as a message of its own, so the run of them is taken together.
+		let first = lastUser;
+		while (first > 0 && body.messages[first - 1]!.role === "user") first--;
+		const turn = new Turn(body.messages.slice(first, lastUser + 1).map(textOf).join("\n"), tool === undefined ? undefined : textOf(tool));
 		// A utility model's side job (a progress line) has no tools and is answered at once.
 		if (body.tools?.length && this.refuseNext !== undefined) {
 			const status = this.refuseNext;

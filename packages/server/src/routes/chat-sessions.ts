@@ -491,15 +491,24 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const rows = await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT block, version, state, submitted, updated_at FROM pim_app.ui_states WHERE message_id = $1", [params[0]!])).rows);
 			return ok({ blocks: Object.fromEntries(rows.map((r) => [r.block as string, { version: r.version as number, state: r.state, submitted: r.submitted as boolean, updatedAt: ms(r.updated_at) }])) });
 		}),
-		route("PUT", "/api/messages/:id/ui-state/:block", async ({ app, principal, params, json }) => {
+		route("PUT", "/api/messages/:id/ui-state/:block", async ({ app, principal, params, url, json }) => {
 			const p = await principal();
 			await app.identity.authz.enforce(p, "api:write");
 			const b = await json();
 			if (!Number.isInteger(b.version) || b.version < 0) throw new BadRequestError("version must be the version you last read, 0 for none");
 			if (b.submitted !== undefined && typeof b.submitted !== "boolean") throw new BadRequestError("submitted must be true or false");
 			const [message, block] = [params[0]!, params[1]!];
+			// A message of a chat kept elsewhere is read from whoever keeps it; the page names the chat.
+			const chat = url.searchParams.get("chat");
+			let elsewhere: { message: { parts?: Parameters<typeof uiProgramsOf>[0] } } | undefined;
+			if (chat && /^\d+$/.test(message)) {
+				await sessionView(app, p, chatId(chat));
+				const kept = await app.keptChats?.(p.ownerId, chat);
+				const found = (await kept?.page({ before: String(Number(message) + 1), limit: 1 }))?.messages.find((m) => m.id === message);
+				if (found) elsewhere = { message: { parts: found.parts as Parameters<typeof uiProgramsOf>[0] } };
+			}
 			return app.db.owner(p.ownerId, async (tx) => {
-				const found = (await tx.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND entry_id = $2 LIMIT 1", [p.ownerId, message])).rows[0];
+				const found = elsewhere ?? (await tx.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND entry_id = $2 LIMIT 1", [p.ownerId, message])).rows[0];
 				if (!found) throw new NotFoundError(`No such message ${message}`);
 				// A block the message does not hold has no state; one it does is kept only as its program allows (`checkUiState`: shapes, sizes, at most 32 KB).
 				const program = uiProgramsOf(found.message?.parts ?? []).get(block);

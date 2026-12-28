@@ -1178,6 +1178,8 @@ function client(person: Person) {
 
 	it("catches search up once it returns, and finds what was said", { timeout: 180_000 }, async () => {
 		await fault("indexDown", false);
+		// A chat nobody has written in yet does not make the answer incomplete.
+		await newChatAtGate(people.ada!);
 		const result = await found(people.ada!, "ferry", (answer) => answer.index.complete && answer.hits.length > 0, 150_000);
 		expect(result.hits.every((hit) => hit.chatId === ferry)).toBe(true);
 	});
@@ -1236,6 +1238,16 @@ function client(person: Person) {
 		(await turnFor("only in the fork", asked)).finish("Forked answer");
 		await answeredAtGate(ada, fork, "Forked answer");
 		expect(await answersOf(ada, chat)).not.toContain("Forked answer");
+
+		// What a person sets in a ui block of a reply is kept, the message read from the family.
+		asked = model.turns.length;
+		await sendAtGate(ada, chat, "show me a slider");
+		(await turnFor("show me a slider", asked)).finish('Here:\n```ui\ns = Slider("v", null, 0, 9)\nroot = Stack([s])\n```');
+		await until("the block", async () => (await transcriptOf(ada, chat)).some((message) => textOfMessage(message).includes("```ui")));
+		await restAtGate(ada, chat);
+		const slider = (await transcriptOf(ada, chat)).filter((message) => message.role === "assistant").at(-1)!.id;
+		expect(await post(ada, `/api/messages/${slider}/ui-state/01f99ee0e7c31c?chat=${chat}`, { version: 0, state: { values: { v: 7 } } }, "PUT")).toMatchObject({ version: 1 });
+		expect(await get(ada, `/api/messages/${slider}/ui-state`)).toMatchObject({ blocks: { "01f99ee0e7c31c": { version: 1 } } });
 
 		// Another chat of the person's reads it with `read_chat`.
 		const reader = await newChatAtGate(ada);
@@ -1323,11 +1335,10 @@ function client(person: Person) {
 		await post(ada, "/api/triggers", { label: "Tea", instruction: "Say it is tea time", source: { kind: "time", schedule: "once", at: new Date(Date.now() + 2_000).toISOString() }, destination: { type: "existing_chat", chatId: chat }, enabled: true });
 		await wait(2_500);
 		await mf.dispatchFetch("http://localhost/maintenance");
-		// The request may end with what changed in the prompt since, so the next one is taken and the transcript checked.
-		const tea = await until("the model to be asked", () => model.turns[asked]);
+		const tea = await turnFor("tea time", asked);
 		tea.finish("Tea time.");
 		await answeredAtGate(ada, chat, "Tea time.");
-		expect((await transcriptOf(ada, chat)).map(textOfMessage).join("\n")).toContain('[Trigger "Tea"');
+		expect(tea.lastUser).toContain('[Trigger "Tea"');
 		await restAtGate(ada, chat);
 
 		// A coding thread's wake is written into the runtime's inbox: it is taken from there for a family, once.

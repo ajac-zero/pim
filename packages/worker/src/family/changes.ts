@@ -18,10 +18,11 @@ export type FamilyStub = Pick<ConversationFamilyDO, "deliver" | "page" | "snapsh
 
 export const familyOf = (env: WorkerEnv, scope: Pick<FamilyScope, "ownerId" | "partitionId">): FamilyStub => env.FAMILY!.getByName(familyNameFor(scope)) as unknown as FamilyStub;
 
-/** An owner's partitions that a Durable Object holds. */
-export async function familiesOf(env: WorkerEnv, ownerId: string): Promise<FamilyScope[]> {
+/** An owner's partitions that a Durable Object holds; with `holding: "conversations"`, only those that have one, which the object publishes. */
+export async function familiesOf(env: WorkerEnv, ownerId: string, options: { holding?: "conversations" } = {}): Promise<FamilyScope[]> {
+	const conversations = options.holding ? " AND EXISTS (SELECT 1 FROM pim_runtime.conversation_partitions c WHERE c.owner_id = p.owner_id AND c.partition_id = p.partition_id)" : "";
 	const rows = await runtimeOf(env).app.db.owner(ownerId, async (tx) =>
-		(await tx.query<{ partition_id: string; kind: PartitionKind }>("SELECT partition_id, kind FROM pim_runtime.partitions WHERE owner_id = $1 AND holder_id = $2", [ownerId, FAMILY_HOLDER])).rows,
+		(await tx.query<{ partition_id: string; kind: PartitionKind }>(`SELECT p.partition_id, p.kind FROM pim_runtime.partitions p WHERE p.owner_id = $1 AND p.holder_id = $2${conversations}`, [ownerId, FAMILY_HOLDER])).rows,
 	);
 	return rows.map((row) => ({ ownerId, partitionId: row.partition_id, kind: row.kind }));
 }

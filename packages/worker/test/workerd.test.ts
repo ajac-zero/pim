@@ -59,10 +59,10 @@ describe("the bundle in workerd", () => {
 		expect(ready.status).toBe(503);
 	});
 
-	it("routes /snapshot reads to the live handler", async () => {
+	it("routes /snapshot reads to the snapshot routes", async () => {
 		const res = await mf.dispatchFetch("http://localhost/snapshot/sidebar", { headers: { cookie: "pim_session=probe" } });
 		expect(res.status).toBe(500);
-		expect(await res.json()).toEqual({ error: "Unavailable" });
+		expect(await res.json()).toMatchObject({ error: "internal" });
 	});
 
 	it("serves the Durable Objects' status endpoints", async () => {

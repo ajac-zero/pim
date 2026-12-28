@@ -33,7 +33,8 @@ export function searchRoutes(env: WorkerEnv): Route[] {
 			const limit = url.searchParams.get("limit");
 			const request = { query: url.searchParams.get("q") ?? "", cursor: url.searchParams.get("cursor"), ...(limit === null ? {} : { limit: Number(limit) }) };
 
-			const families = await familiesOf(env, ownerId);
+			// Only families that hold a conversation have anything to search, or to report: a chat nobody has written in has neither.
+			const families = await familiesOf(env, ownerId, { holding: "conversations" });
 			const byPartition = new Map(families.map((scope) => [scope.partitionId, scope]));
 			let degraded = false;
 			const partitionOf = new Map<string, string>();

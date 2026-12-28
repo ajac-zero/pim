@@ -16,8 +16,8 @@ export const userIndexName = (ownerId: string): string => `${PREFIX}${ownerId}`;
  * It is reached only by RPC from trusted code and has no `fetch`: whoever calls passes the owner of an authenticated
  * principal, and `search` takes the guard that decides what may be shown. No binding or route leads here yet.
  *
- * What a rebuild leaves behind is reclaimed one bounded step per alarm, so requests are served in between and a step that
- * is cut short is done again.
+ * What a rebuild or a chat's delete leaves behind is reclaimed one bounded step per alarm, so requests are served in
+ * between and a step that is cut short is done again.
  */
 export class UserIndexDO extends DurableObject<WorkerEnv> {
 	readonly #sink: SearchSink;
@@ -41,7 +41,7 @@ export class UserIndexDO extends DurableObject<WorkerEnv> {
 		if (this.#sink.reclaimPending() && (await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now());
 	}
 
-	/** A delivered batch can abandon another family's rebuild, so it too may leave rows to reclaim. */
+	/** A delivered batch can delete a chat or abandon another family's rebuild, so it too may leave rows to reclaim. */
 	async apply(...args: Parameters<SearchSink["apply"]>) {
 		const result = this.#sink.apply(...args);
 		await this.#scheduleReclaim();

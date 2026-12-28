@@ -127,7 +127,13 @@ function drain(sink: SearchSink): number {
 	return chunks;
 }
 
-const count = (storage: ReturnType<typeof sqlite>, table: "sink_doc" | "sink_fts" | "sink_claim" | "sink_obsolete") => (storage.db.prepare(`SELECT count(*) AS rows FROM ${table}`).get() as { rows: number }).rows;
+const count = (storage: ReturnType<typeof sqlite>, table: "sink_doc" | "sink_fts" | "sink_claim" | "sink_reclaim") => (storage.db.prepare(`SELECT count(*) AS rows FROM ${table}`).get() as { rows: number }).rows;
+
+/** Whether a word is anywhere in the text index's pages, searchable or not. */
+const inPages = (storage: ReturnType<typeof sqlite>, word: string) => (storage.db.prepare("SELECT block FROM sink_fts_data").all() as { block: Uint8Array }[]).some((row) => Buffer.from(row.block).includes(word));
+
+/** Throws if the text index disagrees with itself or with the rows it holds. */
+const checkIntegrity = (storage: ReturnType<typeof sqlite>) => storage.db.exec("INSERT INTO sink_fts (sink_fts, rank) VALUES ('integrity-check', 1)");
 
 /** Stages a whole snapshot, sealed. */
 function begin(sink: SearchSink, snapshotSeq: number, changes: Change[] = [], familyId = F1): string {
@@ -168,11 +174,22 @@ describe("what search finds", () => {
 		// A run that finished after the delete, or a late announcement of the chat.
 		send([message("c1", "1", "ephemeral walrus"), chat("c2", "Doomed walrus"), message("c2", "1", "secret walrus"), message("c2", "9", "late walrus")]);
 		expect(await found(sink, "walrus", truth.guard)).toEqual(["c1/2"]);
+		drain(sink);
 		expect(storedText(storage)).not.toMatch(/ephemeral|secret|Doomed|late/);
 		// A tombstone is ids: no content, and no hash of it.
 		expect(storage.db.prepare("SELECT chat_id, message_id, revision, role, agent_id, updated_at FROM sink_doc WHERE chat_id = 'c2' OR message_id = '1' AND chat_id = 'c1' ORDER BY chat_id").all()).toEqual(
 			[["c1", "1"], ["c2", ""]].map(([chat_id, message_id]) => ({ chat_id, message_id, revision: null, role: null, agent_id: null, updated_at: null })),
 		);
+	});
+
+	it("takes edited and deleted words out of the index's pages as they are delivered", () => {
+		const { storage, send } = world();
+		// Words that share no start with another, so a page holds each whole.
+		send([chat("c1", "qqtitle"), message("c1", "1", "jjedited"), message("c1", "2", "zzdeleted"), chat("c2", "xxchat")]);
+		for (const word of ["qqtitle", "jjedited", "zzdeleted", "xxchat"]) expect(inPages(storage, word), word).toBe(true);
+		send([chat("c1", "Plain"), message("c1", "1", "plain"), dropMessage("c1", "2"), dropChat("c2")]);
+		for (const word of ["qqtitle", "jjedited", "zzdeleted", "xxchat"]) expect(inPages(storage, word), word).toBe(false);
+		checkIntegrity(storage);
 	});
 
 	it("does not show a message until its chat is there", async () => {
@@ -624,6 +641,8 @@ describe("delivery of what only a rebuild holds", () => {
 				for (const b of [...queue]) deliver(b);
 			}
 			expect((await found(sink, "tern", approveAll)).concat(await found(sink, "log", approveAll)).sort(), `run ${run}`).toEqual(all);
+			drain(sink);
+			checkIntegrity(storage);
 		}
 		// The runs reached what they are here to test.
 		expect(Math.min(seen.staged, seen.replaced, seen.committed)).toBeGreaterThan(10);
@@ -664,7 +683,7 @@ describe("reclaiming obsolete generations", () => {
 			if (chunks % 7 === 3) {
 				// Cut short part way through: the chunk is undone whole.
 				storage.failOn = /^DELETE FROM sink_doc/;
-				storage.failSkip = 50;
+				storage.failSkip = RECLAIM_ROWS / 2;
 				// While more obsolete rows are left than the failure skips.
 				if (rowsBefore > 20_100) {
 					interrupted++;
@@ -684,7 +703,7 @@ describe("reclaiming obsolete generations", () => {
 				expect(await found(sink, "during", approveAll)).toEqual(["c3/new"]);
 				expect(await found(sink, "bystander", approveAll, 50)).toHaveLength(11);
 			}
-			if (++chunks > 500) throw new Error("reclaim does not finish");
+			if (++chunks > (2 * 20_020) / RECLAIM_ROWS) throw new Error("reclaim does not finish");
 		}
 		expect(chunks).toBeGreaterThanOrEqual(Math.ceil(20_020 / RECLAIM_ROWS));
 		expect(interrupted).toBeGreaterThan(10);
@@ -696,22 +715,73 @@ describe("reclaiming obsolete generations", () => {
 		expect(sink.reclaim()).toEqual({ pending: false });
 	});
 
-	it("takes a reclaimed generation's words out of the index's pages, though interrupted", () => {
+	it("hides a large chat at once, and removes its text in bounded steps that interruptions do not undo", async () => {
+		const storage = sqlite();
+		let sink = new SearchSink(storage, { ownerId: ANA });
+		load(sink, [chat("big", "Doomed"), ...Array.from({ length: 5000 }, (_, m) => message("big", String(m), `zzdoomed ${m}`)), chat("other", "Kept"), message("other", "1", "kept zzsafe")]);
+		const last = pages(Array(5004)).length;
+		expect(sink.apply(batch(last + 1, [dropChat("big")]))).toMatchObject({ status: "applied" });
+		// One tombstone was written; the rows wait, and nothing finds them, whatever a guard would pass.
+		expect(count(storage, "sink_doc")).toBe(5003);
+		for (const word of ["zzdoomed", "Doomed", "4999"]) expect(await found(sink, word, approveAll)).toEqual([]);
+		// Not even as candidates: the guard is not asked about a deleted chat.
+		const asked: unknown[] = [];
+		await found(sink, "zzdoomed", async (candidates) => (asked.push(...candidates), candidates));
+		expect(asked).toEqual([]);
+
+		let chunks = 0;
+		while (sink.reclaimPending()) {
+			const before = count(storage, "sink_doc");
+			if (chunks % 10 === 3 && before > 100) {
+				storage.failOn = /^DELETE FROM sink_doc/;
+				storage.failSkip = RECLAIM_ROWS / 2;
+				expect(() => sink.reclaim()).toThrow("disk I/O error");
+				storage.failOn = undefined;
+				storage.failSkip = 0;
+				expect(count(storage, "sink_doc")).toBe(before);
+				sink = new SearchSink(storage, { ownerId: ANA });
+			}
+			sink.reclaim();
+			expect(before - count(storage, "sink_doc")).toBeLessThanOrEqual(RECLAIM_ROWS);
+			if (chunks === 20) {
+				expect(await found(sink, "zzdoomed", approveAll)).toEqual([]);
+				expect(sink.apply(batch(last + 2, [message("other", "2", "during zzsafe"), message("big", "new", "zzdoomed again")]))).toMatchObject({ status: "applied" });
+				expect(await found(sink, "during", approveAll)).toEqual(["other/2"]);
+			}
+			if (++chunks > 500) throw new Error("reclaim does not finish");
+		}
+		// The deleted chat's tombstone, and the other chat.
+		expect(count(storage, "sink_doc")).toBe(4);
+		expect(count(storage, "sink_fts")).toBe(3);
+		expect(inPages(storage, "zzdoomed")).toBe(false);
+		expect(inPages(storage, "zzsafe")).toBe(true);
+		checkIntegrity(storage);
+		// The chat stays its family's.
+		expect(sink.apply(batch(1, [chat("big", "taken")], F2))).toMatchObject({ reason: "chat_family_conflict" });
+	});
+
+	it("applies a delete to the rebuild under way too, which may never commit", async () => {
 		const storage = sqlite();
 		const sink = new SearchSink(storage, { ownerId: ANA });
-		const inPages = () => (storage.db.prepare("SELECT block FROM sink_fts_data").all() as { block: Uint8Array }[]).some((row) => Buffer.from(row.block).includes("zyzzyva"));
-		load(sink, [chat("c1", "Words"), message("c1", "1", "zyzzyva")]);
-		// Enough other text that merging the index takes several steps, with the deleted word sorting last.
-		load(sink, [chat("c2", "Bulk"), ...Array.from({ length: 900 }, (_, m) => message("c2", String(m), Array.from({ length: 600 }, (_, i) => `u${m}x${i}`).join(" ")))], F2);
-		sink.commitRebuild(ANA, F1, begin(sink, 1, [chat("c1", "Words")]));
-		storage.failOn = /VALUES \('merge'/;
-		expect(() => drain(sink)).toThrow("disk I/O error");
-		storage.failOn = undefined;
-		expect(count(storage, "sink_doc")).toBe(902);
-		expect(sink.reclaimPending()).toBe(true);
-		expect(inPages()).toBe(true);
-		drain(new SearchSink(storage, { ownerId: ANA }));
-		expect(inPages()).toBe(false);
+		const before: Change[] = [chat("c1", "Kept"), message("c1", "1", "zzmessage"), chat("c2", "Gone"), message("c2", "1", "zzchat")];
+		load(sink, before);
+		const started = sink.beginRebuild(ANA, F1, 1);
+		if (started.status !== "ok") throw new Error(started.detail);
+		expect(sink.stageSnapshot(ANA, F1, started.rebuildId, before.slice(0, 2))).toEqual({ status: "ok" });
+		expect(sink.apply(batch(2, [dropMessage("c1", "1"), dropChat("c2"), message("c1", "2", "kept")]))).toMatchObject({ status: "applied" });
+		// An older snapshot page that arrives afterwards cannot bring them back.
+		expect(sink.stageSnapshot(ANA, F1, started.rebuildId, before)).toEqual({ status: "ok" });
+		drain(sink);
+		for (const word of ["zzmessage", "zzchat"]) expect(inPages(storage, word), word).toBe(false);
+		sink.sealRebuild(ANA, F1, started.rebuildId);
+		// The other changes of the batch still come by the tail.
+		expect(sink.commitRebuild(ANA, F1, started.rebuildId)).toEqual({ status: "behind", replayFrom: 2, through: 2 });
+		expect(sink.apply(batch(2, [dropMessage("c1", "1"), dropChat("c2"), message("c1", "2", "kept")]))).toMatchObject({ delivery: "ack" });
+		expect(sink.commitRebuild(ANA, F1, started.rebuildId)).toEqual({ status: "committed", seq: 2 });
+		drain(sink);
+		expect((await found(sink, "kept", approveAll)).sort()).toEqual(["c1", "c1/2"]);
+		for (const word of ["zzmessage", "zzchat"]) expect(inPages(storage, word), word).toBe(false);
+		checkIntegrity(storage);
 	});
 
 	it("bounds a chunk by its text as well as its rows", () => {

@@ -5,8 +5,9 @@
  * It runs on any synchronous SQLite with transactions: a Durable Object's storage in workerd, `node:sqlite` in tests.
  *
  * A rebuild fills a new generation of a family's rows beside the live one, and committing it changes which one searches
- * read. Rows of a generation nothing reads any more are never found. `reclaim` deletes them a chunk at a time, and then
- * merges the text index step by step until their words are out of it too.
+ * read. A chat's delete hides all its messages with one tombstone. Neither deletes many rows at once: what nothing reads
+ * any more is never found, and `reclaim` deletes it a chunk at a time. The text index uses FTS5's `secure-delete`, so a
+ * deleted row's words leave its pages with it.
  *
  * The index may be behind the source of truth, so nothing it holds is shown on its own word. `search` finds candidates,
  * asks the caller's guard what each of them is now, and returns titles and snippets only for those whose current revision
@@ -87,11 +88,12 @@ export const MAX_SEARCH_LIMIT = 50;
 export const MAX_QUERY_LENGTH = 200;
 const MAX_TITLE_CHARS = 200;
 const MAX_SNIPPET_CHARS = 300;
-/** The most rows, and about the most text, one `reclaim` deletes, to stay well inside one request's CPU limit. */
-export const RECLAIM_ROWS = 200;
-export const RECLAIM_TEXT_BYTES = 2 * 1024 * 1024;
-/** About how many pages of the text index one merge step writes. */
-const PURGE_PAGES = 500;
+/**
+ * The most rows, and about the most text, one `reclaim` deletes. A secure delete costs by the words it takes out (about
+ * 3 ms for 60 words among 200,000 messages), and requests wait while a step runs.
+ */
+export const RECLAIM_ROWS = 50;
+export const RECLAIM_TEXT_BYTES = 64 * 1024;
 /** How many of a family's newest batch digests are kept to tell a retry from a sequence reused with other content. */
 const KEPT_DIGESTS = 1000;
 
@@ -112,12 +114,12 @@ const SCHEMA = [
 	// Which generations hold rows of a chat. It counts only while its generation is read or being rebuilt.
 	"CREATE TABLE IF NOT EXISTS sink_claim (chat_id TEXT NOT NULL, family_id TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (chat_id, family_id, generation))",
 	"CREATE INDEX IF NOT EXISTS sink_claim_generation ON sink_claim (family_id, generation)",
-	// Generations nothing reads any more, until their rows are gone.
-	"CREATE TABLE IF NOT EXISTS sink_obsolete (family_id TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (family_id, generation))",
+	// What waits for `reclaim`: a generation nothing reads any more (`chat_id` empty), or a deleted chat's messages in one.
+	"CREATE TABLE IF NOT EXISTS sink_reclaim (family_id TEXT NOT NULL, generation INTEGER NOT NULL, chat_id TEXT NOT NULL, PRIMARY KEY (family_id, generation, chat_id))",
 	// The text, under the doc's id as rowid: a chat's title or a message's text.
 	"CREATE VIRTUAL TABLE IF NOT EXISTS sink_fts USING fts5 (body, tokenize = 'unicode61 remove_diacritics 2')",
-	// Set while reclaimed rows' words may still be in the text index; `started` once the first merge step has run.
-	"CREATE TABLE IF NOT EXISTS sink_purge (one INTEGER PRIMARY KEY CHECK (one = 1), started INTEGER NOT NULL)",
+	// A delete takes the words out of the index's pages too, instead of leaving them until a merge.
+	"INSERT INTO sink_fts (sink_fts, rank) VALUES ('secure-delete', 1)",
 ];
 
 /** A match `d` in its family's current generation, with its chat `c`, which must exist and not be deleted. */
@@ -189,6 +191,8 @@ export class SearchSink {
 					this.#bind(ownerId);
 					if (live) this.#applyChanges(familyId, family.generation, batch.changes, true);
 					if (staged) this.#applyChanges(familyId, family.rebuild_generation!, batch.changes, true);
+					// A delete is final, so a rebuild under way takes it now instead of holding the text until the tail brings it.
+					else if (family.rebuild_generation !== null) this.#applyChanges(familyId, family.rebuild_generation, batch.changes.filter((change) => change.type === "chat.delete" || change.type === "message.delete"), true);
 					this.#saveFamily(familyId, { ...family, seq: live ? seq : family.seq, rebuild_seq: staged ? seq : family.rebuild_seq });
 					this.#exec("INSERT INTO sink_batch (family_id, seq, digest) VALUES (?, ?, ?) ON CONFLICT (family_id, seq) DO NOTHING", familyId, seq, digest);
 					this.#exec("DELETE FROM sink_batch WHERE family_id = ? AND seq <= ?", familyId, seq - KEPT_DIGESTS);
@@ -205,22 +209,21 @@ export class SearchSink {
 
 	/** Whether `reclaim` has work left. */
 	reclaimPending(): boolean {
-		return this.#one("SELECT 1 AS found FROM sink_obsolete UNION ALL SELECT 1 FROM sink_purge LIMIT 1") !== undefined;
+		return this.#one("SELECT 1 AS found FROM sink_reclaim LIMIT 1") !== undefined;
 	}
 
 	/**
-	 * One bounded step, in one transaction: deletes a chunk of an obsolete generation or, with none left, merges part of
-	 * the text index to purge what was deleted. The host calls it until nothing is pending; stopping anywhere loses nothing.
+	 * Deletes one bounded chunk of what nothing reads any more, in one transaction, deleted chats first. The host calls it
+	 * until nothing is pending; stopping anywhere loses nothing.
 	 */
 	reclaim(): { readonly pending: boolean } {
 		return this.#storage.transactionSync(() => {
-			const next = this.#one<{ family_id: string; generation: number }>("SELECT family_id, generation FROM sink_obsolete ORDER BY family_id, generation LIMIT 1");
-			if (!next) {
-				this.#purge();
-				return { pending: this.reclaimPending() };
-			}
-			const { family_id: familyId, generation } = next;
-			const rows = this.#all<{ id: number; bytes: number }>("SELECT id, bytes FROM sink_doc WHERE family_id = ? AND generation = ? LIMIT ?", familyId, generation, RECLAIM_ROWS);
+			const next = this.#one<{ family_id: string; generation: number; chat_id: string }>("SELECT family_id, generation, chat_id FROM sink_reclaim ORDER BY chat_id = '', family_id, generation, chat_id LIMIT 1");
+			if (!next) return { pending: false };
+			const { family_id: familyId, generation, chat_id: chatId } = next;
+			const rows = chatId
+				? this.#all<{ id: number; bytes: number }>("SELECT id, bytes FROM sink_doc WHERE family_id = ? AND generation = ? AND chat_id = ? AND message_id > '' LIMIT ?", familyId, generation, chatId, RECLAIM_ROWS)
+				: this.#all<{ id: number; bytes: number }>("SELECT id, bytes FROM sink_doc WHERE family_id = ? AND generation = ? LIMIT ?", familyId, generation, RECLAIM_ROWS);
 			let text = 0;
 			for (const row of rows) {
 				this.#exec("DELETE FROM sink_fts WHERE rowid = ?", row.id);
@@ -228,28 +231,15 @@ export class SearchSink {
 				text += row.bytes;
 				if (text >= RECLAIM_TEXT_BYTES) break;
 			}
-			if (rows.length > 0) {
-				// The merge starts over, to take these rows' words with it.
-				this.#exec("INSERT OR REPLACE INTO sink_purge (one, started) VALUES (1, 0)");
-			} else {
-				this.#exec("DELETE FROM sink_claim WHERE rowid IN (SELECT rowid FROM sink_claim WHERE family_id = ? AND generation = ? LIMIT ?)", familyId, generation, RECLAIM_ROWS);
-				if (!this.#one("SELECT 1 AS found FROM sink_claim WHERE family_id = ? AND generation = ? LIMIT 1", familyId, generation)) {
-					this.#exec("DELETE FROM sink_obsolete WHERE family_id = ? AND generation = ?", familyId, generation);
+			if (rows.length === 0) {
+				// A whole generation's claims go too; a deleted chat keeps its claim with its tombstone.
+				if (!chatId) this.#exec("DELETE FROM sink_claim WHERE rowid IN (SELECT rowid FROM sink_claim WHERE family_id = ? AND generation = ? LIMIT ?)", familyId, generation, RECLAIM_ROWS);
+				if (chatId || !this.#one("SELECT 1 AS found FROM sink_claim WHERE family_id = ? AND generation = ? LIMIT 1", familyId, generation)) {
+					this.#exec("DELETE FROM sink_reclaim WHERE family_id = ? AND generation = ? AND chat_id = ?", familyId, generation, chatId);
 				}
 			}
 			return { pending: this.reclaimPending() };
 		});
-	}
-
-	/** A step of FTS5's incremental 'optimize': a negative page count begins it, and it is over when a step changes nothing. */
-	#purge(): void {
-		const purge = this.#one<{ started: number }>("SELECT started FROM sink_purge");
-		if (!purge) return;
-		const changes = () => this.#one<{ n: number }>("SELECT total_changes() AS n")!.n;
-		const before = changes();
-		this.#exec("INSERT INTO sink_fts (sink_fts, rank) VALUES ('merge', ?)", purge.started ? PURGE_PAGES : -PURGE_PAGES);
-		if (changes() - before < 2) this.#exec("DELETE FROM sink_purge");
-		else this.#exec("UPDATE sink_purge SET started = 1");
 	}
 
 	/**
@@ -425,9 +415,9 @@ export class SearchSink {
 					put("", { revision: chatRevision(change), agentId: change.agentId, archived: change.archived, updatedAt: change.updatedAt }, change.title);
 					break;
 				case "chat.delete":
-					this.#exec("DELETE FROM sink_fts WHERE rowid IN (SELECT id FROM sink_doc WHERE family_id = ? AND generation = ? AND chat_id = ?)", familyId, generation, chatId);
-					this.#exec("DELETE FROM sink_doc WHERE family_id = ? AND generation = ? AND chat_id = ?", familyId, generation, chatId);
+					// The tombstone hides every message of the chat at once; their rows are `reclaim`'s.
 					put("", { revision: null }, null);
+					this.#exec("INSERT OR IGNORE INTO sink_reclaim (family_id, generation, chat_id) VALUES (?, ?, ?)", familyId, generation, chatId);
 					break;
 				case "message.upsert":
 					if (!deleted(change.messageId)) put(change.messageId, { revision: messageRevision(change), role: change.role, updatedAt: change.updatedAt }, change.text);
@@ -441,7 +431,7 @@ export class SearchSink {
 
 	/** Nothing reads this generation from here on, and its number is not used again. Its rows wait for `reclaim`. */
 	#retire(familyId: string, generation: number): void {
-		this.#exec("INSERT OR IGNORE INTO sink_obsolete (family_id, generation) VALUES (?, ?)", familyId, generation);
+		this.#exec("INSERT OR IGNORE INTO sink_reclaim (family_id, generation, chat_id) VALUES (?, ?, '')", familyId, generation);
 	}
 
 	#family(familyId: string): Family | undefined {

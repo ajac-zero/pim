@@ -4,15 +4,17 @@ import { chatRevision, messageRevision } from "@pim/live/sink/contract";
 import type { SearchCandidate } from "@pim/live/sink/search-sink";
 import { consumeFamilyBatch, UserIndexDO as Index, type UserIndexStub } from "../../src/do/user-index.ts";
 
-/** The object, plus a count of what it holds, which nothing but this test can ask for. */
+/** The object, plus counts of what it holds, which nothing but this test can ask for. */
 export class UserIndexDO extends Index {
-	stored(): { docs: number; remnants: number; pending: number } {
+	stored(word = ""): { docs: number; remnants: number; pending: number; pagesWithWord: number } {
 		const { sql } = this.ctx.storage as unknown as { sql: SqlStorage };
-		const count = (query: string) => sql.exec<{ n: number }>(query).one().n;
+		const count = (query: string, ...bindings: string[]) => sql.exec<{ n: number }>(query, ...bindings).one().n;
 		return {
 			docs: count("SELECT count(*) AS n FROM sink_doc"),
-			remnants: count("SELECT count(*) AS n FROM sink_doc d JOIN sink_obsolete o ON o.family_id = d.family_id AND o.generation = d.generation"),
-			pending: count("SELECT (SELECT count(*) FROM sink_obsolete) + (SELECT count(*) FROM sink_purge) AS n"),
+			remnants: count("SELECT count(*) AS n FROM sink_doc d JOIN sink_reclaim r ON r.family_id = d.family_id AND r.generation = d.generation AND r.chat_id = ''"),
+			pending: count("SELECT count(*) AS n FROM sink_reclaim"),
+			// Pages of the text index that hold the word's bytes, whether or not a search could find it.
+			pagesWithWord: word ? count("SELECT count(*) AS n FROM sink_fts_data WHERE instr(block, CAST(? AS BLOB)) > 0", word) : 0,
 		};
 	}
 }

@@ -69,6 +69,14 @@ describe("UserIndexDO in workerd", () => {
 		expect(await consume(2, [message("big", "3", "replaced"), { type: "message.delete", chatId: "big", messageId: "4" }], F2, "o_cy")).toEqual({ status: "applied", delivery: "ack", seq: 2 });
 	});
 
+	it("takes a deleted message's words out of the index's pages as it is delivered", async () => {
+		const pagesWith = async () => (await call({ method: "stored", name: "search:o_el", args: ["zzwimbrel"] })).pagesWithWord;
+		await consume(1, [chat("c1", "Birds"), message("c1", "1", "zzwimbrel")], F1, "o_el");
+		expect(await pagesWith()).toBeGreaterThan(0);
+		await consume(2, [{ type: "message.delete", chatId: "c1", messageId: "1" }], F1, "o_el");
+		expect(await pagesWith()).toBe(0);
+	});
+
 	it("is reached by RPC only", async () => {
 		const answer = await rpc("fetch", []);
 		expect(answer.thrown).toMatch(/fetch/i);
@@ -134,9 +142,9 @@ describe("UserIndexDO in workerd", () => {
 		expect((await search("curlew", truthOf({ "6": "a sixth curlew" }), name, "o_di")).hits).toMatchObject([{ messageId: "6" }]);
 	});
 
-	it("reclaims a large family by alarm, in chunks, picking up after being killed part way", { timeout: 240_000 }, async () => {
+	it("reclaims a large family, then a large deleted chat, by alarm, picking up after being killed part way", { timeout: 240_000 }, async () => {
 		const name = "search:o_big";
-		const stored = () => call({ method: "stored", name }) as Promise<{ docs: number; remnants: number; pending: number }>;
+		const stored = (word = "") => call({ method: "stored", name, args: [word] }) as Promise<{ docs: number; remnants: number; pending: number; pagesWithWord: number }>;
 		const pages = 30;
 		const page = (n: number, word: string) => Array.from({ length: 999 }, (_, i) => message("big", String(n * 999 + i), `${word} ${n * 999 + i}`));
 		for (let n = 0; n < pages; n++) expect(await consume(n + 1, [chat("big", "Big"), ...page(n, "plover")], F1, "o_big")).toMatchObject({ status: "applied" });
@@ -144,7 +152,7 @@ describe("UserIndexDO in workerd", () => {
 		for (let n = 0; n < pages; n++) expect(await rpc("stageSnapshot", ["o_big", F1, rebuildId, [chat("big", "Big"), ...page(n, "dunlin")]], name)).toEqual({ status: "ok" });
 		await rpc("sealRebuild", ["o_big", F1, rebuildId], name);
 		const rows = pages * 999 + 1;
-		expect(await stored()).toEqual({ docs: 2 * rows, remnants: 0, pending: 0 });
+		expect(await stored()).toMatchObject({ docs: 2 * rows, remnants: 0, pending: 0 });
 		expect(await rpc("commitRebuild", ["o_big", F1, rebuildId], name)).toEqual({ status: "committed", seq: pages });
 
 		// Kill the runtime whenever the alarms have made some progress, and count on the next one to carry on.
@@ -169,8 +177,26 @@ describe("UserIndexDO in workerd", () => {
 			} else left = now;
 		}
 		expect(kills).toBe(3);
-		// The rows are gone; the alarms go on until the text index is merged too.
-		while ((await stored()).pending > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-		expect(await stored()).toEqual({ docs: rows + 3, remnants: 0, pending: 0 });
+		const settled = async () => {
+			while ((await stored()).pending > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+		};
+		await settled();
+		expect(await stored()).toMatchObject({ docs: rows + 3, remnants: 0, pending: 0 });
+
+		// Deleting the chat hides all of it in that delivery, and the alarms remove the rows afterwards.
+		const said = { big: { agentId: "a_1", title: "Big", archived: false, messages: { needle: { role: "user" as const, text: "zzphalarope" } } } };
+		expect(await consume(pages + 4, [message("big", "needle", "zzphalarope")], F1, "o_big")).toMatchObject({ status: "applied" });
+		expect((await search("zzphalarope", said, name, "o_big")).hits).toHaveLength(1);
+		expect((await stored("zzphalarope")).pagesWithWord).toBeGreaterThan(0);
+		expect(await consume(pages + 5, [{ type: "chat.delete", chatId: "big" }], F1, "o_big")).toMatchObject({ status: "applied", delivery: "ack" });
+		expect((await search("zzphalarope", said, name, "o_big")).hits).toEqual([]);
+		const hidden = await stored();
+		expect(hidden.docs).toBeGreaterThan(rows / 2);
+		await mf.dispose();
+		mf = await start();
+		expect((await stored()).docs, "work was left to resume").toBeGreaterThan(1);
+		await settled();
+		// The chat's tombstone, and not a trace of its words.
+		expect(await stored("zzphalarope")).toEqual({ docs: 1, remnants: 0, pending: 0, pagesWithWord: 0 });
 	});
 });

@@ -688,23 +688,23 @@ final class OutpostCoreTests: XCTestCase {
 
 	func testCodingProjectsDirDefaultValidationAndCodableBackwardsCompatibility() throws {
 		let home = FileManager.default.homeDirectoryForCurrentUser.path
-		XCTAssertEqual(OutpostConfiguration.defaultCodingProjectsDir, home + "/Developer/Pim")
+		XCTAssertEqual(OutpostConfiguration.defaultCodingProjectsDir(homeDirectory: home), (home as NSString).appendingPathComponent("Developer/Pim"))
 
 		// Legacy config JSON without codingProjectsDir decodes cleanly and uses default ~/Developer/Pim.
 		let legacyJSON = """
-		{"origin":"https://pim.example.test","outpostId":"pc_mac1","outpostName":"Mac","grantedRoots":[],"browserMode":"isolated","launchAtLogin":false}
+		{"outpostId":"pc_mac1","name":"Mac","pimOrigin":"https://pim.example.test","grantedRoots":[],"enabledCapabilities":["files","exec"],"headless":false}
 		"""
 		let decoded = try JSONDecoder().decode(OutpostConfiguration.self, from: Data(legacyJSON.utf8))
 		XCTAssertNil(decoded.codingProjectsDir)
-		XCTAssertEqual(decoded.effectiveCodingProjectsDir, OutpostConfiguration.defaultCodingProjectsDir)
+		XCTAssertEqual(decoded.effectiveCodingProjectsDir(homeDirectory: home), OutpostConfiguration.defaultCodingProjectsDir(homeDirectory: home))
 
 		// Unsafe roots are refused; ordinary folders under home are accepted.
-		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem("/"))
-		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home))
-		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home + "/.ssh"))
-		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home + "/.pim/coding-workspaces"))
-		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home + "/Library"))
-		XCTAssertNil(OutpostConfiguration.codingProjectsDirProblem(home + "/Developer/Pim"))
-		XCTAssertNil(OutpostConfiguration.codingProjectsDirProblem(home + "/Code/Pim"))
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem("/", homeDirectory: home))
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home, homeDirectory: home))
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home + "/.ssh", homeDirectory: home))
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home + "/.pim/coding-workspaces", homeDirectory: home))
+		XCTAssertNotNil(OutpostConfiguration.codingProjectsDirProblem(home + "/Library", homeDirectory: home))
+		XCTAssertNil(OutpostConfiguration.codingProjectsDirProblem(home + "/Developer/Pim", homeDirectory: home))
+		XCTAssertNil(OutpostConfiguration.codingProjectsDirProblem(home + "/Code/Pim", homeDirectory: home))
 	}
 }

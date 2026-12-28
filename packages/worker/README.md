@@ -81,19 +81,33 @@ an external sidecar.
 
 ## Conversation families
 
-`ConversationFamilyDO` (binding `FAMILY`, one object per `family:<ownerId>:<partitionId>`) runs one conversation family,
-or an owner's home, entirely in one Durable Object: pi-durable over `SqlitePiStorage` on the object's SQLite, with the
-production agent host. **No chat is routed to it yet**; the Gate, the Live service and the Runners work as described above.
+`ConversationFamilyDO` (binding `FAMILY`, one object per `family:<ownerId>:<partitionId>`) runs one conversation family
+entirely in one Durable Object: pi-durable over `SqlitePiStorage` on the object's SQLite, with the production agent
+host. **Every chat this Worker makes is kept in one.** The transaction that makes the chat also registers its partition
+in `pim_runtime.partitions` as the object's, under a lease that never expires, so no PostgreSQL Runner claims it
+(`src/family/routing.ts`). A fork stays in its parent's family. A chat made before this, or by a Node process, stays on
+PostgreSQL; no chat moves between the two, and neither path falls back to the other. The transcript is written in one
+place only.
 
-Its methods are for this Worker's own code. Each names the scope (`ownerId`, `partitionId`, `kind`), and the ones a person
-causes also name their session or token, which the object checks again: `create`, `fork`, `submit`, `interrupt`, `decide`,
-`snapshot`, and `status`, `outbox` and `trimOutbox` for operations and downstream consumers. A WebSocket upgrade on
-`/live` or `/api/ws`, forwarded with the person's credential, speaks Live's frames for the family's `chat:` topics.
+**Do not roll back to a Worker without this routing once chats have been made:** an earlier Worker leaves their commands
+queued and shows no transcript for them.
 
-- The application makes the chat first; `create` gives it a runtime conversation and lists it in
-  `pim_runtime.conversation_partitions`. Conversation ids come from the owner's one sequence in PostgreSQL.
-- The object registers its partition in `pim_runtime.partitions` under a lease that never expires, so no PostgreSQL
-  Runner claims it, and it refuses a partition PostgreSQL already holds.
+How a family's chat is served, through the same routes and Live frames as any chat:
+
+- **Commands.** The Gate admits each into the application's ledger as always. The owner's `RunnerDO` hands it on
+  (`CommandRelay`, `src/family/deliver.ts`): the object stores it before answering, so a failed delivery is made again
+  and a repeated one is taken once. This covers messages, stop, fork, queued changes, retries, compaction, approval
+  decisions and timeouts, task results, triggers, held retries and coding wakes. The object applies each with the same
+  handlers as the PostgreSQL Runner (`@pim/runtime/commands`).
+- **Live and history.** `LiveRelayDO` replays a family's `chat:` topic from the family's own log, and the family sends
+  new events to it directly, with no PostgreSQL between. `/api/snapshot/chat/<id>`, `read_chat`, retry, fork, task
+  settlement and notifications read the family (`App.keptChats`).
+- **Sidebar.** A new chat is listed from the application's table as soon as it is made, with or without search. A family
+  tells its chat's line (busy, queued, context size) at the start and end of a run and when its queue changes
+  (`src/family/status.ts`); title, unread and Done come from the application's chat feed.
+
+The object's methods are for this Worker's own code. Each names the scope (`ownerId`, `partitionId`, `kind`).
+
 - A command is stored in the object before it is applied, once per `commandId`. An alarm applies what is pending and
   drives the run with no client attached, and recovers it after a restart. A call that had reached another service is
   not sent again.
@@ -107,8 +121,8 @@ causes also name their session or token, which the object checks again: `create`
   Read it with `outbox(scope, { after })`, going on while `more`. The call trims one page, and the alarm trims one page a
   wake until it has trimmed through, so the consumer does not call again. A read from before what was trimmed answers
   `outbox_trimmed`.
-- If `sync()` fails, the batches' ids are kept, and the next open says of each whether it landed. A message command looks
-  its submission up by request id before it submits anything.
+- If `sync()` fails, the batches' ids are kept, and the next open says of each whether it landed. pi takes a submission once per
+  request id, so a command applied again adds nothing.
 - Answers carry `directReply` as under the Runner. It is on every answer, so take what the person was told from
   `replyOfMessage` or `replyOfProjected` (`@pim/shared/transcript`), which leave out text beside a tool call, thinking,
   tool results and failed answers.
@@ -130,24 +144,21 @@ search has read, and a family whose outbox was trimmed before search existed rea
   stores it, so deleted, renamed or retried-away text is not returned even before the index hears of it. It answers
   `{ hits, nextCursor, index: { complete, families, behind, unindexedChats, changesPending, degraded } }`: show that the
   results may be partial when `complete` is false. Chats that no family holds are counted in `unindexedChats`; they are
-  not searched. It answers 503 when the index does not, and 501 without the bindings. The web app does not call it yet.
+  not searched. It answers 503 when the index does not, and 501 without the bindings. The web sidebar's search lists
+  its matches under the chats whose titles match, and says when they may be incomplete.
 - **Erasing an account** has each family delete the pictures only its records name and then its storage, then erases the
   owner's index, before the PostgreSQL rows that list the families go. Only the Worker can do this: the Node maintenance
   role leaves an account with families in place. Nothing else collects unreferenced pictures, as before.
 
-### Before chats are routed to these objects
+### What a family's chat does not have yet
 
-- The public gateway creates, submits and follows chats on the PostgreSQL path only.
-- Delegated tasks' results, triggers, coding wakes, approval timeouts and held retries are still written to PostgreSQL's
-  command inbox, which nothing delivers to a family object.
-- The sidebar, `read_chat`, `ui_state` and push notifications read PostgreSQL's projections, which hold nothing of these
-  chats.
-- Done, unread and `updated_at` as set on admission, and the guest message limit, are not applied by the object.
-- Retry from a message, queue changes, manual compaction and context reset have no method, replies carry no model
-  provenance, and there is no stalled-run watchdog.
+- The stalled-run watchdog: a run that makes no progress is not stopped for it.
+- Public shared links and account export hold no messages of any chat in the Worker, as before.
+- A PostgreSQL chat is not moved into a family.
 
 `test/family-workerd.test.ts` runs the class in Miniflare against a real PostgreSQL with stand-ins for the model, the
-external service and sandboxd, then again as a deployment's database login with the real index and queue.
+external service and sandboxd: first calling the object directly, then as a deployment's database login with the real
+index and queue, then through the public gateway as the web app does.
 `pnpm --filter @pim/worker bench` compares a turn's latency and writes on the PostgreSQL path and on a family
 (`test/family-bench.test.ts` says how and what it cannot tell).
 

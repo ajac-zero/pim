@@ -5,7 +5,7 @@
 	// - MaintenanceDO wakes on an exact-deadline alarm for triggers and retries.
 	// - RunnerDO drains commands, projections and task settlements when woken, then sleeps.
 	// - SandboxdContainerDO runs each owner's sandboxd sidecar as a container (below).
-	// - ConversationFamilyDO runs one conversation family's agent on its own SQLite; no chat is routed to it yet.
+	// - ConversationFamilyDO runs one conversation family's agent on its own SQLite; every new chat is kept in one.
 	// - UserIndexDO holds one owner's search index, which the families feed through the search queue.
 	// Postgres is reached with `pg` over the Neon `-pooler` endpoint (PIM_DATABASE_URL)
 	// or a Hyperdrive connection string (the DB binding below). Objects live in R2

@@ -20,7 +20,7 @@
 			// instead, to run codemode on an externally deployed sidecar.
 			{ "name": "SANDBOXD", "class_name": "SandboxdContainerDO" },
 			// A conversation family's agent in its own object, and each owner's search index over them.
-			// No chat is routed to a family object yet.
+			// Every new chat is kept in a family object; earlier chats stay in PostgreSQL.
 			{ "name": "FAMILY", "class_name": "ConversationFamilyDO" },
 			{ "name": "USER_INDEX", "class_name": "UserIndexDO" }
 		]

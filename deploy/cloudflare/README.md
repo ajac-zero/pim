@@ -2,8 +2,8 @@
 
 This is the operator's path from a checkout to a live deployment on Cloudflare Workers:
 one Worker (`packages/worker`) holding the Gate's fetch API and four Durable Objects
-(`LiveRelayDO`, `MaintenanceDO`, `RunnerDO`, `SandboxdContainerDO`, and the not yet routed
-`ConversationFamilyDO` with its `UserIndexDO`), PostgreSQL on Neon reached over its pooled
+(`LiveRelayDO`, `MaintenanceDO`, `RunnerDO`, `SandboxdContainerDO`, `ConversationFamilyDO`,
+which keeps every new chat, and `UserIndexDO`), PostgreSQL on Neon reached over its pooled
 endpoint, objects in an R2 bucket, and the static web app (`web/`) served as Cloudflare
 Assets or from a Pages project. It is a playbook, not automation: every step is run by
 hand, nothing here touches a live deployment, and the Node Compose and Quickstart
@@ -147,6 +147,10 @@ The `deploy:dry-run` proof above passes `--containers-rollout none` so it needs 
 Docker: Wrangler 4.173.1 otherwise builds the image even for a dry run. Point the deployment's custom
 domain (for example `pim.example.com`) at the Worker in the Cloudflare dashboard, and
 confirm `PIM_PUBLIC_URL` is that same origin.
+
+**Rolling back.** Chats made since this Worker keeps new chats in family objects live only there. A Worker without
+that routing leaves their commands queued and shows no transcript, so roll forward instead (`packages/worker/README.md`,
+"Conversation families").
 
 ## 5. Set the secrets
 

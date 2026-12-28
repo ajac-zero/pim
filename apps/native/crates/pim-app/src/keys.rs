@@ -6,7 +6,7 @@
 //! - `R` or `Cmd/Ctrl+Return` enter Reply Mode on the active chat tab
 //! - `Left` / `Right` switch active sibling fork when reading a branched chat
 //! - `Escape` (Android's Back) dismiss lightbox, palette, popover, the compact drawer, full-bleed
-//!   Canvas, or a phone's open agent form.
+//!   Canvas, a phone's open agent form, or the MCP servers page's question or chosen server.
 
 use rune::{Key, KeyEvent, Tx};
 
@@ -101,7 +101,7 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                     s.close_agent_editor();
                     true
                 } else {
-                    false
+                    s.mcp_back()
                 }
             }
             Key::Text(ch) if s.lightbox.is_some() => match ch.as_str() {

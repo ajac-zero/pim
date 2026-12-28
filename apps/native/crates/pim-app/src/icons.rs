@@ -86,6 +86,7 @@ pub enum LucideIcon {
     Check,
     Contact,
     Package,
+    Plug,
 }
 
 impl LucideIcon {
@@ -145,6 +146,7 @@ impl LucideIcon {
         LucideIcon::Check,
         LucideIcon::Contact,
         LucideIcon::Package,
+        LucideIcon::Plug,
     ];
 
     /// Embedded Lucide SVG geometry inside a `0 0 24 24` viewBox (MIT license, https://lucide.dev).
@@ -249,6 +251,7 @@ impl LucideIcon {
             LucideIcon::Package => {
                 r#"<path d="M21 8a2 2 0 0 1-1 1.73l-7 4a2 2 0 0 1-2 0l-7-4A2 2 0 0 1 3 8V8a2 2 0 0 1 1-1.73l7-4a2 2 0 0 1 2 0l7 4A2 2 0 0 1 21 8Z"/><path d="M3.3 7 12 12l8.7-5"/><path d="M12 22V12"/>"#
             }
+            LucideIcon::Plug => r#"<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>"#,
         }
     }
 

@@ -466,16 +466,6 @@ impl Client {
         self.call(Method::Post, &format!("/api/sessions/{}/fork", encode(chat)), Some(&json!({ "at": at_message_id })))
     }
 
-    /// Connected apps and MCP servers (`GET /api/mcp`).
-    pub fn mcp_servers(&self) -> Result<Vec<ConnectedMcp>> {
-        #[derive(serde::Deserialize)]
-        struct Body {
-            #[serde(default)]
-            servers: Vec<ConnectedMcp>,
-        }
-        Ok(self.call::<Body>(Method::Get, "/api/mcp", None)?.servers)
-    }
-
     // ---- approvals and notifications ----
 
     /// The tool calls waiting for a decision (`pending`), or the decided ones; every one with `None`.

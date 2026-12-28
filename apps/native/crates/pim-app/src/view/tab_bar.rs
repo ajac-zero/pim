@@ -262,6 +262,7 @@ fn tab_icon(s: &Pim, tab: &Tab, active: bool, t: &Tokens) -> El {
 pub fn page_icon(page: PageKind) -> LucideIcon {
     match page {
         PageKind::Agents => LucideIcon::Bot,
+        PageKind::Mcp => LucideIcon::Plug,
         PageKind::Files => LucideIcon::Folder,
         PageKind::Apps => LucideIcon::LayoutGrid,
         PageKind::Coding => LucideIcon::Code2,

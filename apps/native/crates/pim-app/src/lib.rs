@@ -13,6 +13,7 @@ mod keys;
 #[cfg(any(mobile, test))]
 mod keystore;
 mod math;
+mod mcp;
 mod menubar;
 mod notify;
 #[cfg_attr(mobile, path = "outpost_mobile.rs")]

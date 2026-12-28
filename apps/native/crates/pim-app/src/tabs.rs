@@ -6,6 +6,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PageKind {
     Agents,
+    Mcp,
     Files,
     Apps,
     Coding,
@@ -18,8 +19,9 @@ pub enum PageKind {
 }
 
 impl PageKind {
-    pub const ALL: [PageKind; 10] = [
+    pub const ALL: [PageKind; 11] = [
         PageKind::Agents,
+        PageKind::Mcp,
         PageKind::Files,
         PageKind::Apps,
         PageKind::Coding,
@@ -34,6 +36,7 @@ impl PageKind {
     pub fn label(self) -> &'static str {
         match self {
             PageKind::Agents => "Agents",
+            PageKind::Mcp => "MCP servers",
             PageKind::Files => "Files",
             PageKind::Apps => "Apps",
             PageKind::Coding => "Coding",
@@ -49,6 +52,7 @@ impl PageKind {
     pub fn slug(self) -> &'static str {
         match self {
             PageKind::Agents => "agents",
+            PageKind::Mcp => "mcp",
             PageKind::Files => "files",
             PageKind::Apps => "apps",
             PageKind::Coding => "coding",
@@ -64,6 +68,7 @@ impl PageKind {
     pub fn from_slug(slug: &str) -> Option<PageKind> {
         match slug {
             "agents" => Some(PageKind::Agents),
+            "mcp" => Some(PageKind::Mcp),
             "files" => Some(PageKind::Files),
             "apps" => Some(PageKind::Apps),
             "coding" => Some(PageKind::Coding),

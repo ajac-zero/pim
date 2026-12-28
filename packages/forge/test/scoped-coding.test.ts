@@ -5,7 +5,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
 import { ada, ScriptedPort, startReq, stack } from "./stack";
 import { outpostPoolId, type OutpostDestinationInfo } from "../src/forge";
@@ -705,6 +705,130 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 			await sbMidExit.unfreeze(hMidExit, qMidExit);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("serializes >=3 overlapping mandatory credential refreshes per thread via a FIFO queue, skips periodic ticks while busy, logs rejections redacted, rechecks archived/cancel state, and drains queued work completely", async () => {
+		const { threadId } = await s.forge.start(ada, startReq(`refresh-queue-${++n}`, { harness: "claude-code" }));
+		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "ok" }]) } }).step(threadId);
+
+		const deferred = () => {
+			let resolve!: () => void;
+			let reject!: (err: Error) => void;
+			const promise = new Promise<void>((res, rej) => {
+				resolve = res;
+				reject = rej;
+			});
+			return { promise, resolve, reject };
+		};
+
+		let active = 0;
+		let peak = 0;
+		let callCount = 0;
+		const trace: string[] = [];
+		const entered: ReturnType<typeof deferred>[] = [deferred(), deferred(), deferred(), deferred(), deferred()];
+		const release: ReturnType<typeof deferred>[] = [deferred(), deferred(), deferred(), deferred(), deferred()];
+
+		const w = s.worker({
+			turns: { "claude-code": new ScriptedPort([]) },
+			refreshCredentials: async () => {
+				const idx = callCount++;
+				active++;
+				peak = Math.max(peak, active);
+				trace.push(`start:${idx + 1}`);
+				entered[idx]?.resolve();
+				try {
+					await release[idx]?.promise;
+				} finally {
+					trace.push(`end:${idx + 1}`);
+					active--;
+				}
+			},
+		});
+		const internals = w as unknown as {
+			refresh: (id: string, o?: { skipIfInFlight?: boolean }) => Promise<void>;
+			drainRefresh: (id: string) => Promise<void>;
+		};
+
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			// Launch 4 overlapping mandatory refreshes simultaneously on the same thread.
+			const r1 = internals.refresh(threadId);
+			const r2 = internals.refresh(threadId);
+			const r3 = internals.refresh(threadId);
+			const r4 = internals.refresh(threadId);
+
+			await entered[0]!.promise;
+			expect(active).toBe(1);
+			expect(peak).toBe(1);
+			expect(trace).toEqual(["start:1"]);
+
+			// Periodic tick while refreshes are active/queued must skip immediately without queuing.
+			await internals.refresh(threadId, { skipIfInFlight: true });
+			expect(callCount).toBe(1);
+
+			// Start draining while r1..r4 are active/queued: drain must NOT resolve until the entire queue (including later enqueued work) finishes.
+			let drained = false;
+			const drainPromise = internals.drainRefresh(threadId).then(() => {
+				drained = true;
+			});
+			await Promise.resolve();
+			expect(drained).toBe(false);
+
+			// Finish r1 -> strictly starts r2 (never r3 or r4 concurrently).
+			release[0]!.resolve();
+			await entered[1]!.promise;
+			await r1;
+			expect(peak).toBe(1);
+			expect(trace).toEqual(["start:1", "end:1", "start:2"]);
+			expect(drained).toBe(false);
+
+			// Reject r2 with a secret-bearing error -> logged redacted, never stalls r3.
+			release[1]!.reject(new Error("git config failed Bearer pimgw_topsecret_token_999"));
+			await entered[2]!.promise;
+			await r2;
+			expect(peak).toBe(1);
+			expect(trace).toEqual(["start:1", "end:1", "start:2", "end:2", "start:3"]);
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+			const logged = String(warnSpy.mock.calls[0]?.[0] ?? "");
+			expect(logged).toContain("pim.forge.credential_refresh_failed");
+			expect(logged).toContain("[redacted]");
+			expect(logged).not.toContain("pimgw_topsecret_token_999");
+
+			// Queue a 5th mandatory refresh while drainPromise is ALREADY waiting on the earlier tail (r4).
+			const r5 = internals.refresh(threadId);
+			release[2]!.resolve();
+			await entered[3]!.promise;
+			await r3;
+			expect(peak).toBe(1);
+			expect(trace).toEqual(["start:1", "end:1", "start:2", "end:2", "start:3", "end:3", "start:4"]);
+			expect(drained).toBe(false);
+
+			// Cancel the thread before r5 reaches the head of the queue -> r5 must re-check DB state and skip invoking refreshCredentials.
+			await s.pool.query("update pim_forge.forge_threads set cancel_state = 'requested' where thread_id = $1", [threadId]);
+			release[3]!.resolve();
+			await Promise.all([r4, r5, drainPromise]);
+			expect(drained).toBe(true);
+			expect(peak).toBe(1);
+			expect(callCount).toBe(4);
+			expect(trace).toEqual(["start:1", "end:1", "start:2", "end:2", "start:3", "end:3", "start:4", "end:4"]);
+
+			// Clear cancel_state and confirm queue map cleaned up so a fresh periodic tick executes cleanly once idle.
+			await s.pool.query("update pim_forge.forge_threads set cancel_state = 'none' where thread_id = $1", [threadId]);
+			const r6 = internals.refresh(threadId, { skipIfInFlight: true });
+			await entered[4]!.promise;
+			release[4]!.resolve();
+			await r6;
+			expect(callCount).toBe(5);
+			expect(peak).toBe(1);
+
+			// Archive thread and verify subsequent mandatory refresh also skips cleanly.
+			await s.forge.archive(ada, threadId);
+			await internals.refresh(threadId);
+			expect(callCount).toBe(5);
+		} finally {
+			warnSpy.mockRestore();
+			for (const g of release) g.resolve();
 		}
 	});
 });

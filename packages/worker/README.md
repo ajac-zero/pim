@@ -89,8 +89,8 @@ in `pim_runtime.partitions` as the object's, under a lease that never expires, s
 PostgreSQL; no chat moves between the two, and neither path falls back to the other. The transcript is written in one
 place only.
 
-**Do not roll back to a Worker without this routing once chats have been made:** an earlier Worker leaves their commands
-queued and shows no transcript for them.
+**Do not roll back to a Worker without this routing while objects still hold chats:** an earlier Worker leaves their
+commands queued and shows no transcript for them. Hand the families back first (see "Rolling back").
 
 How a family's chat is served, through the same routes and Live frames as any chat:
 
@@ -102,6 +102,11 @@ How a family's chat is served, through the same routes and Live frames as any ch
 - **Live and history.** `LiveRelayDO` replays a family's `chat:` topic from the family's own log, and the family sends
   new events to it directly, with no PostgreSQL between. `/api/snapshot/chat/<id>`, `read_chat`, retry, fork, task
   settlement and notifications read the family (`App.keptChats`).
+- **Shared links and export.** A public shared link and account export read a family's chat from its object, under the
+  same share and owner checks as any chat.
+- **Stalled runs.** The object stops a run that makes no progress as the Runner does (`PIM_RUN_STALL_MS`,
+  `PIM_STOP_GRACE_MS`, `@pim/runtime/watchdog`), on its one alarm. A run that ignores the stop is abandoned and its
+  storage closed, so nothing it writes late is kept, and the chat takes the next message.
 - **Sidebar.** A new chat is listed from the application's table as soon as it is made, with or without search. A family
   tells its chat's line (busy, queued, context size) at the start and end of a run and when its queue changes
   (`src/family/status.ts`); title, unread and Done come from the application's chat feed.
@@ -150,11 +155,21 @@ search has read, and a family whose outbox was trimmed before search existed rea
   owner's index, before the PostgreSQL rows that list the families go. Only the Worker can do this: the Node maintenance
   role leaves an account with families in place. Nothing else collects unreferenced pictures, as before.
 
-### What a family's chat does not have yet
+### Rolling back
 
-- The stalled-run watchdog: a run that makes no progress is not stopped for it.
-- Public shared links and account export hold no messages of any chat in the Worker, as before.
-- A PostgreSQL chat is not moved into a family.
+A family's chats can be handed back to PostgreSQL, which then serves them as it serves any chat
+(`src/family/handback.ts`):
+
+1. Set `PIM_FAMILY_CHATS=off` and deploy, so new chats are placed on PostgreSQL.
+2. As an admin, in a browser session, `GET /api/admin/families` lists who still has families. For each owner,
+   `POST /api/admin/families/evacuate` with `{ "ownerId": "o_..." }` hands back at most 20 a request; repeat until
+   `remaining` is 0 and no result is `failed`.
+3. Only then roll back to a Worker without this routing.
+
+The object copies its conversations, entries and state to PostgreSQL in one transaction, compares what was written, and
+releases the partition's lease. A family that fails stays its object's, untouched, and asking again is safe. A run under
+way shows what it had written as an aborted answer and is asked again on PostgreSQL. The object keeps its sealed copy
+until the account is erased. A PostgreSQL chat is never moved into a family.
 
 `test/family-workerd.test.ts` runs the class in Miniflare against a real PostgreSQL with stand-ins for the model, the
 external service and sandboxd: first calling the object directly, then as a deployment's database login with the real
@@ -184,6 +199,8 @@ Worker does not run migrations.
 
 ## Not yet in workerd
 
+- Scaling pictures down: sharp cannot load, so a whole picture of at most 1 MB, which is what both apps send, is taken
+  as it is and a larger one is refused.
 - Forge's assembly (coding sandboxes on Docker, the pool scheduler, Amp threads) and
   the host-operations tools: they need a host filesystem, a Docker daemon or a host
   daemon workerd has not got, so the coding tools answer that they cannot run and the

@@ -719,7 +719,7 @@ async function indexed(ownerId: string, query: string): Promise<Hit[]> {
 	return ((await response.json()) as { hits?: Hit[] }).hits ?? [];
 }
 
-async function fault(name: "indexDown" | "queueLost", on: boolean): Promise<void> {
+async function fault(name: "indexDown" | "queueLost" | "familyDown", on: boolean): Promise<void> {
 	await (await mf.getWorker("pim")).fetch(`http://localhost/__fault?name=${name}&on=${on ? 1 : 0}`);
 }
 
@@ -1733,6 +1733,28 @@ const read = (messages: { id: string; role: string; parts: unknown[]; stopReason
 		expect(model.turns.length).toBe(asked + 2);
 	});
 
+	it("takes a message sent while its family is being handed back exactly once, whichever gets there first", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		model.onTurn = (turn) => void setTimeout(() => turn.finish(`heard ${turn.lastUser.split("\n").at(-1)}`), 100);
+		for (const [round, lead] of [0, 30, 150, -300].entries()) {
+			const chat = await newChatAtGate(ada);
+			await sendAtGate(ada, chat, `opening ${round}`);
+			await answeredAtGate(ada, chat, `heard opening ${round}`);
+			expect(await holderOf(chat)).toBe("do:family");
+			const send = () => sendAtGate(ada, chat, `crossing ${round}`);
+			const back = () => evacuate(ada, { ownerId: ada.caller.ownerId });
+			const [, moved] = await Promise.all([lead < 0 ? wait(-lead).then(send) : send(), lead > 0 ? wait(lead).then(back) : back()]);
+			expect(moved.body.results.filter((result) => result.state === "failed")).toEqual([]);
+			await answeredAtGate(ada, chat, `heard crossing ${round}`);
+			await restAtGate(ada, chat);
+			expect(await holderOf(chat)).not.toBe("do:family");
+			const transcript = await transcriptOf(ada, chat);
+			expect(transcript.filter((message) => message.role === "user").map(textOfMessage)).toEqual([`opening ${round}`, `crossing ${round}`]);
+			expect((await answersOf(ada, chat)).filter((answer) => answer === `heard crossing ${round}`)).toHaveLength(1);
+		}
+		model.onTurn = undefined;
+	});
+
 	it("goes on with the same chats on PostgreSQL, forks included, and then on a Worker without families", { timeout: 240_000 }, async () => {
 		const ada = people.ada!;
 		const next = await talkAtGate(ada, story, "and another bird", "Gannet");
@@ -1774,5 +1796,557 @@ const read = (messages: { id: string; role: string; parts: unknown[]; stopReason
 		for (const table of ["partitions", "entries", "family_evacuations"]) expect((await pool.query(`SELECT 1 FROM pim_runtime.${table} WHERE owner_id = $1`, [bo.caller.ownerId])).rows, table).toEqual([]);
 		expect(await value(rpc(scope, "status"))).toMatchObject({ alarm: null, pendingCommands: 0 });
 		expect((await rpc(scope, "page", chat)).ok).toBe(false);
+	});
+});
+
+// ---- adversarial: two devices at once, an object lost mid-turn, a long outage, and who may see what ----
+
+type Frame = { type: string; topic?: string; cursor?: string; kind?: string; data?: unknown };
+/** A socket to the Gate as a client that keeps every frame it is sent, following one chat from a cursor. */
+async function raw(person: Person, chat: string, cursor: string) {
+	const response = await mf.dispatchFetch("http://localhost/api/ws", { headers: { upgrade: "websocket", cookie: `pim_session=${person.token}`, origin: "http://localhost" } });
+	const socket = response.webSocket!;
+	const frames: Frame[] = [];
+	socket.accept();
+	socket.addEventListener("message", (event) => {
+		const frame = JSON.parse(event.data as string) as Frame;
+		if (frame.topic === `chat:${chat}`) frames.push(frame);
+	});
+	socket.send(JSON.stringify({ type: "subscribe", topic: `chat:${chat}`, cursor }));
+	const events = () => frames.filter((frame) => frame.type === "event" || frame.type === "coalesced_progress");
+	return {
+		frames,
+		events,
+		/** Where it would resume from. */
+		cursor: () => events().at(-1)?.cursor ?? cursor,
+		close: () => socket.close(1000),
+	};
+}
+const commitOf = (cursor: string) => Number(cursor.split(":")[2]);
+/** What a frame says of messages that are committed: not the passing states of an answer still being written. */
+const committed = (frames: Frame[]) =>
+	frames.flatMap((frame) => {
+		const data = frame.data as { events?: { kind: string; data: unknown }[] };
+		const events = frame.kind === "batch" ? data.events! : [{ kind: frame.kind!, data: frame.data }];
+		return events.flatMap((event) => {
+			if (event.kind === "message") return [`${commitOf(frame.cursor!)} message ${(event.data as { message: { id: string } }).message.id}`];
+			if (event.kind === "message.removed") return [`${commitOf(frame.cursor!)} removed ${(event.data as { ids: string[] }).ids.join()}`];
+			return [];
+		});
+	});
+
+const scopeOf = async (person: Person, chat: string): Promise<FamilyScope> => ({
+	ownerId: person.caller.ownerId,
+	partitionId: (await pool.query("SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0].partition_id as string,
+	kind: "family",
+});
+/** Waits until the chat's family has nothing left to apply or run. */
+const atRest = async (person: Person, chat: string) => {
+	const scope = await scopeOf(person, chat);
+	await until("the family to come to rest", async () => {
+		const pending = (await pool.query("SELECT 1 FROM pim_app.accepted_commands WHERE public_chat_id = $1 AND state = 'inbox_accepted'", [chat])).rowCount;
+		const status = await value(rpc<{ pendingCommands: number; open: boolean }>(scope, "status"));
+		return !pending && status.pendingCommands === 0 && !status.open;
+	}, 60_000);
+};
+
+(adminUrl ? describe : describe.skip)("conversation families under races, restarts and outages", () => {
+	beforeAll(() => setUp({ search: true, asLogin: true }), 300_000);
+	afterAll(tearDown);
+
+	/** The model answers each request by itself, a little later, naming what it was last told. */
+	const answering = (after = 200) => {
+		model.onTurn = (turn) => void setTimeout(() => turn.finish(`heard ${turn.lastUser.split("\n").at(-1)}`), after);
+	};
+	/** Both at once, or the one given a head start of `lead` ms: the first when it is positive, the second when negative. */
+	const raced = <A, B>(first: () => Promise<A>, second: () => Promise<B>, lead: number): Promise<[A, B]> =>
+		Promise.all([lead < 0 ? wait(-lead).then(first) : first(), lead > 0 ? wait(lead).then(second) : second()]);
+	const secondDevice = async () => ({ ...people.ada!, ...(await signIn(people.ada!.caller.ownerId)) });
+	const usersOf = async (person: Person, chat: string) => (await transcriptOf(person, chat)).filter((message) => message.role === "user").map(textOfMessage);
+	const talked = async (person: Person, chat: string, text: string) => {
+		await sendAtGate(person, chat, text);
+		await answeredAtGate(person, chat, `heard ${text}`);
+	};
+
+	it("settles a message and a stop sent at once from two devices, losing and repeating nothing", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const phone = await secondDevice();
+		answering(400);
+		const chat = await newChatAtGate(ada);
+		await talked(ada, chat, "hello");
+		const sent: { text: string; commandId: string }[] = [];
+		// At once, the stop just after or well after the message, and the stop first.
+		for (const [round, lead] of [0, 0, 50, 150, 1_500, -300].entries()) {
+			const text = `race ${round}`;
+			const commandId = randomUUID();
+			sent.push({ text, commandId });
+			const send = () => post(ada, `/api/sessions/${chat}/messages`, { commandId, text });
+			const stop = () => post(phone, `/api/sessions/${chat}/abort`, { commandId: randomUUID() });
+			await (round % 2 ? raced(stop, send, -lead) : raced(send, stop, lead));
+			await atRest(ada, chat);
+		}
+		const scope = await scopeOf(ada, chat);
+		const users = await usersOf(ada, chat);
+		expect(new Set(users).size).toBe(users.length);
+		for (const { text, commandId } of sent) {
+			const ledger = (await pool.query("SELECT state, pi_request_id FROM pim_app.accepted_commands WHERE command_id = $1", [commandId])).rows[0];
+			expect(ledger.state).toBe("runtime_committed");
+			const submission = (await (await mf.dispatchFetch(`http://localhost/?name=family:${scope.ownerId}:${scope.partitionId}`, { method: "POST", body: JSON.stringify({ method: "submission", args: [scope, chat, ledger.pi_request_id] }) })).json()) as { status: string };
+			// Taken once: answered, or withdrawn by the stop before the agent read it.
+			expect(["done", "unanswered"], `${text}: ${submission.status}`).toContain(submission.status);
+			if (submission.status === "done") expect(users).toContain(text);
+			expect((await answersOf(ada, chat)).filter((answer) => answer === `heard ${text}`).length).toBeLessThanOrEqual(1);
+		}
+		// The races went both ways: some turns were stopped, and some answered.
+		const heard = (await answersOf(ada, chat)).filter((answer) => answer.startsWith("heard race"));
+		expect(heard.length).toBeGreaterThan(0);
+		expect(heard.length).toBeLessThan(sent.length);
+		await talked(ada, chat, "after the races");
+		model.onTurn = undefined;
+	});
+
+	it("leaves nothing of a chat deleted while another device sends to it", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const phone = await secondDevice();
+		answering(500);
+		const outcomes: number[] = [];
+		// At once, the message well first, and the delete well first.
+		for (const [round, lead] of [0, 500, -500, 10].entries()) {
+			const chat = await newChatAtGate(ada);
+			await talked(ada, chat, `opening ${round}`);
+			const scope = await scopeOf(ada, chat);
+			const send = () => gate(phone, "POST", `/api/sessions/${chat}/messages`, { commandId: randomUUID(), text: `into the void ${round}` });
+			const remove = () => gate(ada, "DELETE", `/api/sessions/${chat}`);
+			const [sent, deleted] = await raced(send, remove, lead);
+			expect(deleted.status).toBe(200);
+			expect([200, 202, 404]).toContain(sent.status);
+			outcomes.push(sent.status);
+			await atRest(ada, chat);
+			expect((await value(rpc<{ pendingCommands: number; open: boolean }>(scope, "status"))).open).toBe(false);
+			expect((await gate(ada, "GET", `/api/snapshot/chat/${chat}`)).status).toBe(404);
+			expect((await sidebarOf(ada)).map((row) => row.chatId)).not.toContain(chat);
+			expect(JSON.stringify(await get(ada, "/api/export"))).not.toContain(`into the void ${round}`);
+		}
+		expect(outcomes[1]).toBe(202);
+		expect(outcomes[2]).toBe(404);
+		model.onTurn = undefined;
+	});
+
+	it("forks a chat or refuses to while another device deletes it, never half", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const phone = await secondDevice();
+		answering();
+		const outcomes: number[] = [];
+		// At once, the delete part way into the fork, the fork well first, and the delete well first.
+		for (const [round, lead] of [0, 40, 1_500, -500].entries()) {
+			const parent = await newChatAtGate(ada);
+			await talked(ada, parent, `keep this ${round}`);
+			const before = read(await transcriptOf(ada, parent));
+			const at = before.filter((message) => message.role === "assistant").at(-1)!.id;
+			const fork = () => gate<{ id: string }>(phone, "POST", `/api/sessions/${parent}/fork`, { at });
+			const remove = () => gate(ada, "DELETE", `/api/sessions/${parent}`);
+			const [forked, deleted] = await raced(fork, remove, lead);
+			expect(deleted.status).toBe(200);
+			expect([200, 400, 404]).toContain(forked.status);
+			outcomes.push(forked.status);
+			const made = (await pool.query("SELECT public_chat_id::text AS id FROM pim_app.conversations WHERE forked_from = $1 AND deleted_at IS NULL", [parent])).rows.map((row) => row.id as string);
+			if (forked.status !== 200) {
+				expect(made).toEqual([]);
+				continue;
+			}
+			expect(made).toEqual([forked.body.id]);
+			await until("the fork to hold what it was made from", async () => isDeepStrictEqual(read(await transcriptOf(ada, forked.body.id)), before));
+			let history = "";
+			const answer = model.onTurn!;
+			model.onTurn = (turn) => (history = turn.history, answer(turn));
+			await talked(ada, forked.body.id, `go on ${round}`);
+			expect(history).toContain(`keep this ${round}`);
+			model.onTurn = answer;
+			expect((await gate(ada, "GET", `/api/snapshot/chat/${parent}`)).status).toBe(404);
+		}
+		expect(outcomes[2]).toBe(200);
+		expect(outcomes[3]).toBe(404);
+		model.onTurn = undefined;
+	});
+
+	it("never answers a search with a title renamed away, however far behind the index is", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		answering();
+		const chat = await newChatAtGate(ada);
+		await talked(ada, chat, "the wren sings");
+		expect((await gate(ada, "PUT", `/api/sessions/${chat}`, { title: "Goldcrest diary" })).status).toBe(200);
+		await found(ada, "goldcrest", (result) => result.hits.length === 1);
+		await fault("queueLost", true);
+		await Promise.all([
+			gate(ada, "PUT", `/api/sessions/${chat}`, { title: "Dunnock diary" }),
+			sendAtGate(ada, chat, "and the dunnock hops"),
+		]);
+		await answeredAtGate(ada, chat, "heard and the dunnock hops");
+		// The index still has the old title and none of the new words: nothing stale is shown, and it says it is behind.
+		expect((await indexed(ada.caller.ownerId, "goldcrest")).length).toBeGreaterThan(0);
+		const lagging = await search(ada, "goldcrest");
+		expect(lagging.hits.filter((hit) => hit.messageId === undefined)).toEqual([]);
+		await fault("queueLost", false);
+		const caught = await found(ada, "dunnock", (result) => result.index.complete && result.hits.length === 3, 150_000);
+		expect(caught.hits.filter((hit) => hit.messageId === undefined).map((hit) => hit.title)).toEqual(["Dunnock diary"]);
+		expect((await search(ada, "goldcrest")).hits).toEqual([]);
+		model.onTurn = undefined;
+	});
+
+	it("replays exactly from a device's cursor after the object is lost mid-answer and mid-tool-call", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		answering();
+		const chat = await newChatAtGate(ada);
+		await talked(ada, chat, "start");
+		model.onTurn = undefined;
+		const origin = (await chatOf(ada, chat)).liveCursor!;
+
+		/** Follows from `from`, loses the object once `lose` says to, finishes the turn, and resumes from the last frame heard. */
+		const across = async (from: string, turn: () => Promise<void>, finish: () => Promise<void>) => {
+			const first = await raw(ada, chat, from);
+			await turn();
+			await until("something of it on the socket", () => first.events().length > 0);
+			await start({ search: true });
+			const resumed = first.cursor();
+			first.close();
+			await finish();
+			await atRest(ada, chat);
+			const second = await raw(ada, chat, resumed);
+			const whole = await raw(ada, chat, from);
+			const last = (await chatOf(ada, chat)).liveCursor!;
+			await until("both sockets to catch up", () => second.cursor() === last && whole.cursor() === last);
+			const heard = [...first.events(), ...second.events()];
+			const commits = heard.map((frame) => commitOf(frame.cursor!));
+			// Nothing twice, nothing out of order, nothing at or before where it began, and no reload.
+			expect(commits).toEqual([...new Set(commits)].sort((a, b) => a - b));
+			expect(commits[0]).toBeGreaterThan(commitOf(from));
+			expect([...first.frames, ...second.frames].filter((frame) => frame.type === "snapshot_required")).toEqual([]);
+			// And every message the log holds, once: what one socket replaying it all from the start is told.
+			expect(committed(heard)).toEqual(committed(whole.events()));
+			expect(committed(heard).length).toBeGreaterThan(0);
+			second.close();
+			whole.close();
+			return last;
+		};
+
+		let asked = model.turns.length;
+		const after = await across(
+			origin,
+			async () => {
+				await sendAtGate(ada, chat, "a long answer");
+				(await turnFor("a long answer", asked)).write("part one ");
+			},
+			async () => (await until("the model to be asked again", () => model.turns[asked + 1], 60_000)).finish("the whole answer"),
+		);
+		await answeredAtGate(ada, chat, "the whole answer");
+
+		asked = model.turns.length;
+		const sent = service.requests.length;
+		await across(
+			after,
+			async () => {
+				await sendAtGate(ada, chat, "call and wait");
+				(await turnFor("call and wait", asked)).call("codemode", { code: 'await tools.http_request({ method: "POST", url: "http://effects.example.com/hang", body: "once" });' });
+				await until("the effect", () => service.requests.length > sent);
+			},
+			async () => (await until("the model to hear the call was lost", () => model.turns.slice(asked + 1).find((turn) => turn.toolResult !== undefined), 60_000)).finish("I could not tell."),
+		);
+		await answeredAtGate(ada, chat, "I could not tell.");
+		expect(service.requests.length).toBe(sent + 1);
+		expect(await usersOf(ada, chat)).toEqual(["start", "a long answer", "call and wait"]);
+	});
+
+	it("rebuilds a lost index from the families after a long outage and a trimmed outbox, while chats go on streaming", { timeout: 300_000 }, async () => {
+		const ada = people.ada!;
+		answering();
+		const one = await newChatAtGate(ada);
+		const two = await newChatAtGate(ada);
+		await talked(ada, one, "avocet one");
+		await talked(ada, two, "avocet two");
+		await found(ada, "avocet", (result) => result.index.complete && result.hits.length === 4, 150_000);
+		for (const chat of [one, two]) await exported(await scopeOf(ada, chat).then((scope) => ({ id: chat, scope })));
+
+		// The index and the queue go, for long enough that more is said and every outbox is trimmed as far as it may be.
+		await fault("indexDown", true);
+		await fault("queueLost", true);
+		await talked(ada, one, "avocet three");
+		await talked(ada, two, "avocet four");
+		for (const chat of [one, two]) {
+			const scope = await scopeOf(ada, chat);
+			const outbox = await value(rpc<Outbox>(scope, "outbox", { limit: 1_000 }));
+			await value(rpc(scope, "trimOutbox", outbox.commits.at(-1)!.seq));
+			await until("the trim", async () => !(await value(rpc<{ trimPending: boolean }>(scope, "status"))).trimPending);
+		}
+		// An answer is streaming when the runtime goes down and the index is lost with it.
+		model.onTurn = undefined;
+		const asked = model.turns.length;
+		await sendAtGate(ada, one, "avocet five");
+		(await turnFor("avocet five", asked)).write("heard ");
+		await mf.dispose();
+		const lost = (await readdir(persist)).filter((name) => name.includes("UserIndexDO"));
+		expect(lost.length).toBeGreaterThan(0);
+		for (const name of lost) await rm(join(persist, name), { recursive: true });
+		mf = undefined as never;
+		await start({ search: true });
+		(await until("the model to be asked again", () => model.turns[asked + 1], 90_000)).finish("heard avocet five");
+		await answeredAtGate(ada, one, "heard avocet five");
+		answering();
+		await talked(ada, two, "avocet six");
+
+		// Everything said before, during and after the outage is found again, each message once.
+		const whole = await found(ada, "avocet", (result) => result.index.complete && result.hits.length === 12, 240_000);
+		expect(new Set(whole.hits.map((hit) => `${hit.chatId}/${hit.messageId}`)).size).toBe(12);
+		expect(await usersOf(ada, one)).toEqual(["avocet one", "avocet three", "avocet five"]);
+		expect(await usersOf(ada, two)).toEqual(["avocet two", "avocet four", "avocet six"]);
+		model.onTurn = undefined;
+	});
+
+	it("shows nobody else a family's words by search, link or export, and never stands in PostgreSQL for a family", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const bo = people.bo!;
+		answering();
+		const chat = await newChatAtGate(ada);
+		await talked(ada, chat, "the bittern booms in secret");
+		await found(ada, "bittern", (result) => result.hits.length === 2);
+		const { link } = await post<{ link: { url: string; id: string } }>(ada, `/api/sessions/${chat}/link`, undefined, "PUT");
+		const page = link.url.replace("/shared/", "/api/shared/");
+
+		expect((await search(bo, "bittern")).hits).toEqual([]);
+		expect(await indexed(bo.caller.ownerId, "bittern")).toEqual([]);
+		expect(JSON.stringify(await get(bo, "/api/export"))).not.toContain("bittern");
+		expect((await gate(bo, "GET", `/api/sessions/${chat}/link`)).body).toEqual({ link: null });
+		expect((await gate(bo, "PUT", `/api/sessions/${chat}/link`)).status).toBe(404);
+		expect((await gate(bo, "DELETE", `/api/sessions/${chat}/link`)).status).toBeLessThan(300);
+		// The owner's link stands, and reads only under the owner's name.
+		expect((await mf.dispatchFetch(page)).status).toBe(200);
+		expect((await mf.dispatchFetch(page.replace(ada.caller.ownerId, bo.caller.ownerId))).status).toBe(404);
+
+		// With the family not answering, each read fails: none is served empty from PostgreSQL, which holds none of it.
+		await fault("familyDown", true);
+		for (const [method, path] of [["GET", `/api/snapshot/chat/${chat}`], ["GET", `/api/sessions/${chat}/messages`], ["GET", "/api/export"], ["PUT", `/api/sessions/${chat}/link`]] as const) {
+			const answer = await gate(ada, method, path);
+			expect(answer.status, `${method} ${path}: ${JSON.stringify(answer.body).slice(0, 200)}`).toBeGreaterThanOrEqual(500);
+		}
+		// The copy made before stays as it was.
+		expect((await mf.dispatchFetch(page)).status).toBe(200);
+		await fault("familyDown", false);
+		expect(JSON.stringify(await get(ada, "/api/export"))).toContain("bittern");
+
+		expect((await gate(ada, "DELETE", `/api/sessions/${chat}/link`)).status).toBeLessThan(300);
+		expect((await mf.dispatchFetch(page)).status).toBe(404);
+		model.onTurn = undefined;
+	});
+});
+
+// ---- the native client (`apps/native/crates/pim-client`): the requests it makes, with its token and nothing a browser adds ----
+
+// Run against a family's chats and, with `PIM_FAMILY_CHATS=off`, against PostgreSQL's: the same requests must be answered the same way.
+describe.each([
+	["conversation families", {} as Record<string, string>],
+	["PostgreSQL", { PIM_FAMILY_CHATS: "off" }],
+])("the native client against %s", (kept, bindings) => {
+	const family = kept === "conversation families";
+	if (!adminUrl) return it.skip("needs PostgreSQL");
+	beforeAll(() => setUp({ asLogin: true, bindings }), 300_000);
+	afterAll(tearDown);
+
+	let token = "";
+	const request = (method: string, path: string, body?: unknown) =>
+		mf.dispatchFetch(`http://localhost${path}`, {
+			method,
+			headers: { authorization: `Bearer ${token}`, accept: "application/json", "user-agent": "pim-native/0.1.0", ...(body === undefined ? {} : { "content-type": "application/json" }) },
+			...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		});
+	const call = async <T = any>(method: string, path: string, body?: unknown): Promise<T> => {
+		const response = await request(method, path, body);
+		const text = await response.text();
+		expect(response.status, `${method} ${path}: ${text.slice(0, 300)}`).toBeLessThan(300);
+		return (text ? JSON.parse(text) : undefined) as T;
+	};
+	/** Its Live socket: the token in a header, no cookie and no Origin, topics subscribed from their snapshots' cursors. */
+	async function live() {
+		const response = await mf.dispatchFetch("http://localhost/api/ws", { headers: { upgrade: "websocket", authorization: `Bearer ${token}` } });
+		expect(response.status).toBe(101);
+		const socket = response.webSocket!;
+		const frames: Frame[] = [];
+		let closed: number | undefined;
+		socket.accept();
+		socket.addEventListener("message", (event) => frames.push(JSON.parse(event.data as string) as Frame));
+		socket.addEventListener("close", (event) => (closed = event.code));
+		return {
+			frames,
+			closed: () => closed,
+			subscribe: (topic: string, cursor?: string | null) => socket.send(JSON.stringify({ type: "subscribe", topic, ...(cursor ? { cursor } : {}) })),
+			/** The latest text of each message of a chat the frames told of. */
+			said(chat: string) {
+				const messages = new Map<string, Message>();
+				for (const frame of frames.filter((f) => f.topic === `chat:${chat}` && f.kind)) {
+					const data = frame.data as { events?: { kind: string; data: any }[] };
+					for (const event of frame.kind === "batch" ? data.events! : [{ kind: frame.kind!, data: frame.data as any }]) {
+						if (event.kind === "message" || event.kind === "message.partial") {
+							if (event.data.replaces !== undefined) messages.delete(event.data.replaces);
+							messages.set(event.data.message.id, event.data.message);
+						} else if (event.kind === "message.removed") for (const id of event.data.ids) messages.delete(id);
+					}
+				}
+				return [...messages.values()].map(textOfMessage).filter(Boolean);
+			},
+			close: () => socket.close(1000),
+		};
+	}
+	const chatPage = (chat: string) => call<Omit<Page, "messages"> & { messages: (Message & { stopReason?: string })[] }>("GET", `/api/snapshot/chat/${chat}?limit=100`);
+	const answered = (chat: string, text: string) => until(`the answer ${text}`, async () => (await chatPage(chat)).messages.some((message) => message.role === "assistant" && !message.partial && textOfMessage(message) === text), 60_000);
+	/** Not at work, and every command taken: the Worker tells of a PostgreSQL chat's command a little after its run has taken it. */
+	const resting = async (chat: string) => {
+		await until("the chat to come to rest", async () => (await call<{ sessions: Row[] }>("GET", "/api/snapshot/sidebar?limit=50")).sessions.find((row) => row.chatId === chat)?.busy === false, 60_000);
+		// Read from the ledger itself: polled through the API this would meet the token's rate limit.
+		await until("its messages to be taken", async () => (await pool.query("SELECT 1 FROM pim_app.accepted_commands WHERE public_chat_id = $1 AND state = 'inbox_accepted' AND kind IN ('user_message', 'retry_from', 'compact')", [chat])).rowCount === 0, 60_000);
+	};
+
+	it("follows, sends, steers, stops, retries, forks, compacts, finishes and reconnects as it does on PostgreSQL", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		token = (await post<{ token: string }>(ada, "/auth/tokens", { name: "native" })).token;
+		expect((await call("GET", "/api/account")).username).toBe("ada");
+		const agent = (await call<{ agents: { id: string; default?: boolean }[] }>("GET", "/api/agents")).agents[0]!;
+		const model_ = (await call<{ choices: { provider: string; id: string }[] }>("GET", "/api/model")).choices[0]!;
+		const sidebar = await call<{ sessions: Row[]; liveCursor: string | null }>("GET", "/api/snapshot/sidebar?limit=50");
+		const socket = await live();
+		socket.subscribe("sidebar", sidebar.liveCursor);
+		const chat = (await call<{ id: string }>("POST", "/api/sessions", { agent: agent.id })).id;
+		expect((await holderOf(chat)) === "do:family").toBe(family);
+		socket.subscribe(`chat:${chat}`, (await chatPage(chat)).liveCursor);
+		await call("PUT", `/api/sessions/${chat}/model`, { provider: model_.provider, id: model_.id });
+		await call("PUT", `/api/sessions/${chat}/thinking`, { level: "high" });
+
+		// A message with a picture, as both apps send one.
+		const operation = () => ({ operationId: randomUUID() });
+		const send = async (text: string, extra: Record<string, unknown> = {}) => {
+			const id = operation().operationId;
+			await call("POST", `/api/sessions/${chat}/messages`, { content: text, text, operationId: id, commandId: id, ...extra });
+		};
+		let asked = model.turns.length;
+		const id = randomUUID();
+		await call("POST", `/api/sessions/${chat}/messages`, { content: [{ type: "text", text: "what is this" }, { type: "image", data: PIXEL, mimeType: "image/png" }], text: "what is this", operationId: id, commandId: id });
+		(await turnFor("what is this", asked)).write("A pi");
+		await until("the answer as it streams", () => socket.said(chat).includes("A pi"));
+		model.turns[asked]!.finish("xel.");
+		await answered(chat, "A pixel.");
+		await until("the answer on the socket", () => socket.said(chat).includes("A pixel."));
+		await resting(chat);
+		const picture = (await chatPage(chat)).messages[0]!.parts.find((part) => part.type === "image") as unknown as { url: string };
+		const bytes = await request("GET", picture.url);
+		expect([bytes.status, bytes.headers.get("content-type")]).toEqual([200, "image/png"]);
+		// One cut short is refused rather than kept in the chat.
+		const cut = randomUUID();
+		expect((await request("POST", `/api/sessions/${chat}/messages`, { content: [{ type: "image", data: PIXEL.slice(0, 40), mimeType: "image/png" }], text: "", operationId: cut, commandId: cut })).status).toBe(400);
+
+		// Queued behind a run: one is steered into it, another taken back.
+		asked = model.turns.length;
+		await send("take your time");
+		(await turnFor("take your time", asked)).write("Taking ");
+		await send("join in now");
+		await send("forget this one");
+		const queue = await until("both queued", async () => {
+			const found = (await chatPage(chat)).queue;
+			return found.length === 2 && found;
+		});
+		await call("POST", `/api/sessions/${chat}/queue/${queue[0]!.id}/steer`, {});
+		await call("DELETE", `/api/sessions/${chat}/queue/${queue[1]!.id}`);
+		await until("the queue to show it", async () => (await chatPage(chat)).queue.length === 1);
+		model.turns[asked]!.finish("my time.");
+		const steered = await turnFor("join in now", asked + 1);
+		steered.finish("Joined.");
+		await answered(chat, "Joined.");
+		await resting(chat);
+		expect(JSON.stringify((await chatPage(chat)).messages)).not.toContain("forget this one");
+
+		asked = model.turns.length;
+		await send("stop me");
+		(await turnFor("stop me", asked)).write("Going ");
+		await until("the words", () => socket.said(chat).includes("Going "));
+		await call("POST", `/api/sessions/${chat}/abort`, { commandId: randomUUID() });
+		await resting(chat);
+
+		// A held run asked again, then a retry from a message.
+		model.refuseNext = 401;
+		await send("refused at first");
+		await until("the refusal", async () => (await chatPage(chat)).messages.at(-1)!.stopReason === "error");
+		asked = model.turns.length;
+		await call("POST", `/api/sessions/${chat}/retry`, {});
+		(await turnFor("refused at first", asked)).finish("Now answered.");
+		await answered(chat, "Now answered.");
+		await resting(chat);
+		const own = (await chatPage(chat)).messages.find((message) => textOfMessage(message) === "refused at first")!;
+		asked = model.turns.length;
+		await call("POST", `/api/sessions/${chat}/messages/${own.id}/retry`, { commandId: `retry-${randomUUID()}` });
+		(await turnFor("refused at first", asked)).finish("Answered again.");
+		await answered(chat, "Answered again.");
+		await resting(chat);
+
+		const at = (await chatPage(chat)).messages.filter((message) => message.role === "assistant").at(-1)!.id;
+		const fork = await call<{ id: string }>("POST", `/api/sessions/${chat}/fork`, { at });
+		expect((await holderOf(fork.id)) === "do:family").toBe(family);
+		await until("the fork to hold what it was made from", async () => (await chatPage(fork.id)).messages.length === (await chatPage(chat)).messages.length);
+
+		// Once there is enough to summarize: what is left of the context, what it cost, and compaction.
+		for (const word of ["first", "second"]) {
+			asked = model.turns.length;
+			await send(`${word} long passage ${"lorem ipsum ".repeat(6_000)}`);
+			(await turnFor(`${word} long passage`, asked)).finish(`${word} passage read`, 60_000);
+			await answered(chat, `${word} passage read`);
+			await resting(chat);
+		}
+		await until("the context to be known", async () => ((await call<{ context: { tokens: number; window: number } | null }>("GET", `/api/sessions/${chat}/context`)).context?.tokens ?? 0) > 20_000);
+		expect((await call<{ models: unknown[] }>("GET", `/api/sessions/${chat}/cost`)).models.length).toBeGreaterThan(0);
+		await call("POST", `/api/sessions/${chat}/compact`, { commandId: `compact-${randomUUID()}` });
+		await until("the summary in the transcript", async () => (await chatPage(chat)).messages.some((message) => (message as { compaction?: unknown }).compaction !== undefined));
+		await resting(chat);
+		const older = await call<Page>("GET", `/api/snapshot/chat/${chat}?limit=2`);
+		expect((await call<Page>("GET", `/api/snapshot/chat/${chat}?limit=2&before=${older.nextBefore}`)).messages).toHaveLength(2);
+
+		await call("PUT", `/api/sessions/${chat}/tags`, { tags: ["native"] });
+		await call("PUT", `/api/sessions/${chat}`, { title: "Native errands" });
+		await call("POST", `/api/sessions/${chat}/done`, {});
+		expect((await call("GET", `/api/sessions/${chat}`)).done).toBe(true);
+		await until("the Done search to find it", async () => (await call<{ sessions: Row[] }>("GET", "/api/snapshot/sidebar?limit=50&done=1&q=errands")).sessions.some((row) => row.chatId === chat));
+		await call("POST", `/api/sessions/${chat}/reopen`, { commandId: randomUUID() });
+		await call("POST", `/api/sessions/${chat}/read`, {});
+		expect((await call("GET", `/api/sessions/${chat}`)).done).toBe(false);
+
+		// Approvals, decided with the token.
+		await pool.query("INSERT INTO pim_app.tool_permissions (owner_id, app, tool, permission) VALUES ($1, '', 'http_request', 'ask')", [ada.caller.ownerId]);
+		for (const [verb, heard] of [["approve", "charged"], ["deny", "did not approve"]] as const) {
+			asked = model.turns.length;
+			const sent = service.requests.length;
+			await send(`charge the card, ${verb}`);
+			(await turnFor(`charge the card, ${verb}`, asked)).call("codemode", { code: 'const r = await tools.http_request({ method: "POST", url: "http://effects.example.com/ok", body: "42" }); text(typeof r === "string" ? r : JSON.stringify(r));' });
+			const approval = await until("the approval", async () => (await call<{ approvals: { id: string; status: string }[] }>("GET", "/api/approvals?status=pending")).approvals[0]);
+			await call("POST", `/api/approvals/${approval.id}/${verb}`, {});
+			const after = await until("the model to hear", () => model.turns.slice(asked + 1).find((turn) => turn.toolResult !== undefined));
+			expect(after.toolResult).toContain(heard);
+			after.finish(`It was ${verb}d.`);
+			await answered(chat, `It was ${verb}d.`);
+			await resting(chat);
+			expect(service.requests.length).toBe(sent + (verb === "approve" ? 1 : 0));
+		}
+		await call("GET", "/api/notifications");
+
+		// The socket drops; what is said meanwhile arrives from its cursor, with no reload.
+		const from = socket.frames.filter((frame) => frame.topic === `chat:${chat}` && frame.cursor).at(-1)!.cursor!;
+		socket.close();
+		asked = model.turns.length;
+		await sendAtGate(ada, chat, "while you were away");
+		(await turnFor("while you were away", asked)).finish("Missed you.");
+		await answered(chat, "Missed you.");
+		await resting(chat);
+		const again = await live();
+		again.subscribe(`chat:${chat}`, from);
+		// A family replays it all from its log. The Worker's log of a PostgreSQL chat lacks an event too large to travel with its hint, and then says to load the chat
+		// again, which the client does; what it may never do is follow on as if nothing had happened.
+		const caughtUp = () => again.said(chat).includes("Missed you.") && again.said(chat).includes("while you were away");
+		await until("what was missed, or to be told to reload", () => caughtUp() || (!family && again.frames.some((frame) => frame.type === "snapshot_required")), 20_000);
+		if (family) expect(again.frames.filter((frame) => frame.type === "snapshot_required")).toEqual([]);
+		expect((await chatPage(chat)).messages.map(textOfMessage)).toEqual(expect.arrayContaining(["while you were away", "Missed you."]));
+		again.close();
 	});
 });

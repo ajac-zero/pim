@@ -125,8 +125,8 @@ export async function proxySocket(url: string): Promise<Response> {
 }
 
 /**
- * The built Worker with a few things added for the test. The index and the search queue can be made to fail (`/__fault`):
- * the real index then refuses every call, and the real queue's deliveries are dropped unread. The family object can be told to lose the confirmation of its next submission's commit: the write reaches
+ * The built Worker with a few things added for the test. The index, the search queue and the families' reads can be made to fail (`/__fault`):
+ * the real index then refuses every call, the real queue's deliveries are dropped unread, and a family answers no read of its chats. The family object can be told to lose the confirmation of its next submission's commit: the write reaches
  * SQLite and the real `sync()` runs, then `sync()` rejects, so the object cannot know it landed (workerd itself gives no way to fail a `sync()`). It can also be told to
  * confirm its next commit late, which holds up whatever that commit is part of, such as stopping a run. And it says so
  * when it arms an alarm that is not strictly in the future. A restart of the runtime clears every fault.
@@ -134,7 +134,7 @@ export async function proxySocket(url: string): Promise<Response> {
 export const LOSSY_ENTRY = `
 import * as built from "./index.js";
 export * from "./index.js";
-const faults = { indexDown: false, queueLost: false };
+const faults = { indexDown: false, queueLost: false, familyDown: false };
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
@@ -153,6 +153,13 @@ const up = (method) => async function (...args) {
 };
 export class UserIndexDO extends built.UserIndexDO {}
 for (const method of ["apply", "search", "familyStatuses", "reportFamily", "beginRebuild"]) UserIndexDO.prototype[method] = up(method);
+for (const method of ["page", "snapshot", "liveBounds", "liveRead", "liveResolve", "entries"]) {
+	const read = built.ConversationFamilyDO.prototype[method];
+	built.ConversationFamilyDO.prototype[method] = async function (...args) {
+		if (faults.familyDown) throw new Error("injected: family down");
+		return read.apply(this, args);
+	};
+}
 export class ConversationFamilyDO extends built.ConversationFamilyDO {
 	constructor(ctx, env) {
 		super(ctx, env);

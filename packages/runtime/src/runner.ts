@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import {
@@ -18,9 +17,10 @@ import { ExternalOperations } from "./external.ts";
 import { assertDurability, type DurabilityProfile } from "./durability.ts";
 import { type AmbiguousCommit, OwnershipLost } from "./errors.ts";
 import { type Lease, Steward, type StewardOptions } from "./ownership.ts";
-import { assessInspection, liveDueTimes, sleepUntil } from "./quiescence.ts";
+import { assessInspection, liveDueTimes } from "./quiescence.ts";
 import { type Command, type DurableSignal, PartitionInbox } from "./signals.ts";
 import type { EntryMedia } from "./entry-media.ts";
+import { abortWithin, DEFAULT_ABORT_GRACE_MS, DEFAULT_STALL_MS, RunWatch, stallNote } from "./watchdog.ts";
 import { PgPiStorage, reconcileAmbiguousCommit, type AmbiguousOutcome } from "./storage.ts";
 
 export { type ChatAgent, CommandRejected };
@@ -131,8 +131,7 @@ export class ResidentPartition {
 	/** A signal whose task was not yet suspended when `resumeTask` ran: settled once the task has been seen to wait and wake, or to end. */
 	readonly #awaiting = new Map<number, { signal: DurableSignal; seenWaiting: boolean }>();
 	#seq = 0;
-	#watch: { fingerprint: string; since: number } | undefined;
-	#watchedAt = 0;
+	readonly #watch: RunWatch;
 	/** Tracks queued submissions with no open tasks across quiet assessments so orphaned historical rows cannot pin a partition awake forever. */
 	#orphanQueued: { key: string; since: number } | undefined;
 	/** Whether the partition may hold notes a previous owner left for its conversations (`pending_notes`); looked at when it opens, and until each is written. */
@@ -143,6 +142,7 @@ export class ResidentPartition {
 		this.lease = lease;
 		this.home = lease.kind === "home";
 		this.#touched = runner.clock();
+		this.#watch = new RunWatch(runner.stallMs);
 	}
 
 	get ownerId(): string {
@@ -256,13 +256,7 @@ export class ResidentPartition {
 	 * handed off, and the next claim's recovery runs the abort handlers of what was marked.
 	 */
 	async stopRun(conversation: Conversation, context: Context, note?: { key: string; entry: unknown }): Promise<void> {
-		const aborted = conversation.abort(context).then(() => true);
-		aborted.catch(() => {});
-		const grace = this.runner.abortGraceMs;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const ended = await Promise.race([aborted, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), grace)))]);
-		clearTimeout(timer);
-		if (!ended) await this.recycle(Number(conversation.id), note);
+		if (!(await abortWithin(conversation, context, this.runner.abortGraceMs))) await this.recycle(Number(conversation.id), note);
 	}
 
 	/**
@@ -297,37 +291,17 @@ export class ResidentPartition {
 		await this.runner.steward.handOff(this.lease, "a stopped run did not end");
 	}
 
-	/** The run watchdog: a run whose tasks and live document have not changed for `stallMs` is stopped. */
+	/** The run watchdog (`./watchdog.ts`): a run that made no progress for `stallMs` is stopped. */
 	async #guard(): Promise<void> {
-		const stallMs = this.runner.stallMs;
-		const now = this.runner.clock();
-		if (stallMs <= 0 || now - this.#watchedAt < Math.min(stallMs / 4, 5_000)) return;
-		this.#watchedAt = now;
-		const inspection = await this.#harness.inspect(this.context);
-		const running = inspection.tasks.filter((t) => ["running", "pending", "completing"].includes(t.state.kind) && !((sleepUntil(t.record.state.checkpoint) ?? 0) > now));
-		if (running.length === 0) {
-			this.#watch = undefined;
-			return;
-		}
-		const conversations = [...new Set(running.map((t) => t.record.conversationId as number))].sort((a, b) => a - b);
-		const parts: unknown[] = running.map((t) => [t.record.id, t.state.kind]);
-		for (const id of conversations) parts.push(await this.#harness.snapshot(LiveDoc, id as ConversationId, this.context));
-		const fingerprint = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-		if (this.#watch?.fingerprint !== fingerprint) {
-			this.#watch = { fingerprint, since: now };
-			return;
-		}
-		if (now - this.#watch.since < stallMs) return;
-		const stuckSince = this.#watch.since;
-		this.#watch = undefined;
-		for (const id of conversations) {
+		const stalled = await this.#watch.check(this.#harness, this.context, this.runner.clock());
+		if (stalled === undefined) return;
+		for (const id of stalled.conversationIds) {
 			if (this.#disposed) return;
 			this.runner.emit({ type: "stalled", ownerId: this.ownerId, partitionId: this.partitionId, conversationId: id, recycled: false });
 			const conversation = await this.#harness.conversation(id as ConversationId, this.context);
 			if (!conversation) continue;
-			// The person finds out why the chat stopped: an error answer, which the model's context leaves out as it does any failed request. A stop that recycles the partition leaves it
-			// to the partition's next owner, who writes it under the same key: the note is written once, whoever writes it.
-			const note = { key: `stalled:${id}:${stuckSince}`, entry: { kind: "pi.assistant", model: [stalledNote(stallMs, this.runner.clock())] } };
+			// A stop that recycles the partition leaves the note to the partition's next owner, who writes it under the same key.
+			const note = stallNote(id, stalled.since, this.runner.stallMs, this.runner.clock());
 			await this.stopRun(conversation, this.context, note);
 			if (!this.#disposed) await conversation.submit({ type: "write", requestId: `note:${note.key}`, entry: note.entry } as never, this.context);
 		}
@@ -506,19 +480,6 @@ export class ResidentPartition {
 	}
 }
 
-/** The answer that tells a person the watchdog stopped their chat's run. */
-const stalledNote = (stallMs: number, at: number) => ({
-	role: "assistant",
-	content: [],
-	api: "pim",
-	provider: "pim",
-	model: "watchdog",
-	usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-	stopReason: "error",
-	errorMessage: `Pim stopped this turn: nothing had happened in it for ${stallMs >= 60_000 ? `${Math.round(stallMs / 60_000)} minutes` : `${Math.round(stallMs / 1000)} seconds`}, so a tool or the model was stuck. Send your message again to retry.`,
-	timestamp: at,
-});
-
 /**
  * Creates the first conversation of a new family partition. The commit that creates it also writes its directory row, so
  * routing and the conversation appear together; a redelivered command finds the conversation already there.
@@ -601,8 +562,8 @@ export class Runner {
 		this.admission = options.admission === undefined ? undefined : new ModelAdmission(options.admission);
 		this.commands = options.commands ?? {};
 		this.longWaitMs = options.longWaitMs ?? 60_000;
-		this.stallMs = options.stallMs ?? 600_000;
-		this.abortGraceMs = options.abortGraceMs ?? 10_000;
+		this.stallMs = options.stallMs ?? DEFAULT_STALL_MS;
+		this.abortGraceMs = options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
 		this.idleUnloadMs = options.idleUnloadMs ?? 30_000;
 		this.assessEveryMs = Math.max(50, Math.floor((options.pollMs ?? 500) * 2));
 		this.maxResident = options.maxResident ?? 64;

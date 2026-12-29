@@ -15,6 +15,7 @@ import { ExternalOperations } from "@pim/runtime/external";
 import { pgIdSource } from "@pim/runtime/ids";
 import { ident } from "@pim/runtime/records";
 import { assessInspection, liveDueTimes } from "@pim/runtime/quiescence";
+import { abortWithin, DEFAULT_ABORT_GRACE_MS, DEFAULT_STALL_MS, RunWatch, settledWithin, stallNote } from "@pim/runtime/watchdog";
 import { type DurableSqliteStorage, partitionRow, rows } from "@pim/runtime/sqlite-db";
 import { readSourcePage, type SourceCommit, type SourcePage, type SourceProgress, type SourceTrim, trimSourceOutbox } from "@pim/runtime/sqlite-outbox";
 import { reconcileSqliteCommit, SqlitePiStorage, sqliteMediaRefs } from "@pim/runtime/sqlite-storage";
@@ -62,6 +63,8 @@ type Held = {
 	host: ReturnType<typeof createAgentHost>;
 	storage: SqlitePiStorage;
 	harness: Harness;
+	/** What this Harness has seen of its running work: a new one starts over, as a new owner of a PostgreSQL partition does. */
+	watch: RunWatch;
 };
 
 /** A streaming answer and tool output are committed, and so shown, a few times a second rather than at every token. */
@@ -72,7 +75,6 @@ const RECOVERY_MS = 10_000;
 const DRIVE_MS = 20_000;
 /** A sleep at least this far away is left to an alarm; a nearer one is driven through. */
 const LONG_WAIT_MS = 15_000;
-const ABORT_GRACE_MS = 10_000;
 const REVALIDATE_MS = 5_000;
 /** How long after a sidebar line or a socket could not be told it is tried again. */
 const RETELL_MS = 5_000;
@@ -100,7 +102,7 @@ const report = (error: unknown) => console.error("family", error);
  *
  * The methods are for this Worker's own code, through the `FAMILY` binding. A new chat of this Worker is kept here (`../family/routing.ts`): the Gate admits its
  * commands into the application's ledger as for any chat, the Runner's relay hands them over (`deliver`), and the object applies each as the PostgreSQL Runner
- * would (`@pim/runtime/commands`). What it streams goes to the owner's sockets through `LiveRelayDO` with no PostgreSQL in between, and each chat's sidebar line
+ * would (`@pim/runtime/commands`), and stops a run that makes no progress as the Runner does (`@pim/runtime/watchdog`, `PIM_RUN_STALL_MS`). What it streams goes to the owner's sockets through `LiveRelayDO` with no PostgreSQL in between, and each chat's sidebar line
  * is told at the start and end of a run (`../family/status.ts`).
  */
 export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
@@ -119,6 +121,9 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	#held: Held | undefined;
 	#tail: Promise<unknown> = Promise.resolve();
 	#announcing: Promise<void> = Promise.resolve();
+	/** As the PostgreSQL Runner reads them: how long a run may make no progress (0 turns the watchdog off), and how long a stop waits for a run to end. */
+	readonly #stallMs: number;
+	readonly #graceMs: number;
 	#failures = 0;
 	#reporting: Promise<void> = Promise.resolve();
 	/** Something PostgreSQL's side has to hear of: a chat finished, waits, or queued work for others. */
@@ -134,6 +139,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		this.#sql = ctx.storage as unknown as DurableSqliteStorage;
 		this.#store = new FamilyStore(this.#sql);
 		this.#search = this.#familySearch();
+		this.#stallMs = env.PIM_RUN_STALL_MS ? Number(env.PIM_RUN_STALL_MS) : DEFAULT_STALL_MS;
+		this.#graceMs = env.PIM_STOP_GRACE_MS ? Number(env.PIM_STOP_GRACE_MS) : DEFAULT_ABORT_GRACE_MS;
 		// An alarm lost with the isolate that set it is set again by the next wake.
 		ctx.blockConcurrencyWhile(async () => {
 			const due = this.#search.deadline();
@@ -587,7 +594,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			},
 			recordSignal: (signal) => this.#recordSignal(held, signal),
 			applySignals: () => this.#applySignals(held),
-			stopRun: (conversation) => this.#stopRun(conversation),
+			stopRun: async (conversation) => void (await this.#stopRun(held, conversation)),
 		};
 	}
 
@@ -636,11 +643,44 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		);
 	}
 
-	async #stopRun(conversation: Conversation): Promise<void> {
-		const stopped = conversation.abort(BACKGROUND_CONTEXT).then(() => true);
-		stopped.catch(() => {});
-		// A run that ignores its abort is let go of: the abort mark is durable, and the next open's recovery ends it.
-		if (!(await Promise.race([stopped, sleep(ABORT_GRACE_MS).then(() => false)]))) await this.#close();
+	/**
+	 * Abort a conversation's run and wait for it to end, but not forever: one that ignores its abort (a tool that never returns) would hold the family behind it. The Harness
+	 * is then given up with the run still in it: the abort mark is durable, and the next open's recovery ends the run. False when that happened.
+	 */
+	async #stopRun(held: Held, conversation: Conversation, note?: { key: string; entry: unknown }): Promise<boolean> {
+		if (await abortWithin(conversation, BACKGROUND_CONTEXT, this.#graceMs)) return true;
+		// What the person should read of why the run stopped is kept here: this Harness can write nothing more.
+		if (note) this.#store.addNote({ ...note, conversationId: Number(conversation.id) });
+		if (this.#held === held) await this.#release(this.#detach()!, false);
+		this.#store.setWakeAt(0);
+		await this.#wake();
+		return false;
+	}
+
+	/** The run watchdog (`@pim/runtime/watchdog`), as the PostgreSQL Runner applies it: each stalled run is stopped, and its chat says why. */
+	async #stopStalled(held: Held, stalled: { conversationIds: readonly number[]; since: number }): Promise<void> {
+		for (const id of stalled.conversationIds) {
+			if (this.#held !== held) return;
+			const conversation = await held.harness.conversation(id as ConversationId, BACKGROUND_CONTEXT);
+			if (!conversation) continue;
+			const note = stallNote(id, stalled.since, this.#stallMs, Date.now());
+			const ended = await this.#stopRun(held, conversation, note);
+			console.error("family", `stopped a stalled run in chat ${id} of ${held.scope.ownerId}${ended ? "" : ", giving up its Harness"}`);
+			if (ended) await conversation.submit({ type: "write", requestId: `note:${note.key}`, entry: note.entry } as never, BACKGROUND_CONTEXT);
+		}
+	}
+
+	/** Write what stopped runs left to be said, each once its conversation has recovered and is idle. */
+	async #writeNotes({ harness }: Held): Promise<void> {
+		for (const note of this.#store.notes()) {
+			const conversation = await harness.conversation(note.conversationId as ConversationId, BACKGROUND_CONTEXT);
+			if (conversation) {
+				const live = await harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT);
+				if (live?.run !== undefined) continue;
+				await conversation.submit({ type: "write", requestId: `note:${note.key}`, entry: note.entry } as never, BACKGROUND_CONTEXT);
+			}
+			this.#store.settleNote(note.key);
+		}
 	}
 
 	/** A decision or a wake, stored where the tools read it (`pim_runtime.durable_signals`) and here, until the call it wakes has woken. */
@@ -760,7 +800,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				onReport: ({ kind: what, error }) => {
 					console.error("family", what, error);
 					// A commit failed or its outcome is unknown: only a new open knows what was stored.
-					if (what === "storage_failed") void this.#serial(() => this.#close());
+					// A Harness given up earlier may still report: only the one in use is closed.
+					if (what === "storage_failed") void this.#serial(async () => void (this.#held?.storage === storage && (await this.#close())));
 				},
 			},
 			BACKGROUND_CONTEXT,
@@ -768,7 +809,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			this.#keepUnconfirmed(storage);
 			throw error;
 		});
-		const held: Held = { scope, db, host, storage, harness };
+		const held: Held = { scope, db, host, storage, harness, watch: new RunWatch(this.#stallMs) };
 		this.#held = held;
 		try {
 			if (kind === "home") await harness.root(BACKGROUND_CONTEXT, await host.homeRoot(ownerId));
@@ -785,14 +826,32 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		return held;
 	}
 
+	/** Close the Harness, waiting for its running work to stop for no longer than a stop waits. */
 	async #close(): Promise<void> {
+		const held = this.#detach();
+		if (!held) return;
+		await this.#release(held, await settledWithin(held.harness.close(BACKGROUND_CONTEXT).catch(report), this.#graceMs));
+	}
+
+	/** Stop using the Harness. */
+	#detach(): Held | undefined {
 		const held = this.#held;
 		if (!held) return;
 		this.#held = undefined;
 		this.#requested.clear();
-		await held.harness.close(BACKGROUND_CONTEXT).catch(report);
-		await held.host.closeCodemode().catch(report);
-		await held.host.shutdownTelemetry().catch(report);
+		return held;
+	}
+
+	/** What goes with a Harness. One whose work did not stop (`closed` is false) has its storage refuse whatever that work still does, and is not waited for. */
+	async #release(held: Held, closed: boolean): Promise<void> {
+		if (!closed) {
+			await held.storage.close(BACKGROUND_CONTEXT);
+			// Markers of what it streamed can no longer be read; the next open reads each chat at work again.
+			this.#streamed.clear();
+			void held.harness.close(BACKGROUND_CONTEXT).catch(report);
+		}
+		const codemode = held.host.closeCodemode().then(() => held.host.shutdownTelemetry()).catch(report);
+		if (closed) await codemode;
 		// Last: closing stores what was still in memory, and that can fail too.
 		this.#keepUnconfirmed(held.storage);
 	}
@@ -854,6 +913,9 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				// Also resumes a sleep that has come due, such as a retry's backoff.
 				held.harness.resume();
 				if (!(await this.#assess(held)).tasksNeedOwner) break;
+				const stalled = await held.watch.check(held.harness, BACKGROUND_CONTEXT, Date.now());
+				if (stalled) await this.#serial(() => this.#stopStalled(held!, stalled));
+				else if (this.#store.notes().length > 0) await this.#serial(async () => void (this.#held === held && (await this.#writeNotes(held!))));
 				if ((this.#search.deadline() ?? Number.MAX_SAFE_INTEGER) <= Date.now()) void this.#search.round();
 				await sleep(100);
 			}
@@ -873,6 +935,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		if (this.#failures > 0) return this.#wake(Date.now() + Math.min(60_000, 500 * 2 ** this.#failures));
 		// The Harness was let go of while it was driven: open it again to recover.
 		if (driven && this.#held !== driven) return this.#wake(Date.now() + 500);
+		if (this.#held) await this.#writeNotes(this.#held);
 		const assessment = this.#held && (await this.#assess(this.#held));
 		const owed = this.#store.pendingCommands().length > 0 || this.#store.unsettledSignals().some(({ key }) => !this.#requested.has(key));
 		if (assessment?.tasksNeedOwner || owed) return this.#wake();

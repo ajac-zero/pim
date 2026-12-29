@@ -64,6 +64,8 @@ const SCHEMA = [
 	"INSERT INTO pim_host_state (singleton, wake_at) VALUES (1, 0) ON CONFLICT DO NOTHING",
 	// Commit batches whose durability was never confirmed, until each is reconciled by its id.
 	"CREATE TABLE IF NOT EXISTS pim_host_unconfirmed (batch_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
+	// What a chat says of a run the watchdog stopped, when the run would not end: written once the recovered conversation is idle.
+	"CREATE TABLE IF NOT EXISTS pim_host_notes (note_key TEXT PRIMARY KEY, conversation_id INTEGER NOT NULL, entry TEXT NOT NULL)",
 ];
 
 type Emitted = { kind: string; data: unknown; replaceable?: string };
@@ -155,6 +157,20 @@ export class FamilyStore implements EventLog {
 
 	reconciled(batchId: string): void {
 		this.#db.sql.exec("DELETE FROM pim_host_unconfirmed WHERE batch_id = ?", batchId);
+	}
+
+	// ---- notes a stopped run left ----
+
+	addNote(note: { key: string; conversationId: number; entry: unknown }): void {
+		this.#db.sql.exec("INSERT INTO pim_host_notes (note_key, conversation_id, entry) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", note.key, note.conversationId, JSON.stringify(note.entry));
+	}
+
+	notes(): { key: string; conversationId: number; entry: unknown }[] {
+		return this.#rows<{ note_key: string; conversation_id: number; entry: string }>("SELECT note_key, conversation_id, entry FROM pim_host_notes ORDER BY note_key").map((row) => ({ key: row.note_key, conversationId: row.conversation_id, entry: JSON.parse(row.entry) as unknown }));
+	}
+
+	settleNote(key: string): void {
+		this.#db.sql.exec("DELETE FROM pim_host_notes WHERE note_key = ?", key);
 	}
 
 	// ---- chats and decisions ----

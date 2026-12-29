@@ -125,7 +125,8 @@ export async function proxySocket(url: string): Promise<Response> {
 /**
  * The built Worker with a few things added for the test. The index and the search queue can be made to fail (`/__fault`):
  * the real index then refuses every call, and the real queue's deliveries are dropped unread. The family object can be told to lose the confirmation of its next submission's commit: the write reaches
- * SQLite and the real `sync()` runs, then `sync()` rejects, so the object cannot know it landed (workerd itself gives no way to fail a `sync()`). And it says so
+ * SQLite and the real `sync()` runs, then `sync()` rejects, so the object cannot know it landed (workerd itself gives no way to fail a `sync()`). It can also be told to
+ * confirm its next commit late, which holds up whatever that commit is part of, such as stopping a run. And it says so
  * when it arms an alarm that is not strictly in the future. A restart of the runtime clears every fault.
  */
 export const LOSSY_ENTRY = `
@@ -162,12 +163,19 @@ export class ConversationFamilyDO extends built.ConversationFamilyDO {
 		};
 		storage.sync = async () => {
 			await sync();
+			const late = this.late;
+			this.late = 0;
+			if (late) await new Promise((resolve) => setTimeout(resolve, late));
 			// Two, because the commit's own confirmation and the announcement of its events both wait on sync.
 			if (this.lose && this.submissions() > this.lose.after && this.lose.left-- > 0) throw new Error("injected: sync failed");
 		};
 	}
 	submissions() {
 		return this.ctx.storage.sql.exec("SELECT count(*) AS n FROM pim_rt_submissions").one().n;
+	}
+	confirmNextLate(scope, ms) {
+		this.late = ms;
+		return { ok: true };
 	}
 	loseNextSubmissionConfirm() {
 		this.lose = { after: this.submissions(), left: 2 };

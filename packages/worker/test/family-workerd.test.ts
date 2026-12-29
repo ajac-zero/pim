@@ -72,6 +72,8 @@ const people: Record<string, Person> = {};
 const measured: Record<string, number> = {};
 /** What the Worker wrote to its console. */
 let logged = "";
+/** Variables the suite that is running adds to the Worker's own. */
+let variables: Record<string, string> = {};
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(what: string, check: () => T | undefined | false | Promise<T | undefined | false>, timeoutMs = 40_000): Promise<T> {
@@ -123,6 +125,7 @@ async function start({ search = false } = {}): Promise<void> {
 					PIM_DEFAULT_MODEL: "gateway/stand-in",
 					PIM_SANDBOXD_URL: sandboxdUrl,
 					PIM_APPROVAL_POLICY: "explicit",
+					...variables,
 				},
 				// Only `fetch` passes here: PostgreSQL is reached over TCP, through the proxy.
 				outboundService: async (request: Request) => {
@@ -276,7 +279,8 @@ async function administer(...statements: string[]): Promise<void> {
  * A new migrated database, a PostgreSQL proxy and a fresh workerd. With `asLogin`, the Worker connects as a deployment's login does, a member of the process roles
  * that row-level security binds, rather than as the administrator.
  */
-async function setUp({ search = false, asLogin = false } = {}): Promise<void> {
+async function setUp({ search = false, asLogin = false, bindings = {} as Record<string, string> } = {}): Promise<void> {
+	variables = bindings;
 	database = `pim_family_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
 	await administer(`CREATE DATABASE ${database}`);
 	const url = new URL(adminUrl!);
@@ -1421,5 +1425,130 @@ function client(person: Person) {
 		expect((await gate(ada, "DELETE", `/api/sessions/${ferry}`)).status).toBe(200);
 		expect((await gate(ada, "GET", `/api/snapshot/chat/${ferry}`)).status).toBe(404);
 		expect((await sidebarOf(ada)).map((row) => row.chatId)).not.toContain(ferry);
+	});
+});
+
+// ---- the run watchdog: a run that makes no progress is stopped, as the Runner stops it ----
+
+/** Long enough that nothing honest trips it here, short enough to wait for. */
+const STALL_MS = 3_000;
+const stalledNotes = async (chat: Chat, person: Person) => (await snapshot(chat, person)).messages.filter((message) => (message as { error?: string }).error?.startsWith("Pim stopped this turn"));
+const said = async (chat: Chat, person: Person) => (await snapshot(chat, person)).messages.filter((message) => message.role === "user").map((message) => message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""));
+
+(adminUrl ? describe : describe.skip)("the run watchdog of a conversation family", () => {
+	beforeAll(() => setUp({ bindings: { PIM_RUN_STALL_MS: String(STALL_MS), PIM_STOP_GRACE_MS: "1000" } }), 300_000);
+	afterAll(tearDown);
+
+	/** After a stall: the note is there once, nothing is left streaming or busy, and the chat answers again. */
+	async function recovered(chat: Chat, person: Person, device: ReturnType<typeof follow>, next: string): Promise<void> {
+		await until("the note on the open device", () => [...device.view.messages.values()].some((message) => (message as { error?: string }).error?.startsWith("Pim stopped this turn")));
+		await until("the device to see the run over", () => !device.view.busy);
+		expect([...device.view.messages.values()].filter((message) => message.partial)).toEqual([]);
+		expect(await stalledNotes(chat, person)).toHaveLength(1);
+		const asked = model.turns.length;
+		await value(say(chat, person, next));
+		(await turnFor(next, asked)).finish(`heard ${next}`);
+		await answered(chat, person, `heard ${next}`);
+		await until("the answer on the open device", () => device.said().includes(`heard ${next}`));
+		expect(await stalledNotes(chat, person)).toHaveLength(1);
+		await idle(chat);
+		expect(device.view.snapshots).toBe(1);
+	}
+
+	it("stops a model call that went silent mid-answer, tells who is listening, and takes the next message", { timeout: 90_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await newChat(ada);
+		await create(chat, ada);
+		const device = follow(chat, ada);
+		await device.connected();
+		const asked = model.turns.length;
+		const started = Date.now();
+		await value(say(chat, ada, "a question that hangs"));
+		const turn = await turnFor("a question that hangs", asked);
+		turn.write("half an ");
+		await until("the partial", () => device.said().includes("half an "));
+		await recovered(chat, ada, device, "are you there");
+		measured.hungModelStoppedAfterMs = Date.now() - started;
+		expect(measured.hungModelStoppedAfterMs).toBeGreaterThan(STALL_MS);
+		turn.write("answer that never arrives");
+		expect(JSON.stringify(await snapshot(chat, ada))).not.toContain("never arrives");
+		expect(await said(chat, ada)).toEqual(["a question that hangs", "are you there"]);
+		device.stop();
+	});
+
+	it("gives up the Harness of a run that does not stop, and still says why, once", { timeout: 90_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await newChat(ada);
+		await create(chat, ada);
+		const device = follow(chat, ada);
+		await device.connected();
+		const asked = model.turns.length;
+		await value(say(chat, ada, "a stop that does not take"));
+		(await turnFor("a stop that does not take", asked)).write("half an ");
+		await until("the partial", () => device.said().includes("half an "));
+		// Stopping takes longer than the grace, as it does when a tool ignores its abort.
+		await value(rpc(chat.scope, "confirmNextLate", 4_000));
+		await recovered(chat, ada, device, "still there");
+		expect(logged).toMatch(/stopped a stalled run in chat \d+ of \S+, giving up its Harness/);
+		expect(await said(chat, ada)).toEqual(["a stop that does not take", "still there"]);
+		device.stop();
+	});
+
+	it("stops a turn stuck in a tool call, with no client attached and across a restart, without sending its effect again", { timeout: 120_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await newChat(ada);
+		await create(chat, ada);
+		const asked = model.turns.length;
+		const sent = service.requests.length;
+		await value(say(chat, ada, "call the service that never answers"));
+		(await turnFor("call the service", asked)).call("codemode", { code: 'await tools.http_request({ method: "POST", url: "http://effects.example.com/hang", body: "once" });' });
+		await until("the effect", () => service.requests.length > sent);
+		// The object dies while the call hangs: its alarm brings it back, the watchdog's window starts over, and the call is not made again.
+		await start();
+		const after = await until("the model to hear the call was lost", () => model.turns.slice(asked + 1).find((turn) => turn.toolResult !== undefined), 60_000);
+		// The model hangs too now, so only the watchdog can end the turn.
+		const device = follow(chat, ada);
+		await device.connected();
+		await recovered(chat, ada, device, "and now");
+		after.finish("too late to matter");
+		expect(service.requests.length).toBe(sent + 1);
+		expect(await said(chat, ada)).toEqual(["call the service that never answers", "and now"]);
+		expect(logged).not.toContain("alarm not in the future");
+		device.stop();
+	});
+
+	it("stops a hung tool call itself, and leaves a slow answer and a call waiting on a person alone", { timeout: 150_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await newChat(ada);
+		await create(chat, ada);
+		const device = follow(chat, ada);
+		await device.connected();
+		let asked = model.turns.length;
+		await value(say(chat, ada, "a slow story"));
+		const story = await turnFor("a slow story", asked);
+		// Twice the window, but never silent for as long as it.
+		for (let word = 0; word < 6; word++) {
+			story.write(`w${word} `);
+			await wait(STALL_MS / 3);
+		}
+		story.finish();
+		await answered(chat, ada, "w0 w1 w2 w3 w4 w5 ");
+		expect(await stalledNotes(chat, ada)).toEqual([]);
+
+		await pool.query("INSERT INTO pim_app.tool_permissions (owner_id, app, tool, permission) VALUES ($1, '', 'http_request', 'ask')", [ada.caller.ownerId]);
+		asked = model.turns.length;
+		const sent = service.requests.length;
+		await value(say(chat, ada, "ask before you call"));
+		(await turnFor("ask before you call", asked)).call("codemode", { code: 'await tools.http_request({ method: "POST", url: "http://effects.example.com/hang", body: "approved" });' });
+		const approval = await until("the approval", async () => (await pool.query("SELECT id FROM pim_app.approvals WHERE public_chat_id = $1 AND state = 'waiting'", [chat.id])).rows[0]?.id as string | undefined);
+		await wait(2 * STALL_MS);
+		expect(await stalledNotes(chat, ada)).toEqual([]);
+		// Once approved the call goes out and never comes back: the watchdog ends it.
+		await app.approvals.decide(ada.caller, approval, true);
+		await value(rpc(chat.scope, "decide", ada.caller, { approvalId: approval }));
+		await until("the effect", () => service.requests.length > sent);
+		await recovered(chat, ada, device, "after the hung call");
+		expect(service.requests.length).toBe(sent + 1);
+		device.stop();
 	});
 });

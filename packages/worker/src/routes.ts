@@ -7,6 +7,7 @@ import { connectorRoutes } from "@pim/server/connector-routes";
 import { bootRoutes } from "@pim/server/routes/boot";
 import { modelRoutes } from "@pim/server/routes/model";
 import { fileRoutes } from "@pim/server/routes/chat-files";
+import { mediaRoutes } from "@pim/server/routes/media";
 import { bridgeRoutes } from "@pim/server/routes/app-bridge";
 import { adminCompatRoutesFor } from "@pim/server/routes/admin";
 import { chatRoutesFor } from "@pim/server/routes/chat";
@@ -32,6 +33,7 @@ export function workerCompatRoutes(env: Record<string, string | undefined>, sand
 		...bootRoutes,
 		...modelRoutes(env),
 		...fileRoutes(),
+		...mediaRoutes(),
 		...bridgeRoutes(env),
 		...adminCompatRoutesFor(env),
 		...chatRoutesFor(sandboxd ? { ...env, SANDBOXD: sandboxd } : env),

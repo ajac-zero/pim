@@ -18,15 +18,21 @@ import type { ForgeParts } from "./forge-assembly.ts";
 import type { Authenticate, Caller, Handler } from "@pim/forge/http/common";
 import type { Pool } from "pg";
 
-/** Shared chats and exports read the projected transcript a person sees, as that chat's owner; a public link shows `shared`, the part of it the person read. */
-export function projectedTranscripts(pool: Pool): TranscriptSource {
+/** A page of a chat's transcript, as `transcriptPage` answers it. */
+export type TranscriptPages = (ownerId: string, chatId: string, options: { before?: string | null; limit?: number }) => Promise<Awaited<ReturnType<typeof transcriptPage>>>;
+
+/**
+ * Shared chats and exports read the projected transcript a person sees, as that chat's owner; a public link shows `shared`, the part of it the person read.
+ * A host that keeps chats elsewhere than PostgreSQL's projections says where each page comes from (`pages`, such as `chatPage`).
+ */
+export function projectedTranscripts(pool: Pool, pages: TranscriptPages = (ownerId, chatId, options) => transcriptPage(pool, ownerId, chatId, options)): TranscriptSource {
 	const source: TranscriptSource = {
-		read: async (ownerId, chatId, limit) => (await transcriptPage(pool, ownerId, chatId, { limit })).messages,
+		read: async (ownerId, chatId, limit) => (await pages(ownerId, chatId, { limit })).messages,
 		// Page by page back to the first message, so an export is whole however long the chat is.
 		readAll: async (ownerId, chatId) => {
 			const all: unknown[] = [];
 			for (let before: string | null = null; ; ) {
-				const page: Awaited<ReturnType<typeof transcriptPage>> = await transcriptPage(pool, ownerId, chatId, { before, limit: MAX_PAGE });
+				const page: Awaited<ReturnType<typeof transcriptPage>> = await pages(ownerId, chatId, { before, limit: MAX_PAGE });
 				all.unshift(...page.messages);
 				if (!page.nextBefore) return all;
 				before = page.nextBefore;

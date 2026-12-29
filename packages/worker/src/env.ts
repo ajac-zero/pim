@@ -25,6 +25,8 @@ export interface WorkerEnv {
 	/** This Worker itself, as a service binding: how a Durable Object reaches the Gate isolate's sayings endpoint. */
 	readonly SELF?: { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
 	readonly PIM_PUBLIC_URL?: string;
+	/** `off` keeps new chats on PostgreSQL; chats already in conversation families stay there until handed back (`./family/handback.ts`). */
+	readonly PIM_FAMILY_CHATS?: string;
 	readonly PIM_DATABASE_URL?: string;
 	/** The sandboxd sidecar codemode scripts run on (`services/sandboxd`); unset, codemode cannot run. */
 	readonly PIM_SANDBOXD_URL?: string;

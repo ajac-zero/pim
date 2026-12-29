@@ -14,7 +14,7 @@ import type { FamilyScope } from "./store.ts";
 const PAGE = 500;
 
 /** `ConversationFamilyDO` as this Worker calls it over RPC. */
-export type FamilyStub = Pick<ConversationFamilyDO, "deliver" | "page" | "snapshot" | "entries" | "submission" | "taskStatus" | "liveBounds" | "liveRead" | "liveResolve" | "chatsChanged" | "searchWake" | "visibleMessages" | "readSearchBatch" | "searchDelivered" | "erase">;
+export type FamilyStub = Pick<ConversationFamilyDO, "deliver" | "page" | "snapshot" | "entries" | "submission" | "taskStatus" | "liveBounds" | "liveRead" | "liveResolve" | "chatsChanged" | "searchWake" | "visibleMessages" | "readSearchBatch" | "searchDelivered" | "erase" | "evacuate">;
 
 export const familyOf = (env: WorkerEnv, scope: Pick<FamilyScope, "ownerId" | "partitionId">): FamilyStub => env.FAMILY!.getByName(familyNameFor(scope)) as unknown as FamilyStub;
 
@@ -23,6 +23,14 @@ export async function familiesOf(env: WorkerEnv, ownerId: string, options: { hol
 	const conversations = options.holding ? " AND EXISTS (SELECT 1 FROM pim_runtime.conversation_partitions c WHERE c.owner_id = p.owner_id AND c.partition_id = p.partition_id)" : "";
 	const rows = await runtimeOf(env).app.db.owner(ownerId, async (tx) =>
 		(await tx.query<{ partition_id: string; kind: PartitionKind }>(`SELECT p.partition_id, p.kind FROM pim_runtime.partitions p WHERE p.owner_id = $1 AND p.holder_id = $2${conversations}`, [ownerId, FAMILY_HOLDER])).rows,
+	);
+	return rows.map((row) => ({ ownerId, partitionId: row.partition_id, kind: row.kind }));
+}
+
+/** An owner's families handed back to PostgreSQL (`./handback.ts`), whose objects still keep their sealed copies. */
+export async function handedBackFamilies(env: WorkerEnv, ownerId: string): Promise<FamilyScope[]> {
+	const rows = await runtimeOf(env).app.db.owner(ownerId, async (tx) =>
+		(await tx.query<{ partition_id: string; kind: PartitionKind }>("SELECT e.partition_id, p.kind FROM pim_runtime.family_evacuations e JOIN pim_runtime.partitions p USING (owner_id, partition_id) WHERE e.owner_id = $1", [ownerId])).rows,
 	);
 	return rows.map((row) => ({ ownerId, partitionId: row.partition_id, kind: row.kind }));
 }
@@ -95,7 +103,8 @@ export async function ownersBehind(pool: pg.Pool): Promise<string[]> {
  * storage, then the owner's search index goes. Throws unless all of it is done.
  */
 export async function eraseFamilies(env: WorkerEnv, ownerId: string): Promise<void> {
-	const families = await familiesOf(env, ownerId);
+	// A family handed back to PostgreSQL keeps its sealed copy in its object, which goes too.
+	const families = [...(await familiesOf(env, ownerId)), ...(await handedBackFamilies(env, ownerId))];
 	if (families.length > 0 && !env.FAMILY) throw new Error("Conversation families are stored but FAMILY is not bound");
 	for (const scope of families) {
 		const erased = await familyOf(env, scope).erase(scope);

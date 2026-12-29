@@ -9,6 +9,8 @@ import type { Pulse } from "@pim/live/server/pulse";
 import { RelayNobody, type RelayBus, type RelayRequest, type RelayStreamMessage } from "@pim/app/relay";
 import { AppLiveIdentity, deliverApprovalDecisions, LiveAuthorizer, publishRevocations } from "@pim/server/identity";
 import { serveSays } from "@pim/server/live-says";
+import { chatPage } from "@pim/server/chat-pages";
+import { projectedTranscripts } from "@pim/server/gate-extras";
 import { PimError } from "@pim/app/errors";
 import { familyOf } from "./family/changes.ts";
 import { familyOfChat, placeInFamily } from "./family/routing.ts";
@@ -110,8 +112,11 @@ export function runtimeOf(env: WorkerEnv): IsolateRuntime {
 	const pool = workerPool(env);
 	const record = envRecordOf(env);
 	const crypto = keyringOfEnv(env);
-	const app = new App(new Db(pool), objectStoreOfEnv(env), {
+	// Public links and the account export read each chat from wherever it is kept, a family's from its object.
+	const transcripts = projectedTranscripts(pool, (ownerId, chatId, options) => chatPage(app, ownerId, chatId, options));
+	const app: App = new App(new Db(pool), objectStoreOfEnv(env), {
 		env: record,
+		transcripts,
 		...(crypto ? { crypto } : {}),
 		...(typeof env.PIM_APP_SECRET_KEY === "string" ? { appKey: env.PIM_APP_SECRET_KEY } : {}),
 	}).limitSpaces();
@@ -155,9 +160,9 @@ function keptInFamilies(env: WorkerEnv): App["keptChats"] {
 	};
 }
 
-/** A new chat of this Worker is kept in a conversation family, where the objects are bound (`./family/routing.ts`). */
+/** A new chat of this Worker is kept in a conversation family, where the objects are bound (`./family/routing.ts`) and `PIM_FAMILY_CHATS` is not `off`. */
 export function keepNewChatsInFamilies(env: WorkerEnv, app: App): void {
-	if (env.FAMILY) app.conversations.place = placeInFamily;
+	if (env.FAMILY && env.PIM_FAMILY_CHATS !== "off") app.conversations.place = placeInFamily;
 }
 
 /** The Live hub over a pool and a pulse: what the snapshot reads authenticate against, and what the relay object serves sockets from. */

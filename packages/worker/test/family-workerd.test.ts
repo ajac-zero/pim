@@ -10,6 +10,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
+import { isDeepStrictEqual } from "node:util";
 import { App } from "@pim/app/app";
 import { createChat, createFork } from "@pim/app/conversations";
 import { Db } from "@pim/app/db";
@@ -87,7 +88,7 @@ async function until<T>(what: string, check: () => T | undefined | false | Promi
 }
 
 /** A fresh workerd over the same Durable Object files: what a restart or an eviction leaves. With `search`, the index and its queue are bound. */
-async function start({ search = false } = {}): Promise<void> {
+async function start({ search = false, families = true } = {}): Promise<void> {
 	await mf?.dispose();
 	const sandboxdUrl = `ws://127.0.0.1:${sandboxd.port}`;
 	mf = new Miniflare({
@@ -102,7 +103,7 @@ async function start({ search = false } = {}): Promise<void> {
 				script: DRIVER,
 				compatibilityDate,
 				serviceBindings: { PIM: "pim" },
-				durableObjects: { FAMILY: { className: "ConversationFamilyDO", scriptName: "pim" }, USER_INDEX: { className: "UserIndexDO", scriptName: "pim" }, MAINTENANCE: { className: "MaintenanceDO", scriptName: "pim" } },
+				durableObjects: { ...(families ? { FAMILY: { className: "ConversationFamilyDO", scriptName: "pim" } } : {}), USER_INDEX: { className: "UserIndexDO", scriptName: "pim" }, MAINTENANCE: { className: "MaintenanceDO", scriptName: "pim" } },
 			},
 			{
 				name: "pim",
@@ -113,7 +114,8 @@ async function start({ search = false } = {}): Promise<void> {
 				modulesRoot: dir,
 				compatibilityDate,
 				compatibilityFlags: ["nodejs_compat"],
-				durableObjects: { FAMILY: { className: "ConversationFamilyDO", useSQLite: true }, LIVE_RELAY: { className: "LiveRelayDO", useSQLite: true }, MAINTENANCE: { className: "MaintenanceDO", useSQLite: true }, RUNNER: { className: "RunnerDO", useSQLite: true }, ...(search ? { USER_INDEX: { className: "UserIndexDO", useSQLite: true } } : {}) },
+				// Without `families` this is the Worker as it was before conversation families: what a rollback runs.
+				durableObjects: { ...(families ? { FAMILY: { className: "ConversationFamilyDO", useSQLite: true } } : {}), LIVE_RELAY: { className: "LiveRelayDO", useSQLite: true }, MAINTENANCE: { className: "MaintenanceDO", useSQLite: true }, RUNNER: { className: "RunnerDO", useSQLite: true }, ...(search ? { USER_INDEX: { className: "UserIndexDO", useSQLite: true } } : {}) },
 				...(search ? { queueProducers: { SEARCH_QUEUE: "pim-search" }, queueConsumers: { "pim-search": { maxBatchSize: 10, maxBatchTimeout: 0.05, maxRetries: 5 } } } : {}),
 				r2Buckets: ["OBJECTS"],
 				bindings: {
@@ -1550,5 +1552,227 @@ const said = async (chat: Chat, person: Person) => (await snapshot(chat, person)
 		await recovered(chat, ada, device, "after the hung call");
 		expect(service.requests.length).toBe(sent + 1);
 		device.stop();
+	});
+});
+
+// ---- the way back: families handed to PostgreSQL, then served by its Runner, then by a Worker without them ----
+
+/** A real 1x1 PNG, which the Gate accepts as a picture. */
+const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+type Evacuation = { results: { partitionId: string; state: string; error?: string; copied?: Record<string, number> }[]; remaining: number };
+type Exported = { chats: { id: string; messages: { id: string; role: string; parts: unknown[]; stopReason?: string }[] }[] };
+/** A transcript as a person reads it: what each message is and says, apart from how it was stored. */
+const read = (messages: { id: string; role: string; parts: unknown[]; stopReason?: string }[]) => messages.map(({ id, role, parts, stopReason }) => ({ id, role, parts, stopReason })).sort((a, b) => Number(a.id) - Number(b.id));
+
+(adminUrl ? describe : describe.skip)("conversation families handed back to PostgreSQL", () => {
+	beforeAll(() => setUp({ asLogin: true }), 300_000);
+	afterAll(tearDown);
+
+	let story: string;
+	let fork: string;
+	let midAnswer: string;
+	let unused: string;
+	let shared: string;
+	let before: Record<string, ReturnType<typeof read>>;
+	let exportedBefore: Record<string, ReturnType<typeof read>>;
+	let sharedBefore: unknown[];
+	const sha256 = createHash("sha256").update(Buffer.from(PIXEL, "base64")).digest("hex");
+
+	const exported = async (person: Person) => Object.fromEntries((await get<Exported>(person, "/api/export")).chats.map((chat) => [chat.id, read(chat.messages)]));
+	const sharedCopy = async (person: Person, chat: string) => {
+		const made = await post<{ link: { url: string } }>(person, `/api/sessions/${chat}/link`, undefined, "PUT");
+		const response = await mf.dispatchFetch(made.link.url.replace("/shared/", "/api/shared/"));
+		expect(response.status).toBe(200);
+		return ((await response.json()) as { messages: { role: string; text: string; at: number }[] }).messages.map(({ role, text }) => ({ role, text }));
+	};
+	const talkAtGate = async (person: Person, chat: string, text: string, reply: string) => {
+		const asked = model.turns.length;
+		await sendAtGate(person, chat, text);
+		const turn = await turnFor(text, asked);
+		turn.finish(reply);
+		await answeredAtGate(person, chat, reply);
+		await restAtGate(person, chat);
+		return turn;
+	};
+	const evacuate = (person: Person, body: Record<string, unknown>) => gate<Evacuation & { error?: string }>(person, "POST", "/api/admin/families/evacuate", body);
+
+	it("exports and links a family's chats as it does PostgreSQL's, pictures included, and to their owner alone", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const bo = people.bo!;
+		story = await newChatAtGate(ada);
+		const asked = model.turns.length;
+		await post(ada, `/api/sessions/${story}/messages`, { commandId: randomUUID(), text: "what is in this picture", content: [{ type: "text", text: "what is in this picture" }, { type: "image", data: PIXEL, mimeType: "image/png" }] });
+		(await turnFor("what is in this picture", asked)).finish("A single pixel.");
+		await answeredAtGate(ada, story, "A single pixel.");
+		await restAtGate(ada, story);
+		// A tool call, and a message retried: both are in what has to come along.
+		const second = model.turns.length;
+		await sendAtGate(ada, story, "add two numbers");
+		(await turnFor("add two numbers", second)).call("codemode", { code: 'text("four");' });
+		(await until("the tool's result", () => model.turns.slice(second + 1).find((turn) => turn.toolResult !== undefined))).finish("Two and two is four.");
+		await answeredAtGate(ada, story, "Two and two is four.");
+		await restAtGate(ada, story);
+		await talkAtGate(ada, story, "name a bird", "Puffin");
+		const bird = (await transcriptOf(ada, story)).find((message) => textOfMessage(message) === "name a bird")!;
+		const forkPoint = (await transcriptOf(ada, story)).filter((message) => message.role === "assistant").at(-1)!;
+		fork = (await post<{ id: string }>(ada, `/api/sessions/${story}/fork`, { at: forkPoint.id })).id;
+		await until("the fork to hold what it was made from", async () => (await transcriptOf(ada, fork)).length === (await transcriptOf(ada, story)).length);
+		await talkAtGate(ada, fork, "only in the fork", "Forked answer");
+		// Retried after the fork was made, so the fork still shows the answer this chat no longer does.
+		const retried = model.turns.length;
+		await post(ada, `/api/sessions/${story}/messages/${bird.id}/retry`, { commandId: randomUUID() });
+		(await turnFor("name a bird", retried)).finish("Tern");
+		await answeredAtGate(ada, story, "Tern");
+		await restAtGate(ada, story);
+		expect(await answersOf(ada, story)).not.toContain("Puffin");
+		expect(await answersOf(ada, fork)).toContain("Puffin");
+
+		before = { [story]: read(await transcriptOf(ada, story)), [fork]: read(await transcriptOf(ada, fork)) };
+		exportedBefore = await exported(ada);
+		expect(exportedBefore[story]).toEqual(before[story]);
+		expect(exportedBefore[fork]).toEqual(before[fork]);
+		expect(JSON.stringify(exportedBefore[story])).toContain(`/api/media/${sha256}`);
+		expect(JSON.stringify(exportedBefore[story])).not.toContain(PIXEL);
+		const picture = await mf.dispatchFetch(`http://localhost/api/media/${sha256}`, { headers: { cookie: `pim_session=${ada.token}` } });
+		expect([picture.status, picture.headers.get("content-type")]).toEqual([200, "image/png"]);
+		sharedBefore = await sharedCopy(ada, story);
+		expect(sharedBefore).toEqual([
+			{ role: "user", text: "what is in this picture" },
+			{ role: "agent", text: "A single pixel." },
+			{ role: "user", text: "add two numbers" },
+			{ role: "agent", text: "Two and two is four." },
+			{ role: "user", text: "name a bird" },
+			{ role: "agent", text: "Tern" },
+		]);
+		shared = (await get<{ link: { url: string } }>(ada, `/api/sessions/${story}/link`)).link.url.replace("/shared/", "/api/shared/");
+
+		// Another person gets none of it: not the export, the picture, a link to it, nor the way back.
+		expect(Object.keys(await exported(bo))).not.toContain(story);
+		expect(JSON.stringify(await get(bo, "/api/export"))).not.toContain("Tern");
+		expect((await mf.dispatchFetch(`http://localhost/api/media/${sha256}`, { headers: { cookie: `pim_session=${bo.token}` } })).status).toBe(404);
+		expect((await gate(bo, "PUT", `/api/sessions/${story}/link`)).status).toBe(404);
+		expect((await gate(bo, "GET", "/api/admin/families")).status).toBe(403);
+		expect((await evacuate(bo, { ownerId: ada.caller.ownerId })).status).toBe(403);
+		// An admin's API token is not enough: only their own browser.
+		const token = (await post<{ token: string }>(ada, "/auth/tokens", { name: "script" })).token;
+		const byToken = await mf.dispatchFetch("http://localhost/api/admin/families/evacuate", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ ownerId: ada.caller.ownerId }) });
+		expect(byToken.status).toBe(403);
+		expect((await gate(ada, "POST", "/api/admin/families/evacuate", { ownerId: ada.caller.ownerId }, "https://elsewhere.example")).status).toBe(403);
+		expect(await holderOf(story)).toBe("do:family");
+	});
+
+	it("leaves a family its object's when the copy cannot be made, and nothing half copied", { timeout: 120_000 }, async () => {
+		const ada = people.ada!;
+		const partition = (await pool.query("SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $1", [story])).rows[0].partition_id as string;
+		proxy.failOn = "pim_runtime.document_revisions (";
+		const failed = await evacuate(ada, { ownerId: ada.caller.ownerId, partitionId: partition });
+		proxy.failOn = undefined;
+		expect(failed.body.results).toEqual([{ partitionId: partition, state: "failed", error: "unavailable" }]);
+		expect(await holderOf(story)).toBe("do:family");
+		for (const table of ["conversations", "entries", "record_ids", "runtime_outbox", "commit_receipts", "family_evacuations"]) {
+			expect((await pool.query(`SELECT 1 FROM pim_runtime.${table} WHERE partition_id = $1`, [partition])).rows, table).toEqual([]);
+		}
+		// It is served and written as before.
+		await talkAtGate(ada, story, "still here after a failed copy", "Still here.");
+		before[story] = read(await transcriptOf(ada, story));
+	});
+
+	it("hands every family back, with a run under way and a queued message, losing and repeating nothing", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		midAnswer = await newChatAtGate(ada);
+		unused = await newChatAtGate(ada);
+		await talkAtGate(ada, midAnswer, "remember the word heron", "I will remember heron.");
+		const device = client(ada);
+		device.follow(midAnswer);
+		await device.connected();
+		let asked = model.turns.length;
+		await sendAtGate(ada, midAnswer, "count slowly");
+		(await turnFor("count slowly", asked)).write("one, ");
+		await until("the words", () => device.said().includes("one, "));
+		await sendAtGate(ada, midAnswer, "then say the word", { whenBusy: "followUp" });
+		await until("the follow-up queued", () => device.view.queue.length === 1);
+		await restAtGate(ada, story);
+
+		asked = model.turns.length;
+		const done = await evacuate(ada, { ownerId: ada.caller.ownerId });
+		expect(done.status).toBe(200);
+		expect(done.body.results.filter((result) => result.state !== "handed_back")).toEqual([]);
+		expect(done.body.remaining).toBe(0);
+		// PostgreSQL's Runner may hold them already; no object does.
+		for (const chat of [story, fork, midAnswer, unused]) expect(await holderOf(chat), chat).not.toBe("do:family");
+		expect((await get<{ owners: unknown[] }>(ada, "/api/admin/families")).owners).toEqual([]);
+		// Asked again, nothing is copied again.
+		const partition = (await pool.query("SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $1", [story])).rows[0].partition_id as string;
+		expect((await evacuate(ada, { ownerId: ada.caller.ownerId, partitionId: partition })).body.results).toEqual([{ partitionId: partition, state: "already" }]);
+		expect((await evacuate(ada, { ownerId: ada.caller.ownerId })).body).toEqual({ results: [], remaining: 0 });
+
+		// PostgreSQL shows what the objects showed, and links and exports say the same.
+		await until("the history to be projected", async () => (await transcriptOf(ada, story)).length === before[story]!.length);
+		expect(read(await transcriptOf(ada, story))).toEqual(before[story]);
+		expect(read(await transcriptOf(ada, fork))).toEqual(before[fork]);
+		expect((await exported(ada))[story]).toEqual(before[story]);
+		expect(await sharedCopy(ada, story)).toEqual([...(sharedBefore as object[]), { role: "user", text: "still here after a failed copy" }, { role: "agent", text: "Still here." }]);
+
+		// The run under way is asked of the model again by PostgreSQL's Runner, with what was said before it; the queued message follows.
+		const resumed = await until("the model to be asked again", () => model.turns[asked], 60_000);
+		expect(resumed.lastUser).toContain("count slowly");
+		expect(resumed.history).toContain("I will remember heron.");
+		resumed.finish("one, two, three");
+		const followUp = await turnFor("then say the word", asked + 1);
+		followUp.finish("heron");
+		await answeredAtGate(ada, midAnswer, "heron");
+		await restAtGate(ada, midAnswer);
+		expect((await transcriptOf(ada, midAnswer)).filter((message) => message.role === "user").map(textOfMessage)).toEqual(["remember the word heron", "count slowly", "then say the word"]);
+		expect(await answersOf(ada, midAnswer)).toEqual(["I will remember heron.", "one, two, three", "heron"]);
+		// The open device reconnected and shows the same, once.
+		// What the stream had shown before the handover stays as an answer cut off, as after any restart. The open device reconnected and shows just what PostgreSQL holds.
+		const held = await transcriptOf(ada, midAnswer);
+		expect(held.filter((message) => (message as { stopReason?: string }).stopReason === "aborted").map(textOfMessage)).toEqual(["one, "]);
+		await until("the open device to show the same", () => isDeepStrictEqual(read([...device.view.messages.values()]), read(held)));
+		device.stop();
+		expect(model.turns.length).toBe(asked + 2);
+	});
+
+	it("goes on with the same chats on PostgreSQL, forks included, and then on a Worker without families", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		const next = await talkAtGate(ada, story, "and another bird", "Gannet");
+		for (const text of ["what is in this picture", "A single pixel.", "Two and two is four.", "Tern", "Still here."]) expect(next.history).toContain(text);
+		expect(next.history).not.toContain("Puffin");
+		const inFork = await talkAtGate(ada, fork, "what did you say in the fork", "Forked answer.");
+		expect(inFork.history).toContain("Puffin");
+		await talkAtGate(ada, unused, "first words ever", "Welcome.");
+		expect(await holderOf(unused)).not.toBe("do:family");
+		const again = (await post<{ id: string }>(ada, `/api/sessions/${story}/fork`, { at: (await transcriptOf(ada, story)).filter((message) => message.role === "assistant").at(-1)!.id })).id;
+		await until("the new fork", async () => (await transcriptOf(ada, again)).length === (await transcriptOf(ada, story)).length);
+		const ids = (await transcriptOf(ada, story)).map((message) => message.id);
+		expect(new Set(ids).size).toBe(ids.length);
+
+		// The Runner lets go of its leases before the Worker is replaced.
+		await quiet(3_000);
+		await start({ families: false });
+		const last = await talkAtGate(ada, story, "after the rollback", "Served without families.");
+		expect(last.history).toContain("Gannet");
+		expect((await transcriptOf(ada, story)).map(textOfMessage)).toContain("what is in this picture");
+		expect((await mf.dispatchFetch(shared)).status).toBe(200);
+		const fresh = await newChatAtGate(ada);
+		await talkAtGate(ada, fresh, "a chat made after the rollback", "Hello.");
+		expect(await holderOf(fresh)).not.toBe("do:family");
+	});
+
+	it("erases the sealed copies with their account", { timeout: 120_000 }, async () => {
+		const bo = people.bo!;
+		await start();
+		const chat = await newChatAtGate(bo);
+		await talkAtGate(bo, chat, "bo keeps a secret", "Kept.");
+		const scope = { ownerId: bo.caller.ownerId, partitionId: (await pool.query("SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0].partition_id as string, kind: "family" as const };
+		expect((await evacuate(people.ada!, { ownerId: bo.caller.ownerId })).body).toMatchObject({ remaining: 0, results: [{ state: "handed_back" }] });
+		const stored = async () => (await value(rpc<{ messages: unknown[] }>(scope, "page", chat))).messages.length;
+		expect(await stored()).toBeGreaterThan(0);
+		await app.identity.deleteSelf(bo.caller);
+		await mf.dispatchFetch("http://localhost/maintenance");
+		await until("the account to be erased", async () => (await pool.query("SELECT status FROM pim_app.accounts WHERE owner_id = $1", [bo.caller.ownerId])).rows[0]?.status === "deleted", 60_000);
+		for (const table of ["partitions", "entries", "family_evacuations"]) expect((await pool.query(`SELECT 1 FROM pim_runtime.${table} WHERE owner_id = $1`, [bo.caller.ownerId])).rows, table).toEqual([]);
+		expect(await value(rpc(scope, "status"))).toMatchObject({ alarm: null, pendingCommands: 0 });
+		expect((await rpc(scope, "page", chat)).ok).toBe(false);
 	});
 });

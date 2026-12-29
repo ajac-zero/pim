@@ -14,6 +14,8 @@ export class Turn {
 	constructor(
 		readonly lastUser: string,
 		readonly toolResult: string | undefined,
+		/** The words of every message the request held, oldest first: what the model was given to go on. */
+		readonly history = "",
 	) {
 		this.stream = new ReadableStream<Uint8Array>({ start: (controller) => void (this.#controller = controller) });
 	}
@@ -79,7 +81,7 @@ export class StandInModel {
 		// What a host adds about the prompt follows the person's words as a message of its own, so the run of them is taken together.
 		let first = lastUser;
 		while (first > 0 && body.messages[first - 1]!.role === "user") first--;
-		const turn = new Turn(body.messages.slice(first, lastUser + 1).map(textOf).join("\n"), tool === undefined ? undefined : textOf(tool));
+		const turn = new Turn(body.messages.slice(first, lastUser + 1).map(textOf).join("\n"), tool === undefined ? undefined : textOf(tool), body.messages.filter((message) => message.role !== "system").map(textOf).join("\n"));
 		// A utility model's side job (a progress line) has no tools and is answered at once.
 		if (body.tools?.length && this.refuseNext !== undefined) {
 			const status = this.refuseNext;

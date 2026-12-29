@@ -14,6 +14,7 @@ import { servePimOsHooks } from "@pim/server/pimos-hooks";
 import { MemoryEventLog } from "@pim/live/server/log-store";
 import { envRecordOf, objectStoreOfEnv, publicUrlOf, workerPool, type WorkerEnv } from "../env.ts";
 import { chatOfTopic, FamilyEventLog } from "../family/live-log.ts";
+import { forgetFamilies } from "../family/routing.ts";
 import { LocalPulse } from "../pulse.ts";
 import { keepNewChatsInFamilies, keyringOfEnv, ownerIdOfShardName, runnerNameFor, wakeObject, wakeRunner } from "../runtime.ts";
 
@@ -387,6 +388,11 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		else if (pathname === "/internal/notice") await pulse.publishNotice(String(body.ownerId), body.notice as never);
 		else if (pathname === "/internal/revoke") await pulse.publishRevocation(String(body.ownerId), typeof body.sessionId === "string" ? body.sessionId : undefined);
 		else if (pathname === "/internal/say") await pulse.publishSay(String(body.ownerId), body.said as never);
+		else if (pathname === "/internal/moved") {
+			// Chats of this owner were handed back to PostgreSQL, which numbers their events anew: their sockets reconnect and load them again.
+			forgetFamilies(this.env, String(body.ownerId));
+			for (const [socket, record] of this.#attachments) if (record.kind === "live" && record.principal?.ownerId === body.ownerId) socket.close(1012, "chats moved");
+		}
 		else if (pathname === "/internal/relay") {
 			try {
 				const reply = await this.runtime().bus.request(String(body.ownerId), body.request as RelayRequest, typeof body.timeoutMs === "number" ? body.timeoutMs : 30_000, typeof body.target === "string" ? body.target : undefined);

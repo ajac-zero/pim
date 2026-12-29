@@ -2,6 +2,7 @@ import { createFetchGate } from "@pim/app/gate";
 import { workerCompatRoutes } from "./routes.ts";
 import { searchRoutes } from "./search.ts";
 import { relayChatChanges } from "./family/changes.ts";
+import { handbackRoutes } from "./family/handback.ts";
 import { gateBefore } from "@pim/server/limits";
 import { snapshotRoutes } from "@pim/server/gate-extras";
 import { databaseUrlOf, envRecordOf, ingressTrusted, publicUrlOf, workerPool, type WorkerEnv } from "./env.ts";
@@ -19,7 +20,7 @@ function gateOf(env: WorkerEnv): ReturnType<typeof createFetchGate> {
 		const { app } = runtimeOf(env);
 		gate = createFetchGate(app, {
 			publicUrl: publicUrlOf(env),
-			first: [...searchRoutes(env), ...snapshotRoutes(runtimeOf(env).pool), ...workerCompatRoutes(envRecordOf(env), env.SANDBOXD)],
+			first: [...searchRoutes(env), ...handbackRoutes(env), ...snapshotRoutes(runtimeOf(env).pool), ...workerCompatRoutes(envRecordOf(env), env.SANDBOXD)],
 			before: gateBefore(app, envRecordOf(env)),
 		});
 		gates.set(env, gate);

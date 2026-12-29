@@ -448,6 +448,10 @@ export class Sharing {
 		await this.authz.enforce(p, "api:read");
 		const take = async (sql: string, params: unknown[] = []) => this.db.owner(p.ownerId, async (tx) => (await tx.query(sql, params)).rows);
 		const account = await this.authz.account(p.ownerId);
+		// A few chats at a time: a chat may be read over a connection, or a call, of its own.
+		const chats = await take("SELECT public_chat_id AS id, title, kind, created_at, archived_at FROM pim_app.conversations WHERE deleted_at IS NULL");
+		const read: Record<string, unknown>[] = [];
+		for (let start = 0; start < chats.length; start += 4) read.push(...(await Promise.all(chats.slice(start, start + 4).map(async (chat) => ({ ...chat, messages: (await this.transcripts?.readAll?.(p.ownerId, chat.id as string)) ?? [] })))));
 		return {
 			exportedAt: new Date().toISOString(),
 			account: { username: account!.username, role: account!.role },
@@ -456,7 +460,7 @@ export class Sharing {
 			memories: await take("SELECT id, scope, title, body, created_at FROM pim_app.memories WHERE deleted_at IS NULL"),
 			goals: await take("SELECT g.id, g.title, g.status, (SELECT coalesce(jsonb_agg(jsonb_build_object('title', s.title, 'done', s.done) ORDER BY s.position), '[]') FROM pim_app.goal_steps s WHERE s.goal_id = g.id) AS steps FROM pim_app.goals g"),
 			triggers: await take("SELECT id, lifecycle, spec FROM pim_app.triggers WHERE lifecycle <> 'deleted'"),
-			chats: await Promise.all((await take("SELECT public_chat_id AS id, title, kind, created_at, archived_at FROM pim_app.conversations WHERE deleted_at IS NULL")).map(async (chat) => ({ ...chat, messages: await this.transcripts?.readAll?.(p.ownerId, chat.id as string) ?? [] }))),
+			chats: read,
 			settings: Object.fromEntries((await take("SELECT key, value FROM pim_app.owner_settings WHERE key LIKE 'settings.%' OR key IN ('model', 'your_name')")).map((r) => [(r.key as string).replace(/^settings\./, ""), r.value])),
 			approvals: await take("SELECT id, public_chat_id AS chat, tool, state, created_at, decided_at FROM pim_app.approvals ORDER BY created_at"),
 			permissions: await take("SELECT audience, app, tool, permission FROM pim_app.tool_permissions").catch(() => []), // the server's migrations make this table; the application alone has none

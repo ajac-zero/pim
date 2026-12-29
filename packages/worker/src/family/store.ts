@@ -45,6 +45,8 @@ const RETAINED = 500;
 const READS = 3;
 /** JSON longer than this is kept in several rows: a Durable Object limits the size of one. */
 const PART = 500_000;
+/** Where a conversation's queue is kept among its messages: queued pictures can make it larger than one row. No entry has this id. */
+const QUEUE = 0;
 
 const SCHEMA = [
 	"CREATE TABLE IF NOT EXISTS pim_host_scope (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), owner_id TEXT NOT NULL, partition_id TEXT NOT NULL, kind TEXT NOT NULL)",
@@ -66,6 +68,8 @@ const SCHEMA = [
 	"CREATE TABLE IF NOT EXISTS pim_host_unconfirmed (batch_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
 	// What a chat says of a run the watchdog stopped, when the run would not end: written once the recovered conversation is idle.
 	"CREATE TABLE IF NOT EXISTS pim_host_notes (note_key TEXT PRIMARY KEY, conversation_id INTEGER NOT NULL, entry TEXT NOT NULL)",
+	// Present once the family is being handed back to PostgreSQL ('sealing') or has been ('done'): the object writes nothing more.
+	"CREATE TABLE IF NOT EXISTS pim_host_handback (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), state TEXT NOT NULL)",
 ];
 
 type Emitted = { kind: string; data: unknown; replaceable?: string };
@@ -157,6 +161,21 @@ export class FamilyStore implements EventLog {
 
 	reconciled(batchId: string): void {
 		this.#db.sql.exec("DELETE FROM pim_host_unconfirmed WHERE batch_id = ?", batchId);
+	}
+
+	// ---- the way back to PostgreSQL ----
+
+	handback(): "sealing" | "done" | undefined {
+		return this.#rows<{ state: "sealing" | "done" }>("SELECT state FROM pim_host_handback")[0]?.state;
+	}
+
+	setHandback(state: "sealing" | "done" | undefined): void {
+		if (state === undefined) this.#db.sql.exec("DELETE FROM pim_host_handback");
+		else this.#db.sql.exec("INSERT INTO pim_host_handback (singleton, state) VALUES (1, ?) ON CONFLICT (singleton) DO UPDATE SET state = excluded.state", state);
+	}
+
+	settledSignals(): string[] {
+		return this.#rows<{ signal_key: string }>("SELECT signal_key FROM pim_host_signals WHERE settled = 1").map((row) => row.signal_key);
 	}
 
 	// ---- notes a stopped run left ----
@@ -316,8 +335,11 @@ export class FamilyStore implements EventLog {
 		if (change.record.kind === "pi.inbox") {
 			const items = (change.content?.value as { items?: { mode: string }[] } | undefined)?.items?.filter((item) => item.mode !== "write") ?? [];
 			const queue = JSON.stringify(items);
-			if (this.#chat(conversationId).queue === queue) return;
-			this.#db.sql.exec("UPDATE pim_host_chats SET queue = ? WHERE conversation_id = ?", queue, conversationId);
+			if ((this.#message(conversationId, QUEUE) ?? "[]") === queue) return;
+			this.#drop(conversationId, QUEUE);
+			this.#put(conversationId, QUEUE, queue);
+			// The chat's row only counts what waits.
+			this.#db.sql.exec("UPDATE pim_host_chats SET queue = ? WHERE conversation_id = ?", JSON.stringify(items.map(({ mode }) => ({ mode }))), conversationId);
 			this.#changed(conversationId);
 			emit({ kind: "queue", data: { items }, replaceable: "queue" });
 			return;
@@ -368,8 +390,8 @@ export class FamilyStore implements EventLog {
 		}
 	}
 
-	#chat(conversationId: number): { busy: number; queue: string } {
-		return this.#rows<{ busy: number; queue: string }>("SELECT busy, queue FROM pim_host_chats WHERE conversation_id = ?", conversationId)[0]!;
+	#chat(conversationId: number): { busy: number } {
+		return this.#rows<{ busy: number }>("SELECT busy FROM pim_host_chats WHERE conversation_id = ?", conversationId)[0]!;
 	}
 
 	#message(conversationId: number, entryId: number): string | undefined {
@@ -423,7 +445,7 @@ export class FamilyStore implements EventLog {
 		return {
 			messages,
 			nextBefore: found.length > limit ? String(shown[0]!.entry_id) : null,
-			queue: JSON.parse(chat.queue) as unknown[],
+			queue: JSON.parse(this.#message(conversationId, QUEUE) ?? "[]") as unknown[],
 			busy: Boolean(chat.busy),
 			liveCursor: newest === undefined ? null : this.cursorText(newest),
 		};

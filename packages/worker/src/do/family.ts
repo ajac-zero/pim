@@ -18,6 +18,7 @@ import { assessInspection, liveDueTimes } from "@pim/runtime/quiescence";
 import { abortWithin, DEFAULT_ABORT_GRACE_MS, DEFAULT_STALL_MS, RunWatch, settledWithin, stallNote } from "@pim/runtime/watchdog";
 import { type DurableSqliteStorage, partitionRow, rows } from "@pim/runtime/sqlite-db";
 import { readSourcePage, type SourceCommit, type SourcePage, type SourceProgress, type SourceTrim, trimSourceOutbox } from "@pim/runtime/sqlite-outbox";
+import { handBackPartition, type HandbackCounts } from "@pim/runtime/sqlite-handback";
 import { reconcileSqliteCommit, SqlitePiStorage, sqliteMediaRefs } from "@pim/runtime/sqlite-storage";
 import { createAgentHost } from "@pim/server/agent-host";
 import { LiveAuthorizer } from "@pim/server/identity";
@@ -49,6 +50,17 @@ export type FamilyReply<T> = { readonly ok: true; readonly value: T } | { readon
 
 /** What became of a command. `accepted` is stored durably here and will be applied by the object's alarm, without its caller. */
 export type FamilyAdmission = { readonly commandId: string; readonly state: "done" | "accepted"; readonly duplicate: boolean };
+
+/** What became of handing a family back to PostgreSQL. `already` was handed back before, and nothing was copied now. */
+export type FamilyHandback = { readonly state: "handed_back"; readonly copied: HandbackCounts } | { readonly state: "already" };
+
+/** A command for a family that PostgreSQL holds now. It is thrown, not answered, so the relay keeps it and hands it to PostgreSQL. */
+class HandedBack extends Error {
+	override readonly name = "HandedBack";
+	constructor() {
+		super("This conversation family was handed back to PostgreSQL");
+	}
+}
 
 export type FamilyMessage = { readonly commandId: string; readonly publicChatId: string; readonly content: Input; readonly whenBusy?: "steer" | "followUp" | "reject" };
 
@@ -175,7 +187,10 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		return this.#reply(async () => {
 			this.#matches(scope);
 			await this.#appChat(scope, command.publicChatId, { deleted: command.kind === "abort" });
-			await this.#bind(scope);
+			await this.#bind(scope).catch((error: unknown) => {
+				if (this.#store.handback()) throw new HandedBack();
+				throw error;
+			});
 			const { commandId, kind, publicChatId, piRequestId, payload } = command;
 			return this.#admit({ type: "command", commandId, kind, publicChatId, piRequestId, payload });
 		});
@@ -307,13 +322,96 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		});
 	}
 
+	// ---- the way back to PostgreSQL ----
+
+	/**
+	 * Hand this family back to PostgreSQL, so that a Runner serves its chats and this object never writes them again: for rolling back to a Worker without conversation families.
+	 * Commands already stored are applied first. The Harness is then closed (a run under way is resumed by the Runner, as after a restart, and an effect already sent is not sent
+	 * again), and every record is copied, checked and handed over in one PostgreSQL transaction (`@pim/runtime/sqlite-handback`). Until that commits, the family is still this
+	 * object's and nothing is lost; asked again after it did, it answers `already`. What the object stored is kept, sealed, until the account is erased.
+	 */
+	evacuate(scope: FamilyScope): Promise<FamilyReply<FamilyHandback>> {
+		return this.#reply(async () => {
+			this.#matches(scope);
+			return this.#serial(async (): Promise<FamilyHandback> => {
+				const db = this.#db();
+				if (await this.#heldByPostgres(db, scope)) {
+					this.#store.setHandback("done");
+					await this.ctx.storage.deleteAlarm();
+					return { state: "already" };
+				}
+				this.#store.setHandback("sealing");
+				try {
+					const copied = await this.#handBack(db, scope);
+					this.#store.setHandback("done");
+					this.#unsent.clear();
+					this.#sent.clear();
+					this.#dirty.clear();
+					this.#streamed.clear();
+					await this.ctx.storage.deleteAlarm();
+					for (const socket of this.ctx.getWebSockets()) socket.close(1012, "this chat moved");
+					this.#sockets.clear();
+					// The Runner claims what was under way. It answers once it has drained, which may take turns: never waited for.
+					this.ctx.waitUntil(wakeRunner(this.env, scope.ownerId).catch(report));
+					return { state: "handed_back", copied };
+				} catch (error) {
+					// The answer to COMMIT may have been lost: PostgreSQL says whether the family is still this object's.
+					await this.#settleHandback(db, scope).catch(report);
+					throw error;
+				}
+			});
+		});
+	}
+
+	async #handBack(db: RuntimeDb, scope: FamilyScope): Promise<HandbackCounts> {
+		const bound = this.#store.scope();
+		if (bound && (this.#held || this.#store.pendingCommands().length > 0 || this.#store.unpublished().length > 0 || this.#store.unconfirmed().length > 0)) {
+			await this.#applyPending();
+			if (this.#store.pendingCommands().length > 0) throw new ConflictError("Commands are still to be applied", "commands_pending");
+			if (this.#held) await this.#applySignals(this.#held);
+			await this.#publishDirectory({ scope: bound, db });
+		}
+		await this.#close();
+		// Nothing still telling the sidebar or a socket writes after the projections are reset. Announcing may report in turn.
+		await this.#announcing;
+		await this.#reporting;
+		return db.transaction(scope.ownerId, async (client) => {
+			// What the family told of its chats is numbered apart from their commits: the projector starts over and builds them from PostgreSQL's records.
+			for (const table of ["projection_watermarks", "projection_applied", "chat_transcript_projection", "chat_fork_links"]) await client.query(`DELETE FROM pim_projection.${table} WHERE partition_id = $1`, [scope.partitionId]);
+			await client.query("DELETE FROM pim_projection.live_stream_heads WHERE partition_id = $1 AND topic LIKE 'chat:%'", [scope.partitionId]);
+			await client.query("UPDATE pim_projection.sidebar_session_projection SET commit_seq = 0 WHERE partition_id = $1", [scope.partitionId]);
+			await client.query("INSERT INTO pim_runtime.family_evacuations (owner_id, partition_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", [scope.ownerId, scope.partitionId]);
+			return handBackPartition(client, entriesExist(this.#sql) ? this.#sql : undefined, { ownerId: scope.ownerId, partitionId: scope.partitionId, settledSignals: this.#store.settledSignals(), notes: this.#store.notes() });
+		});
+	}
+
+	/** Whether PostgreSQL holds the partition now: it does once it was handed back, and only then, for a partition placed with this object. */
+	async #heldByPostgres(db: RuntimeDb, scope: FamilyScope): Promise<boolean> {
+		const row = (await db.read<{ holder_id: string | null }>(scope.ownerId, "SELECT holder_id FROM pim_runtime.partitions WHERE owner_id = $1 AND partition_id = $2", [scope.ownerId, scope.partitionId])).rows[0];
+		if (!row) throw new NotFoundError("No such conversation family");
+		return row.holder_id !== FAMILY_HOLDER;
+	}
+
+	/** Finish or undo a hand-over that was cut short, by what PostgreSQL holds. */
+	async #settleHandback(db: RuntimeDb, scope: FamilyScope): Promise<void> {
+		this.#store.setHandback((await this.#heldByPostgres(db, scope)) ? "done" : undefined);
+		if (this.#store.handback() === undefined && this.#store.scope()) await this.#wake();
+	}
+
+	/** True when the family is PostgreSQL's now. Call it only inside `#serial`, where no hand-over is under way: one left unsettled is settled first. */
+	async #handedBack(): Promise<boolean> {
+		const scope = this.#store.scope();
+		if (this.#store.handback() === "sealing" && scope) await this.#settleHandback(this.#db(), scope);
+		return this.#store.handback() !== undefined;
+	}
+
 	// ---- search and the application's changes ----
 
 	/** The application changed these chats of the family. Stored before this answers; the alarm reads them from the application. */
 	chatsChanged(scope: FamilyScope, publicChatIds: readonly string[]): Promise<FamilyReply<null>> {
 		return this.#reply(async () => {
 			this.#matches(scope);
-			if (this.#store.scope()) {
+			if (this.#store.scope() && !this.#store.handback()) {
 				this.#search.changed(publicChatIds);
 				await this.#wake();
 			}
@@ -325,7 +423,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	searchWake(scope: FamilyScope): Promise<FamilyReply<null>> {
 		return this.#reply(async () => {
 			this.#matches(scope);
-			if (this.#store.scope()) {
+			if (this.#store.scope() && !this.#store.handback()) {
 				this.#search.forgetReport();
 				await this.#wake();
 			}
@@ -513,6 +611,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		// Who asks is not part of it: the same command may be sent again from another session.
 		const fingerprint = createHash("sha256").update(JSON.stringify(command)).digest("hex");
 		return this.#serial(async () => {
+			if (await this.#handedBack()) throw new HandedBack();
 			let stored = this.#store.command(commandId);
 			const duplicate = stored !== undefined;
 			if (stored && stored.fingerprint !== fingerprint) throw new ConflictError("That commandId was already used for a different command", "command_id_reused");
@@ -706,7 +805,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	}
 
 	/** Put each new chat in PostgreSQL's directory, which is how everything else finds it. */
-	async #publishDirectory({ scope, db }: Held): Promise<void> {
+	async #publishDirectory({ scope, db }: Pick<Held, "scope" | "db">): Promise<void> {
 		for (const { conversationId, publicChatId } of this.#store.unpublished()) {
 			await db.transaction(scope.ownerId, async (client) => {
 				await client.query("INSERT INTO pim_runtime.conversation_partitions (owner_id, conversation_id, partition_id, public_chat_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", [scope.ownerId, conversationId, scope.partitionId, publicChatId]);
@@ -887,6 +986,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	async alarm(): Promise<void> {
 		if (!this.#store.scope()) return;
+		if (this.#store.handback() && (await this.#serial(() => this.#handedBack()))) return void (await this.ctx.storage.deleteAlarm());
 		// One page of what was acknowledged: local, so it needs neither PostgreSQL nor the Harness.
 		this.#trim();
 		if (this.#unsent.size > 0) this.#announce();
@@ -909,7 +1009,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 				return opened;
 			});
 			const until = Date.now() + DRIVE_MS;
-			while (this.#held === held && Date.now() < until) {
+			while (this.#held === held && !this.#store.handback() && Date.now() < until) {
 				// Also resumes a sleep that has come due, such as a retry's backoff.
 				held.harness.resume();
 				if (!(await this.#assess(held)).tasksNeedOwner) break;
@@ -958,6 +1058,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	/** `at` is when execution next needs the object, or null when it does not. */
 	#sleepUntil(at: number | null): Promise<void> {
+		if (this.#store.handback() === "done") return this.ctx.storage.deleteAlarm();
 		const search = this.#search.deadline();
 		// What the sidebar or a socket has not been told is tried again.
 		const owed = this.#unsent.size > 0 || this.#store.stale().length > 0 ? Date.now() + Math.min(RETELL_MAX_MS, RETELL_MS * 2 ** this.#untold) : null;
@@ -990,7 +1091,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		this.#reporting = this.#reporting
 			.then(async () => {
 				const scope = this.#store.scope();
-				if (!scope) return;
+				// Once the family is being handed back, PostgreSQL's projector says what its chats are doing.
+				if (!scope || this.#store.handback()) return;
 				for (const status of this.#store.stale()) {
 					if (!this.#search.isDeleted(status.publicChatId)) {
 						const { busy, queued, compacting, compactionFailure } = status;
@@ -1143,7 +1245,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 	async fetch(request: Request): Promise<Response> {
 		if (request.headers.get("upgrade")?.toLowerCase() !== "websocket" || !(LIVE_PATHS as readonly string[]).includes(new URL(request.url).pathname)) return json({ error: "not found" }, 404);
 		const scope = this.#store.scope();
-		if (!scope) return json({ error: "not found" }, 404);
+		if (!scope || this.#store.handback()) return json({ error: "not found" }, 404);
 		const principal = await runtimeOf(this.env).hub.identity.authenticate(request).catch(() => null);
 		if (principal?.kind !== "user" && principal?.kind !== "token") return json({ error: "unauthorized" }, 401);
 		if (principal.ownerId !== scope.ownerId) return json({ error: "forbidden" }, 403);

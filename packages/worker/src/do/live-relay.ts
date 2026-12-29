@@ -5,6 +5,7 @@ import { openString, sealString } from "@pim/app/crypto";
 import { type ComputerSession, RelayNobody, SILENCE_LIMIT_MS, SILENT, type RelayBus, type RelayReply, type RelayRequest, type RelayStreamMessage } from "@pim/app/relay";
 import { attachOutpostConnection, type OutpostSocket } from "@pim/app/sockets";
 import type { Principal } from "@pim/contracts/identity";
+import { parseCursor, type PulseHint } from "@pim/contracts/live-seam";
 import { LiveHub } from "@pim/live/server/hub";
 import { attachLiveConnection, type LiveSocketLike } from "@pim/live/server/ws-server";
 import { ComputerTriggers } from "@pim/server/computer-triggers";
@@ -378,12 +379,19 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		await this.#restore();
 		const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
 		const { pulse, hub } = this.runtime();
+		/** The log keeps each event this object is told of, followed or not, so a socket that comes back from its cursor is replayed all that came after. */
+		const keep = async (topic: string, hint: PulseHint | undefined) => {
+			if (hint?.row) await hub.log.append(hint.ownerId, { topic, seq: hint.row.seq, cursor: parseCursor(hint.cursor), kind: hint.row.kind, replaceableKey: hint.row.replaceableKey ?? null, data: hint.row.data as never });
+		};
 		if (pathname === "/internal/pulse") {
 			// A family's chat is told of by the family alone: PostgreSQL's projector numbers that topic apart, and its hints would be taken for the family's.
 			const topic = String(body.topic);
 			const ownerId = (body.hint as { ownerId?: string } | undefined)?.ownerId;
 			const families = this.runtime().families;
-			if (body.family !== undefined || chatOfTopic(topic) === undefined || !ownerId || !families || !(await families.keptByFamily(ownerId, topic))) await pulse.publish(topic, body.hint as never);
+			if (body.family !== undefined || chatOfTopic(topic) === undefined || !ownerId || !families || !(await families.keptByFamily(ownerId, topic))) {
+				await keep(topic, body.hint as PulseHint | undefined);
+				await pulse.publish(topic, body.hint as never);
+			}
 		}
 		else if (pathname === "/internal/notice") await pulse.publishNotice(String(body.ownerId), body.notice as never);
 		else if (pathname === "/internal/revoke") await pulse.publishRevocation(String(body.ownerId), typeof body.sessionId === "string" ? body.sessionId : undefined);

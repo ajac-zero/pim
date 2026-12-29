@@ -115,6 +115,8 @@ export async function workerFetch(request: Request, env: WorkerEnv, ctx?: Worker
 	} else {
 		response = await gateOf(env)(request);
 	}
+	// A body no route read is discarded here, as Node's host does: workerd otherwise may reset the client's next request on the same connection.
+	if (request.body && !request.bodyUsed) await request.body.pipeTo(new WritableStream()).catch(() => undefined);
 
 	const mutating = !["GET", "HEAD", "OPTIONS"].includes(request.method);
 	if (mutating && response.status < 400) {

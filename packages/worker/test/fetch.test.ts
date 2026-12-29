@@ -114,6 +114,13 @@ describe("workerFetch routing", () => {
 		expect(await res.json()).toMatchObject({ error: "not_found" });
 	});
 
+	it("reads a body that no route did, so workerd does not reset the client's next request on the connection", async () => {
+		const request = new Request("http://localhost/api/nope", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
+		const res = await workerFetch(request, envWith());
+		expect(res.status).toBeGreaterThanOrEqual(400);
+		expect(request.bodyUsed).toBe(true);
+	});
+
 	it("answers snapshot reads, with and without /api, from the Gate's snapshot routes as Node does", async () => {
 		// With no reachable database the route answers the Gate's 500; a path no route serves would be a 404.
 		for (const path of ["/snapshot/sidebar", "/api/snapshot/sidebar?limit=5", "/api/snapshot/chat/abc"]) {

@@ -1559,10 +1559,34 @@ const said = async (chat: Chat, person: Person) => (await snapshot(chat, person)
 
 /** A real 1x1 PNG, which the Gate accepts as a picture. */
 const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-type Evacuation = { results: { partitionId: string; state: string; error?: string; copied?: Record<string, number> }[]; remaining: number };
+type Evacuation = { results: { partitionId: string; state: string; error?: string; running?: number; copied?: Record<string, number> }[]; remaining: number };
 type Exported = { chats: { id: string; messages: { id: string; role: string; parts: unknown[]; stopReason?: string }[] }[] };
 /** A transcript as a person reads it: what each message is and says, apart from how it was stored. */
 const read = (messages: { id: string; role: string; parts: unknown[]; stopReason?: string }[]) => messages.map(({ id, role, parts, stopReason }) => ({ id, role, parts, stopReason })).sort((a, b) => Number(a.id) - Number(b.id));
+
+const talkAtGate = async (person: Person, chat: string, text: string, reply: string) => {
+	const asked = model.turns.length;
+	await sendAtGate(person, chat, text);
+	const turn = await turnFor(text, asked);
+	turn.finish(reply);
+	await answeredAtGate(person, chat, reply);
+	await restAtGate(person, chat);
+	return turn;
+};
+const evacuate = (person: Person, body: Record<string, unknown>) => gate<Evacuation & { error?: string }>(person, "POST", "/api/admin/families/evacuate", body);
+/** Asked until no object holds a chat of the owner's, or the one family named is handed over: a family with a run under way answers `draining` first. */
+const handBack = (person: Person, body: Record<string, unknown>) =>
+	until(
+		"every family to be handed back",
+		async () => {
+			const done = await evacuate(person, body);
+			expect(done.body.results.filter((result) => result.state === "failed")).toEqual([]);
+			return done.body.results.every((result) => result.state !== "draining") && (body.partitionId !== undefined || done.body.remaining === 0) && done;
+		},
+		60_000,
+	);
+const usersAtGate = async (person: Person, chat: string) => (await transcriptOf(person, chat)).filter((message) => message.role === "user").map(textOfMessage);
+const partitionOf = async (chat: string) => (await pool.query("SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0].partition_id as string;
 
 (adminUrl ? describe : describe.skip)("conversation families handed back to PostgreSQL", () => {
 	beforeAll(() => setUp({ asLogin: true }), 300_000);
@@ -1585,17 +1609,6 @@ const read = (messages: { id: string; role: string; parts: unknown[]; stopReason
 		expect(response.status).toBe(200);
 		return ((await response.json()) as { messages: { role: string; text: string; at: number }[] }).messages.map(({ role, text }) => ({ role, text }));
 	};
-	const talkAtGate = async (person: Person, chat: string, text: string, reply: string) => {
-		const asked = model.turns.length;
-		await sendAtGate(person, chat, text);
-		const turn = await turnFor(text, asked);
-		turn.finish(reply);
-		await answeredAtGate(person, chat, reply);
-		await restAtGate(person, chat);
-		return turn;
-	};
-	const evacuate = (person: Person, body: Record<string, unknown>) => gate<Evacuation & { error?: string }>(person, "POST", "/api/admin/families/evacuate", body);
-
 	it("exports and links a family's chats as it does PostgreSQL's, pictures included, and to their owner alone", { timeout: 180_000 }, async () => {
 		const ada = people.ada!;
 		const bo = people.bo!;
@@ -1677,7 +1690,7 @@ const read = (messages: { id: string; role: string; parts: unknown[]; stopReason
 		before[story] = read(await transcriptOf(ada, story));
 	});
 
-	it("hands every family back, with a run under way and a queued message, losing and repeating nothing", { timeout: 240_000 }, async () => {
+	it("waits for a run under way to end before it hands its family back, holding what is sent meanwhile", { timeout: 240_000 }, async () => {
 		const ada = people.ada!;
 		midAnswer = await newChatAtGate(ada);
 		unused = await newChatAtGate(ada);
@@ -1687,22 +1700,33 @@ const read = (messages: { id: string; role: string; parts: unknown[]; stopReason
 		await device.connected();
 		let asked = model.turns.length;
 		await sendAtGate(ada, midAnswer, "count slowly");
-		(await turnFor("count slowly", asked)).write("one, ");
+		const counting = await turnFor("count slowly", asked);
+		counting.write("one, ");
 		await until("the words", () => device.said().includes("one, "));
 		await sendAtGate(ada, midAnswer, "then say the word", { whenBusy: "followUp" });
 		await until("the follow-up queued", () => device.view.queue.length === 1);
 		await restAtGate(ada, story);
 
-		asked = model.turns.length;
-		const done = await evacuate(ada, { ownerId: ada.caller.ownerId });
-		expect(done.status).toBe(200);
-		expect(done.body.results.filter((result) => result.state !== "handed_back")).toEqual([]);
-		expect(done.body.remaining).toBe(0);
+		// The families at rest go; the one with a run under way stays its object's, and nothing of it is copied.
+		const first = await evacuate(ada, { ownerId: ada.caller.ownerId });
+		const busy = await partitionOf(midAnswer);
+		expect(first.body.results.filter((result) => result.state !== "handed_back")).toEqual([{ partitionId: busy, state: "draining", running: expect.any(Number) }]);
+		expect(first.body.remaining).toBe(1);
+		expect(await holderOf(midAnswer)).toBe("do:family");
+		expect((await pool.query("SELECT 1 FROM pim_runtime.entries WHERE partition_id = $1", [busy])).rows).toEqual([]);
+		// Sent while it drains: kept by the application, not taken by the object.
+		await sendAtGate(ada, midAnswer, "and one more");
+		counting.finish("two, three");
+		const queued = await turnFor("then say the word", asked + 1);
+		queued.finish("heron");
+		const done = await handBack(ada, { ownerId: ada.caller.ownerId });
+		expect(done.body.results).toEqual([expect.objectContaining({ partitionId: busy, state: "handed_back" })]);
+
 		// PostgreSQL's Runner may hold them already; no object does.
 		for (const chat of [story, fork, midAnswer, unused]) expect(await holderOf(chat), chat).not.toBe("do:family");
 		expect((await get<{ owners: unknown[] }>(ada, "/api/admin/families")).owners).toEqual([]);
 		// Asked again, nothing is copied again.
-		const partition = (await pool.query("SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $1", [story])).rows[0].partition_id as string;
+		const partition = await partitionOf(story);
 		expect((await evacuate(ada, { ownerId: ada.caller.ownerId, partitionId: partition })).body.results).toEqual([{ partitionId: partition, state: "already" }]);
 		expect((await evacuate(ada, { ownerId: ada.caller.ownerId })).body).toEqual({ results: [], remaining: 0 });
 
@@ -1713,24 +1737,19 @@ const read = (messages: { id: string; role: string; parts: unknown[]; stopReason
 		expect((await exported(ada))[story]).toEqual(before[story]);
 		expect(await sharedCopy(ada, story)).toEqual([...(sharedBefore as object[]), { role: "user", text: "still here after a failed copy" }, { role: "agent", text: "Still here." }]);
 
-		// The run under way is asked of the model again by PostgreSQL's Runner, with what was said before it; the queued message follows.
-		const resumed = await until("the model to be asked again", () => model.turns[asked], 60_000);
-		expect(resumed.lastUser).toContain("count slowly");
-		expect(resumed.history).toContain("I will remember heron.");
-		resumed.finish("one, two, three");
-		const followUp = await turnFor("then say the word", asked + 1);
-		followUp.finish("heron");
-		await answeredAtGate(ada, midAnswer, "heron");
+		// The held message is answered by PostgreSQL's Runner, after the two the object answered: the model was asked once for each, and nothing was cut off.
+		const held = await turnFor("and one more", asked + 2);
+		expect(held.history).toContain("heron");
+		held.finish("One more.");
+		await answeredAtGate(ada, midAnswer, "One more.");
 		await restAtGate(ada, midAnswer);
-		expect((await transcriptOf(ada, midAnswer)).filter((message) => message.role === "user").map(textOfMessage)).toEqual(["remember the word heron", "count slowly", "then say the word"]);
-		expect(await answersOf(ada, midAnswer)).toEqual(["I will remember heron.", "one, two, three", "heron"]);
-		// The open device reconnected and shows the same, once.
-		// What the stream had shown before the handover stays as an answer cut off, as after any restart. The open device reconnected and shows just what PostgreSQL holds.
-		const held = await transcriptOf(ada, midAnswer);
-		expect(held.filter((message) => (message as { stopReason?: string }).stopReason === "aborted").map(textOfMessage)).toEqual(["one, "]);
-		await until("the open device to show the same", () => isDeepStrictEqual(read([...device.view.messages.values()]), read(held)));
+		expect(await usersAtGate(ada, midAnswer)).toEqual(["remember the word heron", "count slowly", "then say the word", "and one more"]);
+		expect(await answersOf(ada, midAnswer)).toEqual(["I will remember heron.", "one, two, three", "heron", "One more."]);
+		expect((await transcriptOf(ada, midAnswer)).filter((message) => (message as { stopReason?: string }).stopReason === "aborted")).toEqual([]);
+		const stored = await transcriptOf(ada, midAnswer);
+		await until("the open device to show the same", () => isDeepStrictEqual(read([...device.view.messages.values()]), read(stored)));
 		device.stop();
-		expect(model.turns.length).toBe(asked + 2);
+		expect(model.turns.length).toBe(asked + 3);
 	});
 
 	it("takes a message sent while its family is being handed back exactly once, whichever gets there first", { timeout: 240_000 }, async () => {
@@ -1745,6 +1764,7 @@ const read = (messages: { id: string; role: string; parts: unknown[]; stopReason
 			const back = () => evacuate(ada, { ownerId: ada.caller.ownerId });
 			const [, moved] = await Promise.all([lead < 0 ? wait(-lead).then(send) : send(), lead > 0 ? wait(lead).then(back) : back()]);
 			expect(moved.body.results.filter((result) => result.state === "failed")).toEqual([]);
+			await handBack(ada, { ownerId: ada.caller.ownerId });
 			await answeredAtGate(ada, chat, `heard crossing ${round}`);
 			await restAtGate(ada, chat);
 			expect(await holderOf(chat)).not.toBe("do:family");
@@ -1788,14 +1808,229 @@ const read = (messages: { id: string; role: string; parts: unknown[]; stopReason
 		await talkAtGate(bo, chat, "bo keeps a secret", "Kept.");
 		const scope = { ownerId: bo.caller.ownerId, partitionId: (await pool.query("SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0].partition_id as string, kind: "family" as const };
 		expect((await evacuate(people.ada!, { ownerId: bo.caller.ownerId })).body).toMatchObject({ remaining: 0, results: [{ state: "handed_back" }] });
-		const stored = async () => (await value(rpc<{ messages: unknown[] }>(scope, "page", chat))).messages.length;
-		expect(await stored()).toBeGreaterThan(0);
+		// A route still pointing at the object is refused rather than answered from the copy it keeps, for reads and writes.
+		expect(await rpc(scope, "page", chat)).toMatchObject({ ok: false, code: "chat_moved" });
+		await expect(rpc(scope, "submit", bo.caller, { commandId: randomUUID(), publicChatId: chat, content: "to the old place" })).rejects.toThrow("handed back to PostgreSQL");
+		expect((await value(rpc<{ commits: unknown[] }>(scope, "outbox"))).commits.length).toBeGreaterThan(0);
 		await app.identity.deleteSelf(bo.caller);
 		await mf.dispatchFetch("http://localhost/maintenance");
 		await until("the account to be erased", async () => (await pool.query("SELECT status FROM pim_app.accounts WHERE owner_id = $1", [bo.caller.ownerId])).rows[0]?.status === "deleted", 60_000);
 		for (const table of ["partitions", "entries", "family_evacuations"]) expect((await pool.query(`SELECT 1 FROM pim_runtime.${table} WHERE owner_id = $1`, [bo.caller.ownerId])).rows, table).toEqual([]);
 		expect(await value(rpc(scope, "status"))).toMatchObject({ alarm: null, pendingCommands: 0 });
-		expect((await rpc(scope, "page", chat)).ok).toBe(false);
+		expect(await rpc(scope, "outbox")).toMatchObject({ ok: false, status: 404 });
+	});
+});
+
+// ---- a rollback with work under way: tool calls in flight, and a handover cut short ----
+
+/** Every request that reached the external service, counted in PostgreSQL, so that the count outlives any Worker. */
+async function countEffects(): Promise<void> {
+	await pool.query("CREATE TABLE effect_ledger (id bigserial PRIMARY KEY, key text, body text NOT NULL)");
+	service.ledger = (key, body) => pool.query("INSERT INTO effect_ledger (key, body) VALUES ($1, $2)", [key, body]);
+}
+const effects = async (body: string) => (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM effect_ledger WHERE body = $1", [body])).rows[0]!.n;
+/** The model calls `http_request` in a new chat, on a path that decides whether the service answers. */
+async function charging(person: Person, path: "ok" | "held" | "hang", body: string) {
+	const chat = await newChatAtGate(person);
+	const asked = model.turns.length;
+	await sendAtGate(person, chat, `charge ${body}`);
+	(await turnFor(`charge ${body}`, asked)).call("codemode", { code: `await tools.http_request({ method: "POST", url: "http://effects.example.com/${path}", body: "${body}" }); text("done");` });
+	return { chat, scope: { ownerId: person.caller.ownerId, partitionId: await partitionOf(chat), kind: "family" as const } };
+}
+const toolResult = (after: number) => until("the model to be given the tool's result", () => model.turns.slice(after).find((turn) => turn.toolResult !== undefined), 60_000);
+/** How far the object has written: it must not move once PostgreSQL holds the family. */
+const written = async (scope: FamilyScope) => (await value(rpc<{ commits: { seq: number }[] }>(scope, "outbox"))).commits.at(-1)!.seq;
+const fromObject = async (partitionId: string) => (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM pim_runtime.commit_receipts WHERE partition_id = $1 AND holder_id = 'do:family'", [partitionId])).rows[0]!.n;
+
+(adminUrl ? describe : describe.skip)("conversation families handed back with a tool call in flight", () => {
+	beforeAll(async () => {
+		await setUp({ asLogin: true, bindings: { PIM_STOP_GRACE_MS: "1000" } });
+		await countEffects();
+	}, 300_000);
+	afterAll(async () => {
+		service.ledger = undefined;
+		await tearDown();
+	});
+
+	it("waits for the call, makes it once, and leaves one writer", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		const { chat, scope } = await charging(ada, "held", "drained");
+		await until("the effect", async () => (await effects("drained")) === 1);
+		const asked = model.turns.length;
+		const own = { ownerId: ada.caller.ownerId, partitionId: scope.partitionId };
+		expect((await evacuate(ada, own)).body).toEqual({ remaining: 1, results: [{ partitionId: scope.partitionId, state: "draining", running: expect.any(Number) }] });
+		await sendAtGate(ada, chat, "and the receipt?");
+		expect(await holderOf(chat)).toBe("do:family");
+		service.release();
+		(await toolResult(asked)).finish("Charged.");
+		await handBack(ada, own);
+		const seq = await written(scope);
+		const receipts = await fromObject(scope.partitionId);
+		(await turnFor("and the receipt?", asked)).finish("Here it is.");
+		await answeredAtGate(ada, chat, "Here it is.");
+		await restAtGate(ada, chat);
+		expect(await usersAtGate(ada, chat)).toEqual(["charge drained", "and the receipt?"]);
+		expect(await answersOf(ada, chat)).toEqual(["Charged.", "Here it is."]);
+		expect([await effects("drained"), model.turns.length]).toEqual([1, asked + 2]);
+		expect([await written(scope), await fromObject(scope.partitionId)]).toEqual([seq, receipts]);
+	});
+
+	it("lets a person stop a run while their next message waits for PostgreSQL", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await newChatAtGate(ada);
+		let asked = model.turns.length;
+		await sendAtGate(ada, chat, "go on and on");
+		(await turnFor("go on and on", asked)).write("On ");
+		// Stopped before these words are stored, the run would leave no answer to tell by.
+		await until("the words to be kept", async () => (await chatOf(ada, chat)).messages.some((message) => textOfMessage(message) === "On "));
+		const own = { ownerId: ada.caller.ownerId, partitionId: await partitionOf(chat) };
+		expect((await evacuate(ada, own)).body.results).toEqual([expect.objectContaining({ state: "draining" })]);
+		await sendAtGate(ada, chat, "something else");
+		asked = model.turns.length;
+		await post(ada, `/api/sessions/${chat}/abort`, { commandId: randomUUID() });
+		await until("the run to be stopped", async () => (await transcriptOf(ada, chat)).some((message) => (message as { stopReason?: string }).stopReason === "aborted"));
+		expect(model.turns.length).toBe(asked);
+		await handBack(ada, own);
+		(await turnFor("something else", asked)).finish("Something else.");
+		await answeredAtGate(ada, chat, "Something else.");
+		expect(await usersAtGate(ada, chat)).toEqual(["go on and on", "something else"]);
+	});
+
+	it("ends a call that never returns when asked to, keeping what was queued and never sending it again", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		const { chat, scope } = await charging(ada, "hang", "stuck");
+		await until("the effect", async () => (await effects("stuck")) === 1);
+		await sendAtGate(ada, chat, "queued behind the charge", { whenBusy: "followUp" });
+		await until("the queue", async () => (await value(rpc<{ queue: unknown[] }>(scope, "page", chat))).queue.length === 1);
+		const asked = model.turns.length;
+		// Without `stop` it only waits: the call is still out.
+		const own = { ownerId: ada.caller.ownerId, partitionId: scope.partitionId };
+		for (let ask = 0; ask < 2; ask++) expect((await evacuate(ada, own)).body.results).toEqual([expect.objectContaining({ state: "draining" })]);
+		await handBack(ada, { ...own, stop: true });
+		expect(await holderOf(chat)).not.toBe("do:family");
+		const seq = await written(scope);
+		// Neither Runner nor object asks the model or the service again; the queued message is still the person's.
+		await quiet(3_000);
+		expect([await effects("stuck"), model.turns.length]).toEqual([1, asked]);
+		expect((await pool.query("SELECT state FROM pim_runtime.external_operations WHERE partition_id = $1", [scope.partitionId])).rows).toEqual([{ state: expect.stringMatching(/^(needs_reconciliation|failed)$/) }]);
+		model.onTurn = (turn) => void setTimeout(() => turn.finish(`heard ${turn.lastUser.split("\n").at(-1)}`), 100);
+		await sendAtGate(ada, chat, "and after");
+		await answeredAtGate(ada, chat, "heard and after");
+		await restAtGate(ada, chat);
+		model.onTurn = undefined;
+		expect(await usersAtGate(ada, chat)).toEqual(["charge stuck", "queued behind the charge", "and after"]);
+		expect([await effects("stuck"), await written(scope)]).toEqual([1, seq]);
+	});
+
+	it("does not send a call again after the object is lost with it in flight, before or after the handover", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		const { chat, scope } = await charging(ada, "hang", "lost");
+		await until("the effect", async () => (await effects("lost")) === 1);
+		const asked = model.turns.length;
+		await start();
+		(await toolResult(asked)).finish("Unsure whether that went through.");
+		await answeredAtGate(ada, chat, "Unsure whether that went through.");
+		await restAtGate(ada, chat);
+		await handBack(ada, { ownerId: ada.caller.ownerId, partitionId: scope.partitionId });
+		await quiet(3_000);
+		expect([await effects("lost"), await holderOf(chat)]).toEqual([1, null]);
+		expect((await pool.query("SELECT state FROM pim_runtime.external_operations WHERE partition_id = $1", [scope.partitionId])).rows).toEqual([{ state: "needs_reconciliation" }]);
+	});
+
+	it("refuses while a task that has not ended has a call of unknown outcome, and hands a call waiting on a person over", { timeout: 240_000 }, async () => {
+		const ada = people.ada!;
+		await pool.query("INSERT INTO pim_app.tool_permissions (owner_id, app, tool, permission) VALUES ($1, '', 'http_request', 'ask')", [ada.caller.ownerId]);
+		const { chat, scope } = await charging(ada, "ok", "approved");
+		const approval = await until("the approval", async () => (await pool.query("SELECT id, args->>'taskId' AS task FROM pim_app.approvals WHERE public_chat_id = $1 AND state = 'waiting'", [chat])).rows[0] as { id: string; task: string } | undefined);
+		await until("the call to be parked", async () => !(await value(rpc<{ open: boolean }>(scope, "status"))).open);
+		// As an operation left by a process that died would be. The tools here settle theirs before they park, so it is made by hand.
+		await pool.query("INSERT INTO pim_runtime.external_operations (owner_id, operation_id, partition_id, task_id, tool_name, capability, idempotency_key, state) VALUES ($1, 'by-hand', $2, $3, 'http_request', 'http', 'by-hand', 'needs_reconciliation')", [ada.caller.ownerId, scope.partitionId, approval.task]);
+		const own = { ownerId: ada.caller.ownerId, partitionId: scope.partitionId, stop: true };
+		const refused = await evacuate(ada, own);
+		expect(refused.body.results).toEqual([{ partitionId: scope.partitionId, state: "failed", error: "effects_uncertain" }]);
+		expect(await holderOf(chat)).toBe("do:family");
+		expect((await pool.query("SELECT 1 FROM pim_runtime.entries WHERE partition_id = $1", [scope.partitionId])).rows).toEqual([]);
+
+		await pool.query("DELETE FROM pim_runtime.external_operations WHERE operation_id = 'by-hand'");
+		// A parked call is nobody's process to wait for: it goes over as it is, `stop` or not, and is made once when approved.
+		expect((await evacuate(ada, own)).body.results).toMatchObject([{ state: "handed_back" }]);
+		expect(await effects("approved")).toBe(0);
+		const asked = model.turns.length;
+		await post(ada, `/api/approvals/${approval.id}/decision`, { approve: true });
+		(await toolResult(asked)).finish("Charged once.");
+		await answeredAtGate(ada, chat, "Charged once.");
+		expect(await effects("approved")).toBe(1);
+	});
+});
+
+(adminUrl ? describe : describe.skip)("a handover of a conversation family that is cut short", () => {
+	beforeAll(() => setUp({ asLogin: true }), 300_000);
+	afterAll(tearDown);
+
+	/** A chat with one turn whose family is being handed back, stopped where the proxy was told to stop it; then the Worker is lost, as in a crash. */
+	async function cutAt(where: "drop" | "swallow" | "delay", said: string) {
+		const ada = people.ada!;
+		const chat = await newChatAtGate(ada);
+		await talkAtGate(ada, chat, said, `kept ${said}`);
+		await quiet(2_000);
+		const scope = { ownerId: ada.caller.ownerId, partitionId: await partitionOf(chat), kind: "family" as const };
+		const seq = await written(scope);
+		proxy.met = false;
+		proxy.handover = where;
+		const asked = evacuate(ada, { ownerId: ada.caller.ownerId, partitionId: scope.partitionId }).catch(() => undefined);
+		await until("the COMMIT", () => proxy.met);
+		if (where === "swallow") await until("PostgreSQL to take the family", async () => (await holderOf(chat)) !== "do:family");
+		await start();
+		await asked;
+		return { ada, chat, scope, seq };
+	}
+	const projected = async (partitionId: string) => (await pool.query("SELECT 1 FROM pim_projection.chat_transcript_projection WHERE partition_id = $1", [partitionId])).rows.length;
+
+	it("before COMMIT leaves the family its object's, which goes on and can be handed back again", { timeout: 240_000 }, async () => {
+		const { ada, chat, scope } = await cutAt("drop", "before the commit");
+		expect(await holderOf(chat)).toBe("do:family");
+		await talkAtGate(ada, chat, "still the object's", "Still here.");
+		expect((await pool.query("SELECT 1 FROM pim_runtime.entries WHERE partition_id = $1", [scope.partitionId])).rows).toEqual([]);
+		await handBack(ada, { ownerId: ada.caller.ownerId });
+		await talkAtGate(ada, chat, "now PostgreSQL's", "Moved.");
+		expect(await usersAtGate(ada, chat)).toEqual(["before the commit", "still the object's", "now PostgreSQL's"]);
+	});
+
+	it("after COMMIT, before the answer and the wake, is finished by the object's alarm with no one asking", { timeout: 240_000 }, async () => {
+		const { ada, chat, scope, seq } = await cutAt("swallow", "after the commit");
+		// Nothing has asked for this chat since: the alarm finds PostgreSQL holds the family and wakes its Runner, which builds the transcript.
+		await until("the Runner to have projected it", async () => (await projected(scope.partitionId)) > 0, 60_000);
+		await expect(rpc(scope, "submit", ada.caller, { commandId: randomUUID(), publicChatId: chat, content: "by a stale route" })).rejects.toThrow("handed back to PostgreSQL");
+		expect(await rpc(scope, "page", chat)).toMatchObject({ ok: false, code: "chat_moved" });
+		expect((await evacuate(ada, { ownerId: ada.caller.ownerId, partitionId: scope.partitionId })).body.results).toEqual([{ partitionId: scope.partitionId, state: "already" }]);
+		await talkAtGate(ada, chat, "carry on", "Carrying on.");
+		expect(await usersAtGate(ada, chat)).toEqual(["after the commit", "carry on"]);
+		expect(await written(scope)).toBe(seq);
+	});
+
+	it("with COMMIT still on its way when the object asks, waits for it and never writes again", { timeout: 240_000 }, async () => {
+		const { ada, chat, scope, seq } = await cutAt("delay", "a slow commit");
+		expect(await holderOf(chat)).toBe("do:family");
+		const asked = model.turns.length;
+		// Messages while PostgreSQL has not finished, one straight to the object as a stale route would and one through the Gate: the object may neither take them nor run
+		// anything until it knows.
+		const stale = rpc(scope, "submit", ada.caller, { commandId: randomUUID(), publicChatId: chat, content: "by a stale route" }).then(
+			() => "taken",
+			(error: Error) => error.message,
+		);
+		await sendAtGate(ada, chat, "first while unsure");
+		await sendAtGate(ada, chat, "second while unsure", { whenBusy: "followUp" });
+		await wait(3_000);
+		expect([await holderOf(chat), await written(scope), model.turns.length]).toEqual(["do:family", seq, asked]);
+		proxy.release();
+		await until("PostgreSQL to take the family", async () => (await holderOf(chat)) !== "do:family");
+		expect(await stale).toMatch("handed back to PostgreSQL");
+		model.onTurn = (turn) => void setTimeout(() => turn.finish(`heard ${turn.lastUser.split("\n").at(-1)}`), 200);
+		await answeredAtGate(ada, chat, "heard second while unsure");
+		await restAtGate(ada, chat);
+		model.onTurn = undefined;
+		expect(await usersAtGate(ada, chat)).toEqual(["a slow commit", "first while unsure", "second while unsure"]);
+		expect(await written(scope)).toBe(seq);
 	});
 });
 

@@ -4,7 +4,7 @@
  * command before it answers, so a delivery that fails is made again, and one made twice is taken once. Commands written straight into the runtime's
  * inbox, such as a coding thread's wake, are taken from there for a family too: no PostgreSQL Runner ever claims its partition.
  */
-import type { ElsewhereCommand } from "@pim/server/command-relay";
+import { CommandHeld, type ElsewhereCommand } from "@pim/server/command-relay";
 import { Db as RuntimeDb } from "@pim/runtime/db";
 import { FAMILY_HOLDER } from "@pim/runtime/directory";
 import { PartitionInbox } from "@pim/runtime/signals";
@@ -17,6 +17,8 @@ export async function deliverToFamily(env: WorkerEnv, command: ElsewhereCommand)
 	const { ownerId, partitionId, ...delivered } = command;
 	const scope = { ownerId, partitionId, kind: "family" as const };
 	const answer = await familyOf(env, scope).deliver(scope, delivered);
+	// A family being handed back takes new work once PostgreSQL holds it.
+	if (!answer.ok && answer.code === "family_draining") throw new CommandHeld(answer.message);
 	if (!answer.ok) console.warn("family refused a command", JSON.stringify({ kind: command.kind, commandId: command.commandId, status: answer.status, code: answer.code }));
 }
 
@@ -47,10 +49,13 @@ export async function deliverRuntimeInbox(env: WorkerEnv, db: RuntimeDb, ownerId
 	}
 	// Writing the command marked the partition as needing a Runner, which it never does.
 	if (rows.length > 0) {
-		await db.read(ownerId, "DELETE FROM pim_runtime.due_work d WHERE d.owner_id = $1 AND d.partition_id = ANY($2::uuid[]) AND NOT EXISTS (SELECT 1 FROM pim_runtime.command_inbox c WHERE c.owner_id = d.owner_id AND c.partition_id = d.partition_id AND c.done_at IS NULL)", [
+		// Only while the family is still its object's: one handed back meanwhile has just been marked for a Runner. The lock waits for a handover that is committing.
+		await db.read(
 			ownerId,
-			[...new Set(rows.map((row) => row.partition_id))],
-		]);
+			`DELETE FROM pim_runtime.due_work d WHERE d.owner_id = $1 AND d.partition_id IN (SELECT p.partition_id FROM pim_runtime.partitions p WHERE p.owner_id = $1 AND p.partition_id = ANY($2::uuid[]) AND p.holder_id = $3 FOR SHARE)
+			 AND NOT EXISTS (SELECT 1 FROM pim_runtime.command_inbox c WHERE c.owner_id = d.owner_id AND c.partition_id = d.partition_id AND c.done_at IS NULL)`,
+			[ownerId, [...new Set(rows.map((row) => row.partition_id))], FAMILY_HOLDER],
+		);
 	}
 	if (failure !== undefined) throw failure;
 	return handed;

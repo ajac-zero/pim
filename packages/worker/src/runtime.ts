@@ -143,7 +143,8 @@ export function runtimeOf(env: WorkerEnv): IsolateRuntime {
 function keptInFamilies(env: WorkerEnv): App["keptChats"] {
 	if (!env.FAMILY) return undefined;
 	return async (ownerId, publicChatId) => {
-		const scope = await familyOfChat(env, ownerId, publicChatId);
+		// A page or a status read asks who holds the chat now: a family handed back moments ago must not answer for it.
+		const scope = await familyOfChat(env, ownerId, publicChatId, { fresh: true });
 		if (!scope) return undefined;
 		const family = familyOf(env, scope);
 		return {

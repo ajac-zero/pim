@@ -70,6 +70,8 @@ const SCHEMA = [
 	"CREATE TABLE IF NOT EXISTS pim_host_notes (note_key TEXT PRIMARY KEY, conversation_id INTEGER NOT NULL, entry TEXT NOT NULL)",
 	// Present once the family is being handed back to PostgreSQL ('sealing') or has been ('done'): the object writes nothing more.
 	"CREATE TABLE IF NOT EXISTS pim_host_handback (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), state TEXT NOT NULL)",
+	// Until when the family holds new work, so that what runs can end before it is handed back.
+	"CREATE TABLE IF NOT EXISTS pim_host_drain (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), until INTEGER NOT NULL)",
 ];
 
 type Emitted = { kind: string; data: unknown; replaceable?: string };
@@ -172,6 +174,14 @@ export class FamilyStore implements EventLog {
 	setHandback(state: "sealing" | "done" | undefined): void {
 		if (state === undefined) this.#db.sql.exec("DELETE FROM pim_host_handback");
 		else this.#db.sql.exec("INSERT INTO pim_host_handback (singleton, state) VALUES (1, ?) ON CONFLICT (singleton) DO UPDATE SET state = excluded.state", state);
+	}
+
+	drainingUntil(): number {
+		return this.#rows<{ until: number }>("SELECT until FROM pim_host_drain")[0]?.until ?? 0;
+	}
+
+	drainUntil(at: number): void {
+		this.#db.sql.exec("INSERT INTO pim_host_drain (singleton, until) VALUES (1, ?) ON CONFLICT (singleton) DO UPDATE SET until = excluded.until", at);
 	}
 
 	settledSignals(): string[] {

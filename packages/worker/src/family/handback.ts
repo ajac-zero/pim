@@ -3,8 +3,9 @@
  * (`ConversationFamilyDO.evacuate`), after setting `PIM_FAMILY_CHATS=off` so no new chat is placed in one:
  *
  * - `GET /api/admin/families` lists the owners whose chats objects still hold, and how many families each.
- * - `POST /api/admin/families/evacuate` with `{ ownerId, partitionId? }` hands that owner's families back, at most `MOST` a request, and says what became of each and how many
- *   remain. It may be asked again: a family handed back answers `already`, and one that failed is still its object's, untouched.
+ * - `POST /api/admin/families/evacuate` with `{ ownerId, partitionId?, stop?, drainSeconds? }` hands that owner's families back, at most `MOST` a request, and says what became
+ *   of each and how many remain. It may be asked again: a family handed back answers `already`, one that failed is still its object's, untouched, and one with tasks still
+ *   running answers `draining` and holds new work until it is asked again, for `drainSeconds` (ten minutes by default). `stop` ends those runs instead.
  *
  * Only an admin's browser session may ask. Nothing of a chat is in the answers.
  */
@@ -19,18 +20,20 @@ import { liveRelayPost } from "../runtime.ts";
 import { familiesOf, familyOf, handedBackFamilies } from "./changes.ts";
 import { forgetFamilies } from "./routing.ts";
 import type { FamilyScope } from "./store.ts";
+import type { HandbackOptions } from "../do/family.ts";
 
 /** Families handed back in one request. */
 const MOST = 20;
 
-type Result = { partitionId: string; state: "handed_back" | "already"; copied?: unknown } | { partitionId: string; state: "failed"; error: string };
+type Result = { partitionId: string; state: "handed_back" | "already"; copied?: unknown } | { partitionId: string; state: "draining"; running: number } | { partitionId: string; state: "failed"; error: string };
 
 /** Hand one family back, then build the transcript PostgreSQL serves. */
-async function evacuate(env: WorkerEnv, scope: FamilyScope): Promise<Result> {
+async function evacuate(env: WorkerEnv, scope: FamilyScope, options: HandbackOptions): Promise<Result> {
 	const { partitionId } = scope;
 	try {
-		const reply = await familyOf(env, scope).evacuate(scope);
+		const reply = await familyOf(env, scope).evacuate(scope, options);
 		if (!reply.ok) return { partitionId, state: "failed", error: reply.code };
+		if (reply.value.state === "draining") return { partitionId, ...reply.value };
 		const pool = workerPool(env, { name: "handback" });
 		// The Runner projects what is left should this fail.
 		await new Projector(pool, { source: runtimeOutboxSource(pool), log: new MemoryEventLog({ pool, maxEventsPerTopic: 1 }), ownerId: scope.ownerId })
@@ -43,7 +46,7 @@ async function evacuate(env: WorkerEnv, scope: FamilyScope): Promise<Result> {
 	}
 }
 
-export async function handBackFamilies(env: WorkerEnv, ownerId: string, partitionId?: string): Promise<{ results: Result[]; remaining: number }> {
+export async function handBackFamilies(env: WorkerEnv, ownerId: string, partitionId?: string, options: HandbackOptions = {}): Promise<{ results: Result[]; remaining: number }> {
 	const held = await familiesOf(env, ownerId);
 	// A family named but no longer held was handed back already: its object says so, and settles what a lost answer left.
 	const wanted = partitionId === undefined ? held.slice(0, MOST) : held.filter((scope) => scope.partitionId === partitionId);
@@ -53,8 +56,8 @@ export async function handBackFamilies(env: WorkerEnv, ownerId: string, partitio
 		wanted.push(before);
 	}
 	const results: Result[] = [];
-	for (const scope of wanted) results.push(await evacuate(env, scope));
-	if (results.some((result) => result.state !== "failed")) {
+	for (const scope of wanted) results.push(await evacuate(env, scope, options));
+	if (results.some((result) => result.state === "handed_back" || result.state === "already")) {
 		// The owner's open apps reconnect, and load their chats from PostgreSQL.
 		forgetFamilies(env, ownerId);
 		await liveRelayPost(env)("/internal/moved", { ownerId });
@@ -88,10 +91,12 @@ export function handbackRoutes(env: WorkerEnv): Route[] {
 		}),
 		route("POST", "/api/admin/families/evacuate", async ({ app, principal, json }) => {
 			await app.identity.authz.enforce(await principal(), "admin:families");
-			const { ownerId, partitionId } = (await json()) as { ownerId?: unknown; partitionId?: unknown };
+			const { ownerId, partitionId, stop, drainSeconds } = (await json()) as { ownerId?: unknown; partitionId?: unknown; stop?: unknown; drainSeconds?: unknown };
 			if (typeof ownerId !== "string" || !/^o_[A-Za-z0-9_-]+$/.test(ownerId)) throw new BadRequestError("Name the owner: ownerId");
 			if (partitionId !== undefined && typeof partitionId !== "string") throw new BadRequestError("partitionId is a string");
-			return ok(await handBackFamilies(env, ownerId, partitionId));
+			if (stop !== undefined && typeof stop !== "boolean") throw new BadRequestError("stop is true or false");
+			if (drainSeconds !== undefined && !(typeof drainSeconds === "number" && Number.isInteger(drainSeconds) && drainSeconds >= 1 && drainSeconds <= 3600)) throw new BadRequestError("drainSeconds is from 1 to 3600");
+			return ok(await handBackFamilies(env, ownerId, partitionId, { ...(stop ? { stop } : {}), ...(drainSeconds === undefined ? {} : { drainMs: drainSeconds * 1000 }) }));
 		}),
 	];
 }

@@ -163,13 +163,30 @@ A family's chats can be handed back to PostgreSQL, which then serves them as it 
 1. Set `PIM_FAMILY_CHATS=off` and deploy, so new chats are placed on PostgreSQL.
 2. As an admin, in a browser session, `GET /api/admin/families` lists who still has families. For each owner,
    `POST /api/admin/families/evacuate` with `{ "ownerId": "o_..." }` hands back at most 20 a request; repeat until
-   `remaining` is 0 and no result is `failed`.
+   `remaining` is 0.
 3. Only then roll back to a Worker without this routing.
 
-The object copies its conversations, entries and state to PostgreSQL in one transaction, compares what was written, and
-releases the partition's lease. A family that fails stays its object's, untouched, and asking again is safe. A run under
-way shows what it had written as an aborted answer and is asked again on PostgreSQL. The object keeps its sealed copy
-until the account is erased. A PostgreSQL chat is never moved into a family.
+Each result says what became of one family:
+
+- `handed_back` or `already`: PostgreSQL holds it.
+- `draining`: `running` tasks are still at work, so nothing of it was handed over. The family now holds new messages,
+  which the application keeps and delivers once PostgreSQL holds the chat; a stop and an approval still go through.
+  Ask again when the runs have ended. The hold lapses after `drainSeconds` (600 by default, at most 3600) without
+  another request, so an abandoned rollback heals itself. A run that stalls is ended by the watchdog as usual.
+- `failed`: it is still its object's, untouched. `effects_uncertain` means a task that has not ended made a tool call
+  whose outcome is not known: stop that chat, then ask again.
+
+Nothing that is running is handed over, so no model request is paid for twice. A call waiting on a person, a retry
+that is not due soon and input queued behind such a call go over as they are.
+
+**For a run that will not end,** add `"stop": true`. It ends the runs at work as the stop button does, except that
+messages queued behind them stay queued (they run with the chat's next message), and it never sends a tool call again.
+What became of a call that was out stays unknown (`needs_reconciliation` in `pim_runtime.external_operations`).
+
+The object copies its conversations, entries and state to PostgreSQL in one transaction, a page at a time, compares what
+was written, and releases the partition's lease. An object lost on the way is woken by its alarm and asks PostgreSQL
+which of the two holds the family, waiting for a commit still under way. It keeps its sealed copy until the account is
+erased. A PostgreSQL chat is never moved into a family.
 
 `test/family-workerd.test.ts` runs the class in Miniflare against a real PostgreSQL with stand-ins for the model, the
 external service and sandboxd: first calling the object directly, then as a deployment's database login with the real

@@ -96,12 +96,23 @@ export class StandInModel {
 	}
 }
 
-/** An external service: every request that reaches it is kept. A path ending `/ok` is answered; any other never is. */
+/** An external service: every request that reaches it is kept. A path ending `/ok` is answered, one ending `/held` once `release` is called, and any other never. */
 export class StandInService {
 	readonly requests: { method: string; key: string | null; body: string }[] = [];
+	/** Told of each request before anything answers it: where a test counts effects in a store that outlives whatever is under test. */
+	ledger: ((key: string | null, body: string) => Promise<unknown>) | undefined;
+	#held: (() => void)[] = [];
+
+	release(): void {
+		for (const answer of this.#held.splice(0)) answer();
+	}
 
 	async handle(request: { url: string; method: string; headers: { get(name: string): string | null }; text(): Promise<string> }): Promise<Response> {
-		this.requests.push({ method: request.method, key: request.headers.get("idempotency-key"), body: await request.text() });
+		const key = request.headers.get("idempotency-key");
+		const body = await request.text();
+		this.requests.push({ method: request.method, key, body });
+		await this.ledger?.(key, body);
+		if (new URL(request.url).pathname.endsWith("/held")) return new Promise<Response>((resolve) => this.#held.push(() => resolve(new Response("charged"))));
 		if (new URL(request.url).pathname.endsWith("/ok")) return new Response("charged");
 		// Never answers: the effect happened and its outcome is unknown to the caller, as when the caller dies.
 		return new Promise<Response>(() => {});
@@ -204,6 +215,14 @@ export class PostgresProxy {
 	runtimeCommitMs: number[] = [];
 	/** Holds everything sent to PostgreSQL back by this long, to stand for a network away from the database. */
 	delayMs = 0;
+	/**
+	 * What becomes of the COMMIT of the next transaction that hands a family over: `drop` never sends it, `swallow` sends it and loses the answer, `delay` keeps it, and the
+	 * connection to PostgreSQL with it even once the Worker has gone, until `release`.
+	 */
+	handover: "drop" | "swallow" | "delay" | undefined;
+	/** Set once such a COMMIT was met. */
+	met = false;
+	release: () => void = () => {};
 	/** While set, a prepared statement that names this table is sent on naming one that does not exist, so PostgreSQL refuses it. */
 	failOn: string | undefined;
 	#down = false;
@@ -243,6 +262,9 @@ export class PostgresProxy {
 		/** The transaction open on this connection, and the one whose COMMIT PostgreSQL has yet to answer. */
 		let open: { at: number; runtime: boolean } | undefined;
 		let committing: { at: number; runtime: boolean } | undefined;
+		/** Whether the open transaction hands a family over, and what was done with its COMMIT. */
+		let handing = false;
+		let cut: PostgresProxy["handover"];
 		const forward = (data: Buffer) => void (this.delayMs > 0 ? setTimeout(() => server.writable && server.write(data), this.delayMs) : server.write(data));
 		client.on("data", (chunk) => {
 			buffer = Buffer.concat([buffer, chunk]);
@@ -263,6 +285,16 @@ export class PostgresProxy {
 					const from = type === "Q" ? 5 : message.indexOf(0, 5) + 1;
 					const text = message.toString("utf8", from, message.indexOf(0, from));
 					if (/^\s*(insert|update|delete)\b/i.test(text) || /^\s*with\b[\s\S]*\)\s*(insert|update|delete)\b/i.test(text)) this.writes++;
+					if (text.includes("INSERT INTO pim_runtime.family_evacuations")) handing = true;
+					if (handing && this.handover && /^\s*commit\b/i.test(text)) {
+						cut = this.handover;
+						this.handover = undefined;
+						this.met = true;
+						handing = false;
+						if (cut === "delay") this.release = () => void server.write(Buffer.from(message));
+						if (cut !== "swallow") continue;
+					}
+					if (/^\s*(begin|rollback)\b/i.test(text)) handing = false;
 					if (/^\s*begin\b/i.test(text)) open = { at: performance.now(), runtime: false };
 					else if (open && /insert into pim_runtime\.commit_receipts/i.test(text)) open.runtime = true;
 					else if (/^\s*commit\b/i.test(text)) {
@@ -283,14 +315,17 @@ export class PostgresProxy {
 			// Nothing else is sent on a connection until its COMMIT is answered, so this is the answer.
 			if (committing?.runtime) this.runtimeCommitMs.push(performance.now() - committing.at);
 			committing = undefined;
-			client.write(chunk);
+			if (cut === "delay") return void server.end();
+			if (cut !== "swallow") client.write(chunk);
 		});
 		for (const socket of [client, server]) {
 			socket.on("error", () => {});
 			socket.on("close", () => {
 				client.destroy();
-				server.destroy();
 				this.#sockets.delete(socket);
+				// A COMMIT still to be sent keeps its connection to PostgreSQL, as one still on its way would.
+				if (cut === "delay" && socket === client) return;
+				server.destroy();
 			});
 		}
 	}

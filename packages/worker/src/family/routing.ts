@@ -29,14 +29,14 @@ export function forgetFamilies(env: WorkerEnv, ownerId: string): void {
 	for (const key of cache?.keys() ?? []) if (key.startsWith(`${ownerId}\0`)) cache!.delete(key);
 }
 
-/** The family that keeps a chat of this owner, deleted ones too; undefined for PostgreSQL's chats and for what is no chat of theirs. */
-export async function familyOfChat(env: WorkerEnv, ownerId: string, publicChatId: string): Promise<FamilyScope | undefined> {
+/** The family that keeps a chat of this owner, deleted ones too; undefined for PostgreSQL's chats and for what is no chat of theirs. With `fresh`, PostgreSQL is asked. */
+export async function familyOfChat(env: WorkerEnv, ownerId: string, publicChatId: string, options: { fresh?: boolean } = {}): Promise<FamilyScope | undefined> {
 	if (!env.FAMILY || !PublicChatId.safeParse(publicChatId).success) return undefined;
 	let cache = kept.get(env);
 	if (!cache) kept.set(env, (cache = new Map()));
 	const key = `${ownerId}\0${publicChatId}`;
 	const found = cache.get(key);
-	if (found !== undefined && found.until > Date.now()) return found.scope ?? undefined;
+	if (!options.fresh && found !== undefined && found.until > Date.now()) return found.scope ?? undefined;
 	const row = await runtimeOf(env).app.db.owner(ownerId, async (tx) =>
 		(
 			await tx.query<{ partition_id: string; holder_id: string | null }>(

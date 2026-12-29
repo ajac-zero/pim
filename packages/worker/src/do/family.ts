@@ -18,7 +18,7 @@ import { assessInspection, liveDueTimes } from "@pim/runtime/quiescence";
 import { abortWithin, DEFAULT_ABORT_GRACE_MS, DEFAULT_STALL_MS, RunWatch, settledWithin, stallNote } from "@pim/runtime/watchdog";
 import { type DurableSqliteStorage, partitionRow, rows } from "@pim/runtime/sqlite-db";
 import { readSourcePage, type SourceCommit, type SourcePage, type SourceProgress, type SourceTrim, trimSourceOutbox } from "@pim/runtime/sqlite-outbox";
-import { handBackPartition, type HandbackCounts } from "@pim/runtime/sqlite-handback";
+import { fenceHandback, handBackPartition, type HandbackCounts } from "@pim/runtime/sqlite-handback";
 import { reconcileSqliteCommit, SqlitePiStorage, sqliteMediaRefs } from "@pim/runtime/sqlite-storage";
 import { createAgentHost } from "@pim/server/agent-host";
 import { LiveAuthorizer } from "@pim/server/identity";
@@ -51,8 +51,14 @@ export type FamilyReply<T> = { readonly ok: true; readonly value: T } | { readon
 /** What became of a command. `accepted` is stored durably here and will be applied by the object's alarm, without its caller. */
 export type FamilyAdmission = { readonly commandId: string; readonly state: "done" | "accepted"; readonly duplicate: boolean };
 
-/** What became of handing a family back to PostgreSQL. `already` was handed back before, and nothing was copied now. */
-export type FamilyHandback = { readonly state: "handed_back"; readonly copied: HandbackCounts } | { readonly state: "already" };
+/**
+ * What became of handing a family back to PostgreSQL. `already` was handed back before, and nothing was copied now. `draining` means tasks are still running, so nothing was
+ * handed over: new work is held while they end, and the family is asked again.
+ */
+export type FamilyHandback = { readonly state: "handed_back"; readonly copied: HandbackCounts } | { readonly state: "already" } | { readonly state: "draining"; readonly running: number };
+
+/** `stop` ends the runs that are at work instead of waiting for them. `drainMs` is how long new work is held unless the family is asked again. */
+export type HandbackOptions = { readonly stop?: boolean; readonly drainMs?: number };
 
 /** A command for a family that PostgreSQL holds now. It is thrown, not answered, so the relay keeps it and hands it to PostgreSQL. */
 class HandedBack extends Error {
@@ -85,6 +91,10 @@ const PROGRESS = { partialIntervalMs: 250, outputIntervalMs: 250, persistWithinM
 const RECOVERY_MS = 10_000;
 /** The longest one alarm drives before it hands over to the next. */
 const DRIVE_MS = 20_000;
+/** How long a family that is draining holds new work unless asked again: long enough for a run to end, and a rollback that was abandoned heals itself. */
+const DRAIN_MS = 10 * 60_000;
+/** Commands that start a run or a chat, held while a family drains. The rest settle what is already under way. */
+const STARTS_WORK: ReadonlySet<string> = new Set(["user_message", "trigger_fire", "coding_wake", "compact", "compaction_handoff", "retry_from", "fork"]);
 /** A sleep at least this far away is left to an alarm; a nearer one is driven through. */
 const LONG_WAIT_MS = 15_000;
 const REVALIDATE_MS = 5_000;
@@ -249,6 +259,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		return this.#reply(async () => {
 			await this.#authorize(scope, caller, "api:read");
 			await this.#appChat(scope, publicChatId);
+			await this.#current();
 			return this.#page(publicChatId, page);
 		});
 	}
@@ -258,6 +269,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		return this.#reply(async () => {
 			this.#matches(scope);
 			await this.#appChat(scope, publicChatId);
+			await this.#current();
 			return this.#page(publicChatId, page);
 		});
 	}
@@ -290,6 +302,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	async #stored<T>(scope: FamilyScope, publicChatId: string, none: T, read: (conversationId: number) => T): Promise<T> {
 		this.#matches(scope);
+		await this.#current();
 		const conversationId = this.#store.scope() ? this.#store.conversationOf(publicChatId) : undefined;
 		return conversationId === undefined ? none : read(conversationId);
 	}
@@ -310,7 +323,8 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	async #livelog<T>(scope: FamilyScope, publicChatId: string, none: T, read: (topic: string) => Promise<T>): Promise<T> {
 		this.#matches(scope);
-		// A deleted chat says nothing more, not even what it said.
+		// A deleted chat says nothing more, not even what it said; nor does one PostgreSQL holds now.
+		if (this.#store.handback() && (await this.#serial(() => this.#handedBack()))) return none;
 		return this.#store.scope() && !this.#search.isDeleted(publicChatId) ? read(chatTopic(publicChatId)) : none;
 	}
 
@@ -326,32 +340,46 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	/**
 	 * Hand this family back to PostgreSQL, so that a Runner serves its chats and this object never writes them again: for rolling back to a Worker without conversation families.
-	 * Commands already stored are applied first. The Harness is then closed (a run under way is resumed by the Runner, as after a restart, and an effect already sent is not sent
-	 * again), and every record is copied, checked and handed over in one PostgreSQL transaction (`@pim/runtime/sqlite-handback`). Until that commits, the family is still this
+	 *
+	 * Nothing that is running is handed over, so no model request is paid for twice and no tool call is left to be judged by another process. Commands already stored are
+	 * applied; while tasks still run the answer is `draining`, new work is held for later (the relay keeps it for PostgreSQL), and the family is asked again. A call parked on
+	 * a person, a retry that is not due soon and input queued behind such a call are handed over as they are. With `stop`, the runs at work are ended as the stop button ends
+	 * them, except that what waits behind them stays queued. A task that has not ended and a tool call whose outcome is not known refuse the handover (`effects_uncertain`).
+	 *
+	 * Every record is then copied, checked and handed over in one PostgreSQL transaction (`@pim/runtime/sqlite-handback`). Until that commits, the family is still this
 	 * object's and nothing is lost; asked again after it did, it answers `already`. What the object stored is kept, sealed, until the account is erased.
 	 */
-	evacuate(scope: FamilyScope): Promise<FamilyReply<FamilyHandback>> {
+	evacuate(scope: FamilyScope, options: HandbackOptions = {}): Promise<FamilyReply<FamilyHandback>> {
 		return this.#reply(async () => {
 			this.#matches(scope);
 			return this.#serial(async (): Promise<FamilyHandback> => {
 				const db = this.#db();
-				if (await this.#heldByPostgres(db, scope)) {
+				// An attempt that was cut short is settled first.
+				if ((await this.#handedBack()) || (await this.#heldByPostgres(db, scope))) {
 					this.#store.setHandback("done");
+					this.ctx.waitUntil(wakeRunner(this.env, scope.ownerId).catch(report));
 					await this.ctx.storage.deleteAlarm();
 					return { state: "already" };
+				}
+				const running = await this.#quiesce(scope, db, options.stop === true);
+				if (running > 0) {
+					this.#store.drainUntil(Date.now() + (options.drainMs ?? DRAIN_MS));
+					await this.#wake();
+					return { state: "draining", running };
 				}
 				this.#store.setHandback("sealing");
 				try {
 					const copied = await this.#handBack(db, scope);
 					this.#store.setHandback("done");
+					this.#store.drainUntil(0);
 					this.#unsent.clear();
 					this.#sent.clear();
 					this.#dirty.clear();
 					this.#streamed.clear();
-					await this.ctx.storage.deleteAlarm();
 					for (const socket of this.ctx.getWebSockets()) socket.close(1012, "this chat moved");
 					this.#sockets.clear();
-					// The Runner claims what was under way. It answers once it has drained, which may take turns: never waited for.
+					// The Runner claims what is left to do. It answers once it has drained, which may take turns: never waited for. The alarm armed for this attempt stays,
+					// and wakes it again should this be lost.
 					this.ctx.waitUntil(wakeRunner(this.env, scope.ownerId).catch(report));
 					return { state: "handed_back", copied };
 				} catch (error) {
@@ -363,25 +391,69 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		});
 	}
 
-	async #handBack(db: RuntimeDb, scope: FamilyScope): Promise<HandbackCounts> {
-		const bound = this.#store.scope();
-		if (bound && (this.#held || this.#store.pendingCommands().length > 0 || this.#store.unpublished().length > 0 || this.#store.unconfirmed().length > 0)) {
-			await this.#applyPending();
-			if (this.#store.pendingCommands().length > 0) throw new ConflictError("Commands are still to be applied", "commands_pending");
-			if (this.#held) await this.#applySignals(this.#held);
-			await this.#publishDirectory({ scope: bound, db });
+	/** Bring the family to where none of it is running, as far as asking can; how many tasks still are. */
+	async #quiesce(scope: FamilyScope, db: RuntimeDb, stop: boolean): Promise<number> {
+		if (!this.#store.scope()) return 0;
+		await this.#applyPending();
+		if (this.#store.pendingCommands().length > 0) throw new ConflictError("Commands are still to be applied", "commands_pending");
+		if (!this.#held && this.#liveTasks().size === 0 && this.#store.unsettledSignals().length === 0 && this.#store.unpublished().length === 0 && this.#store.unconfirmed().length === 0) return 0;
+		const held = await this.#open();
+		await this.#applySignals(held);
+		await this.#publishDirectory(held);
+		held.harness.resume();
+		let { running = [] } = await this.#assess(held);
+		if (stop && running.length > 0) {
+			await this.#stopRunning(scope, held, running);
+			if (this.#held !== held) return running.length;
+			running = (await this.#assess(held)).running ?? [];
 		}
+		if (running.length > 0) return running.length;
+		const live = this.#liveTasks();
+		const unknown = live.size === 0 ? [] : (await new ExternalOperations(db).unsettled(scope.ownerId, scope.partitionId)).filter((operation) => operation.state !== "pending" && live.has(Number(operation.taskId)));
+		if (unknown.length > 0) throw new ConflictError(`It is not known whether ${unknown.length} tool call(s) reached the other service, and the task that made each has not ended: stop that chat, then ask again`, "effects_uncertain");
+		return 0;
+	}
+
+	#liveTasks(): Set<number> {
+		return new Set(entriesExist(this.#sql) ? rows<{ id: number }>(this.#sql, "SELECT id FROM pim_rt_tasks WHERE status <> 'terminal'").map((row) => row.id) : []);
+	}
+
+	/** The way on for a run that does not end by itself: end each run at work. What is queued behind it stays queued, unlike after a person's stop. */
+	async #stopRunning(scope: FamilyScope, held: Held, running: readonly number[]): Promise<void> {
+		const runs = new Set<TaskId>();
+		for (const { record } of (await held.harness.inspect(BACKGROUND_CONTEXT)).tasks) {
+			if (!running.includes(record.id)) continue;
+			const live = await held.harness.snapshot(LiveDoc, record.conversationId as ConversationId, BACKGROUND_CONTEXT);
+			runs.add((live?.run?.taskId ?? record.id) as TaskId);
+			const chat = this.#store.chatOf(record.conversationId);
+			if (chat) await this.#withdraw(scope, chat);
+		}
+		const stopped = Promise.all(
+			[...runs].map(async (task) => {
+				await held.harness.abortTask(task, BACKGROUND_CONTEXT);
+				await held.harness.waitForTask(task, BACKGROUND_CONTEXT);
+			}),
+		);
+		if (await settledWithin(stopped.catch(report), this.#graceMs)) return;
+		// As for a stop that does not take (`#stopRun`): the abort mark is durable, so the Harness is given up with the run in it and the next open ends it.
+		if (this.#held === held) await this.#release(this.#detach()!, false);
+	}
+
+	async #handBack(db: RuntimeDb, scope: FamilyScope): Promise<HandbackCounts> {
 		await this.#close();
 		// Nothing still telling the sidebar or a socket writes after the projections are reset. Announcing may report in turn.
 		await this.#announcing;
 		await this.#reporting;
+		// Armed before the transaction: an object that dies in it, or after it committed, is woken to see which.
+		await this.ctx.storage.setAlarm(Date.now() + RECOVERY_MS);
+		const fence = Number((await db.read<{ epoch: string }>(scope.ownerId, "SELECT epoch FROM pim_runtime.partitions WHERE owner_id = $1 AND partition_id = $2", [scope.ownerId, scope.partitionId])).rows[0]!.epoch);
 		return db.transaction(scope.ownerId, async (client) => {
 			// What the family told of its chats is numbered apart from their commits: the projector starts over and builds them from PostgreSQL's records.
 			for (const table of ["projection_watermarks", "projection_applied", "chat_transcript_projection", "chat_fork_links"]) await client.query(`DELETE FROM pim_projection.${table} WHERE partition_id = $1`, [scope.partitionId]);
 			await client.query("DELETE FROM pim_projection.live_stream_heads WHERE partition_id = $1 AND topic LIKE 'chat:%'", [scope.partitionId]);
 			await client.query("UPDATE pim_projection.sidebar_session_projection SET commit_seq = 0 WHERE partition_id = $1", [scope.partitionId]);
 			await client.query("INSERT INTO pim_runtime.family_evacuations (owner_id, partition_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", [scope.ownerId, scope.partitionId]);
-			return handBackPartition(client, entriesExist(this.#sql) ? this.#sql : undefined, { ownerId: scope.ownerId, partitionId: scope.partitionId, settledSignals: this.#store.settledSignals(), notes: this.#store.notes() });
+			return handBackPartition(client, entriesExist(this.#sql) ? this.#sql : undefined, { ownerId: scope.ownerId, partitionId: scope.partitionId, fence, settledSignals: this.#store.settledSignals(), notes: this.#store.notes() });
 		});
 	}
 
@@ -392,10 +464,20 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 		return row.holder_id !== FAMILY_HOLDER;
 	}
 
-	/** Finish or undo a hand-over that was cut short, by what PostgreSQL holds. */
+	/**
+	 * Finish or undo a hand-over that was cut short, by what PostgreSQL holds. Not by a read: a COMMIT PostgreSQL has yet to finish is waited for, and an attempt that has not
+	 * committed by then never will, so the object and a Runner can never both come to write the family (`fenceHandback`).
+	 */
 	async #settleHandback(db: RuntimeDb, scope: FamilyScope): Promise<void> {
-		this.#store.setHandback((await this.#heldByPostgres(db, scope)) ? "done" : undefined);
-		if (this.#store.handback() === undefined && this.#store.scope()) await this.#wake();
+		const ours = await db.transaction(scope.ownerId, (client) => fenceHandback(client, scope.ownerId, scope.partitionId));
+		this.#store.setHandback(ours ? undefined : "done");
+		if (!ours) this.ctx.waitUntil(wakeRunner(this.env, scope.ownerId).catch(report));
+		else if (this.#store.scope()) await this.#wake();
+	}
+
+	/** A read of a family PostgreSQL holds now would answer from the sealed copy, which no longer changes: it is refused, and asked again goes to PostgreSQL. */
+	async #current(): Promise<void> {
+		if (this.#store.handback() && (await this.#serial(() => this.#handedBack()))) throw new ConflictError("This chat moved; load it again", "chat_moved");
 	}
 
 	/** True when the family is PostgreSQL's now. Call it only inside `#serial`, where no hand-over is under way: one left unsettled is settled first. */
@@ -616,6 +698,7 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 			const duplicate = stored !== undefined;
 			if (stored && stored.fingerprint !== fingerprint) throw new ConflictError("That commandId was already used for a different command", "command_id_reused");
 			if (!stored) {
+				if (command.type === "command" && STARTS_WORK.has(command.kind) && this.#store.drainingUntil() > Date.now()) throw new ConflictError("This chat is being moved; ask again shortly", "family_draining");
 				await count?.();
 				// Armed before the command is stored, so nothing stored is left without a wake.
 				await this.#wake();
@@ -986,7 +1069,10 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	async alarm(): Promise<void> {
 		if (!this.#store.scope()) return;
-		if (this.#store.handback() && (await this.#serial(() => this.#handedBack()))) return void (await this.ctx.storage.deleteAlarm());
+		if (this.#store.handback() && (await this.#serial(() => this.#handedBack()))) {
+			this.ctx.waitUntil(wakeRunner(this.env, this.#store.scope()!.ownerId).catch(report));
+			return void (await this.ctx.storage.deleteAlarm());
+		}
 		// One page of what was acknowledged: local, so it needs neither PostgreSQL nor the Harness.
 		this.#trim();
 		if (this.#unsent.size > 0) this.#announce();
@@ -1058,7 +1144,9 @@ export class ConversationFamilyDO extends DurableObject<WorkerEnv> {
 
 	/** `at` is when execution next needs the object, or null when it does not. */
 	#sleepUntil(at: number | null): Promise<void> {
-		if (this.#store.handback() === "done") return this.ctx.storage.deleteAlarm();
+		const handback = this.#store.handback();
+		// While a hand-over is under way the alarm armed for it is left alone.
+		if (handback) return handback === "done" ? this.ctx.storage.deleteAlarm() : Promise.resolve();
 		const search = this.#search.deadline();
 		// What the sidebar or a socket has not been told is tried again.
 		const owed = this.#unsent.size > 0 || this.#store.stale().length > 0 ? Date.now() + Math.min(RETELL_MAX_MS, RETELL_MS * 2 ** this.#untold) : null;

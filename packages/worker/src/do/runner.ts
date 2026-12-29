@@ -300,7 +300,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			handed += moved;
 			if (moved === 0) break;
 		}
-		return { handed, pending: undelivered || this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0, deferred: this.#relay.deferred > 0 };
+		return { handed, pending: undelivered || this.#relay.deferred > 0 || this.#relay.waiting > 0 || this.#relay.pendingConfirmations > 0, deferred: this.#relay.deferred > 0 };
 	}
 
 	/**

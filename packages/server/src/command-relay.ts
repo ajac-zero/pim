@@ -19,6 +19,11 @@ import { WakeWait, type WakeBus } from "./wake-bus.ts";
 /** A chat's command for a partition whose host is not the PostgreSQL Runner. */
 export type ElsewhereCommand = { commandId: string; ownerId: string; partitionId: string; publicChatId: string; piRequestId: string; kind: string; payload: Record<string, unknown> };
 
+/** Thrown by `elsewhere` for a command its host takes later: it stays queued, which is no failure, and a stop admitted after it may pass it. */
+export class CommandHeld extends Error {
+	override readonly name = "CommandHeld";
+}
+
 type Claimed = { owner_id: string; command_id: string; kind: string; public_chat_id: string; pi_request_id: string; payload: Record<string, unknown>; accepted_at: Date; partition_id: string; provisional_conversation_id: string };
 
 export type RelayDeps = {
@@ -54,6 +59,8 @@ export class CommandRelay {
 	#running = false;
 	/** Claimed but not handed over last pass (its conversation is not routed yet): the relay looks again shortly. */
 	#deferred = 0;
+	/** Commands left queued on the last pass because their host asked for them later. */
+	#waiting = 0;
 	#wait: WakeWait | undefined;
 	#sleepTimer: ReturnType<typeof setTimeout> | undefined;
 	#sleepResolve: (() => void) | undefined;
@@ -65,6 +72,11 @@ export class CommandRelay {
 	/** Claimed commands deferred on the last pass (e.g., waiting for create_conversation to route the chat). */
 	get deferred(): number {
 		return this.#deferred;
+	}
+
+	/** Commands left queued because their host takes them later (`CommandHeld`): the relay has to look again. */
+	get waiting(): number {
+		return this.#waiting;
 	}
 
 	/** Commands handed to the runtime and not yet confirmed committed back to the application ledger. */
@@ -80,9 +92,12 @@ export class CommandRelay {
 			? await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3)", [this.#deps.holder, this.#deps.batch ?? 20, this.#deps.leaseMs ?? 15_000])
 			: await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3, $4)", [this.#deps.holder, this.#deps.batch ?? 20, this.#deps.leaseMs ?? 15_000, this.#deps.ownerId]);
 		this.#deferred = 0;
+		this.#waiting = 0;
 		let handed = 0;
 		/** Families elsewhere with a command not delivered this pass: what was admitted after it waits its turn. */
 		const held = new Set<string>();
+		/** Those of them that asked for the command later: a stop does not wait behind it. */
+		const paused = new Set<string>();
 		for (const row of rows) {
 			// Defence in depth: a scoped relay hands over none of another owner's commands, whatever the claim returned.
 			if (this.#deps.ownerId !== undefined && row.owner_id !== this.#deps.ownerId) {
@@ -90,22 +105,27 @@ export class CommandRelay {
 				continue;
 			}
 			try {
-				if (held.has(row.partition_id)) {
+				if (held.has(row.partition_id) && !(paused.has(row.partition_id) && row.kind === "abort")) {
 					await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]);
 					this.#deferred++;
-				} else if (await this.#hand(row, held)) handed++;
+				} else if (await this.#hand(row, held, paused.has(row.partition_id))) handed++;
 				else this.#deferred++;
 			} catch (error) {
-				this.#deps.onError?.(error);
-				// A failed hand is released for a retry: look again shortly rather than sleeping on it.
-				this.#deferred++;
+				if (error instanceof CommandHeld) {
+					paused.add(row.partition_id);
+					this.#waiting++;
+				} else {
+					this.#deps.onError?.(error);
+					// A failed hand is released for a retry: look again shortly rather than sleeping on it.
+					this.#deferred++;
+				}
 				await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]).catch(() => undefined);
 			}
 		}
 		return handed;
 	}
 
-	async #hand(row: Claimed, held: Set<string>): Promise<boolean> {
+	async #hand(row: Claimed, held: Set<string>, paused: boolean): Promise<boolean> {
 		const owner = OwnerId.parse(row.owner_id);
 		const partition = PartitionId.parse(row.partition_id);
 		const chat = PublicChatId.parse(row.public_chat_id);
@@ -117,7 +137,8 @@ export class CommandRelay {
 			// Held until this one is delivered, whether it throws or cannot be handed.
 			held.add(row.partition_id);
 			const delivered = await this.#handElsewhere(row);
-			if (delivered) held.delete(row.partition_id);
+			// A stop that passed a paused command leaves what waits behind it waiting.
+			if (delivered && !paused) held.delete(row.partition_id);
 			return delivered;
 		}
 		// A fork is made in its family from its parent's conversation, so that is where its command goes; any other command goes to its own chat.
@@ -206,7 +227,7 @@ export class CommandRelay {
 				await this.#sleep(0);
 				continue;
 			}
-			if (this.#handed.size > 0 || this.#deferred > 0) {
+			if (this.#handed.size > 0 || this.#deferred > 0 || this.#waiting > 0) {
 				await this.#sleep(pollMs);
 				continue;
 			}

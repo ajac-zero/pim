@@ -201,7 +201,7 @@ fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), compa
             PageKind::Agents => agents::agents(s, t, k, viewport.0, layer),
             PageKind::Mcp => mcp::mcp(s, t, viewport.0, compact),
             PageKind::Files => pages::files(s, t),
-            PageKind::Apps => apps::apps(s, t),
+            PageKind::Apps => apps::apps(s, t, compact),
             PageKind::Coding => coding::coding(s, t, k, layer),
             PageKind::Outpost => pages::outposts(s, t),
             PageKind::Approvals => lists::approvals(s, t),

@@ -325,7 +325,7 @@ fn subthread_row(s: &Pim, c: &CodingThread, touch: bool, t: &Tokens) -> El {
         .continuous_corners()
         .center_y()
         .role("button")
-        .label(title.clone())
+        .label(format!("{title}, {harness}"))
         .help(format!("{harness}: {title}"))
         .checked(active)
         .focusable(true)

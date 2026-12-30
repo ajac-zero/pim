@@ -8,7 +8,9 @@ use crate::state::Pim;
 use crate::theme::Tokens;
 use crate::widgets::*;
 
-pub fn apps(s: &Pim, t: &Tokens) -> El {
+/// The apps as cards, two to a row, or one in the compact layout.
+pub fn apps(s: &Pim, t: &Tokens, compact: bool) -> El {
+    let per_row = if compact { 1 } else { 2 };
     let header = row()
         .w_full()
         .h(56.0)
@@ -51,8 +53,8 @@ pub fn apps(s: &Pim, t: &Tokens) -> El {
             let mut grid = col().w_full().gap(16.0);
             for row_i in 0..2 {
                 let mut r = row().w_full().gap(16.0);
-                for col_i in 0..2 {
-                    let idx = row_i * 2 + col_i;
+                for col_i in 0..per_row {
+                    let idx = row_i * per_row + col_i;
                     r = r.child(col().grow(1.0).min_w(0.0).child(skeleton_app_card(idx, t)));
                 }
                 grid = grid.child(r);
@@ -67,17 +69,17 @@ pub fn apps(s: &Pim, t: &Tokens) -> El {
             .gap(10.0)
             .child(icon_el(LucideIcon::Sparkles, 28.0, t.muted_foreground))
             .child(text("No OpenUI apps yet".to_string()).font(font(15.0, 600.0)).color(t.foreground))
-            .child(meta("Ask any agent to build an interactive .openui app in /workspace/apps/", t.muted_foreground))
+            .child(meta("Ask any agent to build an interactive .openui app in /workspace/apps/", t.muted_foreground).wrap())
     } else {
         let mut grid = col().w_full().gap(16.0);
-        for pair in entries.chunks(2) {
+        for pair in entries.chunks(per_row) {
             let mut r = row().w_full().gap(16.0);
             for entry in pair {
                 let path = entry.path.clone();
                 let meta = s.apps_meta.get(&path).cloned().unwrap_or_default();
                 r = r.child(col().grow(1.0).min_w(0.0).child(app_card(s, &path, &entry.name, &meta, t)));
             }
-            if pair.len() == 1 {
+            if pair.len() < per_row {
                 r = r.child(col().grow(1.0).min_w(0.0));
             }
             grid = grid.child(r);
@@ -149,11 +151,11 @@ fn app_card(s: &Pim, path: &str, filename: &str, app_meta: &OpenUiMeta, t: &Toke
                 .w_full()
                 .gap(8.0)
                 .role("button")
-                .label(format!("Open {title}"))
+                .label(format!("Open {title}, {subtitle}"))
                 .on_press(move |s: &mut Pim| s.open_standalone_app(&open_p))
                 .child(banner)
                 .child(text(title.clone()).font(font(15.0, 600.0)).color(t.foreground).wrap())
-                .child(text(subtitle).font(t.meta_font(400.0)).color(t.muted_foreground).wrap()),
+                .child(text(subtitle.clone()).font(t.meta_font(400.0)).color(t.muted_foreground).wrap()),
         )
         .child(
             row()

@@ -24,6 +24,9 @@ export class CommandHeld extends Error {
 	override readonly name = "CommandHeld";
 }
 
+/** Claims one pass may make: a bound on a queue that keeps growing under it. */
+const MAX_PAGES = 50;
+
 type Claimed = { owner_id: string; command_id: string; kind: string; public_chat_id: string; pi_request_id: string; payload: Record<string, unknown>; accepted_at: Date; partition_id: string; provisional_conversation_id: string };
 
 export type RelayDeps = {
@@ -87,10 +90,6 @@ export class CommandRelay {
 	/** One pass: confirm what pi has taken, then claim and hand over what is queued. Returns how many commands it handed over. */
 	async tick(): Promise<number> {
 		await this.#confirm();
-		// A scoped relay claims through the four-argument overload (migration 0731), which never picks another owner's rows; an unscoped one keeps the original three-argument claim.
-		const { rows } = this.#deps.ownerId === undefined
-			? await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3)", [this.#deps.holder, this.#deps.batch ?? 20, this.#deps.leaseMs ?? 15_000])
-			: await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3, $4)", [this.#deps.holder, this.#deps.batch ?? 20, this.#deps.leaseMs ?? 15_000, this.#deps.ownerId]);
 		this.#deferred = 0;
 		this.#waiting = 0;
 		let handed = 0;
@@ -98,29 +97,46 @@ export class CommandRelay {
 		const held = new Set<string>();
 		/** Those of them that asked for the command later: a stop does not wait behind it. */
 		const paused = new Set<string>();
-		for (const row of rows) {
-			// Defence in depth: a scoped relay hands over none of another owner's commands, whatever the claim returned.
-			if (this.#deps.ownerId !== undefined && row.owner_id !== this.#deps.ownerId) {
-				await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]).catch(() => undefined);
-				continue;
-			}
-			try {
-				if (held.has(row.partition_id) && !(paused.has(row.partition_id) && row.kind === "abort")) {
-					await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]);
-					this.#deferred++;
-				} else if (await this.#hand(row, held, paused.has(row.partition_id))) handed++;
-				else this.#deferred++;
-			} catch (error) {
-				if (error instanceof CommandHeld) {
-					paused.add(row.partition_id);
-					this.#waiting++;
-				} else {
-					this.#deps.onError?.(error);
-					// A failed hand is released for a retry: look again shortly rather than sleeping on it.
-					this.#deferred++;
+		/** Commands left for a later pass. Released only once the queue has been looked at, so that a claim never finds them again and what was admitted after them is reached. */
+		const left: Claimed[] = [];
+		const batch = this.#deps.batch ?? 20;
+		try {
+			for (let page = 0; page < MAX_PAGES; page++) {
+				// A scoped relay claims through the four-argument overload (migration 0731), which never picks another owner's rows; an unscoped one keeps the original three-argument claim.
+				const { rows } = this.#deps.ownerId === undefined
+					? await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3)", [this.#deps.holder, batch, this.#deps.leaseMs ?? 15_000])
+					: await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3, $4)", [this.#deps.holder, batch, this.#deps.leaseMs ?? 15_000, this.#deps.ownerId]);
+				for (const row of rows) {
+					// Defence in depth: a scoped relay hands over none of another owner's commands, whatever the claim returned.
+					if (this.#deps.ownerId !== undefined && row.owner_id !== this.#deps.ownerId) {
+						left.push(row);
+						continue;
+					}
+					try {
+						if (held.has(row.partition_id) && !(paused.has(row.partition_id) && row.kind === "abort")) {
+							left.push(row);
+							this.#deferred++;
+						} else if (await this.#hand(row, held, paused.has(row.partition_id))) handed++;
+						else {
+							left.push(row);
+							this.#deferred++;
+						}
+					} catch (error) {
+						left.push(row);
+						if (error instanceof CommandHeld) {
+							paused.add(row.partition_id);
+							this.#waiting++;
+						} else {
+							this.#deps.onError?.(error);
+							// A failed hand is released for a retry: look again shortly rather than sleeping on it.
+							this.#deferred++;
+						}
+					}
 				}
-				await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]).catch(() => undefined);
+				if (rows.length < batch) break;
 			}
+		} finally {
+			for (const row of left) await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]).catch(() => undefined);
 		}
 		return handed;
 	}
@@ -146,7 +162,6 @@ export class CommandRelay {
 		if (!route) {
 			// The conversation does not exist yet: ask for it, and look again at the next pass.
 			if (row.kind !== "fork") await inbox.enqueueCreateConversation(owner, partition, { commandId: `create:${chat}`, publicChatId: chat, firstInput: null });
-			await pool.query("SELECT pim_app.relay_release($1, $2)", [owner, row.command_id]);
 			// The runtime was given a conversation to make: it should claim the partition now, not at its next poll.
 			this.#deps.wakeBus?.wake("runtime");
 			return false;
@@ -174,10 +189,7 @@ export class CommandRelay {
 	/** The other host stores the command before it answers, so the ledger is told at once. */
 	async #handElsewhere(row: Claimed): Promise<boolean> {
 		const { pool, elsewhere } = this.#deps;
-		if (!elsewhere) {
-			await pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]);
-			return false;
-		}
+		if (!elsewhere) return false;
 		const { _fingerprint: _f, _result: _r, ...payload } = row.payload;
 		await elsewhere({ commandId: row.command_id, ownerId: row.owner_id, partitionId: row.partition_id, publicChatId: row.public_chat_id, piRequestId: row.pi_request_id, kind: row.kind, payload });
 		await pool.query("SELECT pim_app.relay_committed($1, $2)", [row.owner_id, row.command_id]);

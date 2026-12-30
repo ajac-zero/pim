@@ -109,6 +109,9 @@ export type RunnerOptions = {
 
 const keyOf = (ownerId: string, partitionId: string): string => `${ownerId}\u0000${partitionId}`;
 
+/** How long a partition that failed to open waits for its next claim. */
+const OPEN_RETRY_MS = 5_000;
+
 /**
  * One partition loaded in this process: its fenced storage, its Harness, and the host work around them (the durable
  * inbox, the signals, and the decision whether the partition still needs a process).
@@ -637,8 +640,9 @@ export class Runner {
 			await resident.open();
 		} catch (error) {
 			this.forget(resident);
-			// The lease goes back with its work intact; the next claim retries.
-			await this.steward.handOff(lease, "open failed").catch(() => {});
+			// The lease goes back with its work intact, to be claimed again a little later: taken back at once, a partition that
+			// cannot open would be claimed and fail for as long as the round ran, and the round would never end.
+			await this.steward.handOff(lease, "open failed", { retryInMs: OPEN_RETRY_MS }).catch(() => {});
 			throw error;
 		}
 		lease.startHeartbeat();
@@ -740,7 +744,8 @@ export class Runner {
 
 	async #tick(): Promise<void> {
 		try {
-			while (this.#running && !this.steward.draining && this.#resident.size < this.maxResident) {
+			// A round claims no more than it could hold, however many of them fail to open, so residents are always pumped.
+			for (let claims = 0; claims < this.maxResident && this.#running && !this.steward.draining && this.#resident.size < this.maxResident; claims++) {
 				const lease = await this.steward.claimNext(this.ownerId === undefined ? {} : { ownerId: this.ownerId });
 				if (lease === undefined) break;
 				this.#claimed = true;

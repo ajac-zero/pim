@@ -91,6 +91,37 @@ describe("per-owner claiming", () => {
 	});
 });
 
+describe("a partition that cannot open", () => {
+	it("ends the round, holds up no other partition, and is opened again a little later", { timeout: 60_000 }, async () => {
+		const ownerId = uniqueOwner();
+		const rig = createRig(database.db, ownerId);
+		const directory = new PartitionDirectory(database.db);
+		const home = await directory.createPartition(ownerId, { kind: "home" });
+		const other = await directory.createPartition(ownerId, { kind: "family" });
+		let broken = true;
+		let attempts = 0;
+		const runner = rig.runner({
+			harnessOptions: ({ partitionId }) => {
+				if (partitionId === home && broken) {
+					attempts++;
+					throw new Error("cannot open this one");
+				}
+				return rig.harnessOptions();
+			},
+		});
+		// The broken one has waited longest, so it is claimed first.
+		await hello(runner, ownerId, home, "to-the-broken");
+		await runner.inbox.enqueueCreateConversation(ownerId, other, { commandId: "create-other" });
+		await runner.start();
+		await waitFor("the other partition to be served", async () => (await database.db.read(ownerId, "SELECT 1 FROM pim_runtime.command_inbox WHERE owner_id = $1 AND partition_id = $2 AND done_at IS NOT NULL", [ownerId, other])).rowCount || undefined);
+		expect(attempts).toBeLessThanOrEqual(2);
+		rig.faux.setResponses([fauxAssistantMessage("opened at last")]);
+		broken = false;
+		await waitFor("the broken partition to be opened again", async () => (await readTranscript(database.db, ownerId, home, 1)).some((e) => textOf(e) === "opened at last") || undefined, 20_000);
+		await runner.stop();
+	});
+});
+
 describe("drain", () => {
 	it("stops claiming, releases quiet partitions, and hands a still-busy one to the next Runner with its wake intent", async () => {
 		const ownerId = uniqueOwner();

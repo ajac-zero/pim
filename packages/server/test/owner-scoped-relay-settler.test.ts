@@ -107,6 +107,8 @@ describe("owner-scoped relay and task settler", () => {
 			directory: new PartitionDirectory(stack.runtime),
 			holder: `worker-runner:${owner}`,
 			ownerId: owner,
+			// One claim at a time, fewer than wait for the family that is down: what was admitted after them is still reached.
+			batch: 1,
 			elsewhere: async (command) => {
 				if (!reachable && command.partitionId === down) throw new Error("unreachable");
 				delivered.push(command.commandId);

@@ -2,17 +2,22 @@
 // provider would be), rewritten when the chat moves on, forgotten when nothing in it is worth keeping, and never written twice. A chat too short to say anything is only marked.
 // The same loop summarizes a scope's memories into its tree, which the prompt shows older memories by, and builds again what a forgotten memory was in.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import pg from "pg";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { fauxProvider } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
 import type { Process } from "../src/main.ts";
-import { chatText, napMemoryId } from "../src/memory-nap.ts";
+import { chatText, napMemoryId, napPass, type NapOptions } from "../src/memory-nap.ts";
+import { openTestPartition } from "../../runtime/test/support/partition.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, repliesIn } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, repliesIn, type Stack } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 
@@ -169,4 +174,183 @@ real("the memory nap", () => {
 		expect(again[0]).toContain("fact 04");
 		expect(again[0]).not.toContain("fact 05");
 	}, 180_000);
+});
+
+// The nap's revision watermark against real PostgreSQL, driven directly (no gate, runner or model provider): a chat's
+// `updated_at` carries microseconds a JavaScript `Date` cannot hold, so the revision the nap saw must come back from
+// the candidate read and go into `chat_naps.napped_at` at full precision, or the chat is due again forever.
+describe("the memory nap's revision watermark", () => {
+	let stack: Stack;
+	let app: App;
+	let runtimePool: pg.Pool;
+	let seq = 0;
+	let nextEntry = 10_000;
+
+	const stamp = (column: string) => `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+	// One owner and one normal chat per case, at an exact microsecond revision in the past (due at idle 0). With no
+	// transcript the nap reads nothing and keeps nothing; with one it reads the person's long message below.
+	const seedChat = async (updatedAt: string, transcript = true) => {
+		seq++;
+		const ownerId = `o_napwm_${seq}`;
+		const chatId = randomUUID();
+		const partitionId = randomUUID();
+		const conversationId = seq + 1;
+		await stack.admin.query("INSERT INTO pim_app.accounts (owner_id, username, status) VALUES ($1, $2, 'active')", [ownerId, `nap-wm-${seq}`]);
+		await stack.admin.query("INSERT INTO pim_app.partitions (owner_id, partition_id) VALUES ($1, $2)", [ownerId, partitionId]);
+		await stack.admin.query(
+			"INSERT INTO pim_app.conversations (public_chat_id, owner_id, partition_id, conversation_id, title, kind, updated_at) VALUES ($1, $2, $3, $4, 'Watermark chat', 'normal', $5::timestamptz)",
+			[chatId, ownerId, partitionId, conversationId, updatedAt],
+		);
+		if (transcript) {
+			const part = await openTestPartition(stack.runtime, { ownerId, partitionId, kind: "family" });
+			try {
+				part.storage.reservePublicChatId(chatId);
+				const entryId = nextEntry++;
+				await commitWrites(
+					part.storage,
+					[
+						{ type: "conversation", value: { id: conversationId } },
+						{
+							type: "entry",
+							value: {
+								id: entryId,
+								conversationId,
+								kind: "message",
+								head: entryId,
+								model: [{ role: "user", content: "I prefer oat milk in my coffee, I am training for a 10k in May, I am allergic to peanuts, and I am learning to bake sourdough on Sundays.", timestamp: 1_730_000_000_000 }],
+							},
+						},
+					] as never,
+					BACKGROUND_CONTEXT,
+				);
+			} finally {
+				await part.lease.stopHeartbeat();
+				await part.storage.close(BACKGROUND_CONTEXT);
+			}
+		}
+		return { ownerId, chatId, partitionId, conversationId };
+	};
+	const nap = (complete: NapOptions["complete"]) => napPass({ pool: runtimePool, db: stack.runtime, app, complete, env: { PIM_MEMORY_NAP_IDLE_SECONDS: "0" } }, new Map());
+	const stub = (answer: string | (() => Promise<string>)) => {
+		const calls = { n: 0, task: undefined as string | undefined };
+		const complete: NapOptions["complete"] = async (_ownerId, _system, _prompt, _maxTokens, task) => {
+			calls.n++;
+			calls.task = task;
+			return typeof answer === "function" ? answer() : answer;
+		};
+		return { calls, complete };
+	};
+	const nappedAt = async (chatId: string) => (await stack.admin.query(`SELECT ${stamp("napped_at")} AS s, memory_id FROM pim_app.chat_naps WHERE public_chat_id = $1`, [chatId])).rows[0];
+	const eligible = async (chatId: string) => (await stack.admin.query("SELECT public_chat_id::text AS id FROM pim_app.nap_candidates(0, 100)")).rows.some((r) => r.id === chatId);
+	const napMemory = async (chatId: string) =>
+		(await stack.admin.query(`SELECT scope, title, body, deleted_at IS NOT NULL AS forgotten, ${stamp("updated_at")} AS updated FROM pim_app.memories WHERE id = $1`, [napMemoryId(chatId)])).rows[0];
+	const summariesOf = async (ownerId: string) => (await stack.admin.query("SELECT size, text FROM pim_app.memory_summaries WHERE owner_id = $1 ORDER BY size", [ownerId])).rows;
+	const keep = "Alpha title\nAlpha body about oat milk and running.";
+
+	beforeAll(async () => {
+		stack = await createStack();
+		app = new App(connectApp(stack.url("gate"), 4), new MemoryObjectStore());
+		runtimePool = new pg.Pool({ connectionString: stack.url("runtime"), max: 4 }).on("error", () => {});
+	});
+	afterAll(async () => {
+		await runtimePool?.end().catch(() => undefined);
+		await app?.db.end();
+		await stack?.drop();
+	});
+
+	it("keeps the exact microsecond revision the nap saw, so an unchanged chat is napped once and never due again", async () => {
+		const { chatId } = await seedChat("2026-01-02T03:04:05.123456Z");
+		const { calls, complete } = stub(keep);
+		expect(await eligible(chatId)).toBe(true);
+		expect(await nap(complete)).toBe(1);
+		expect(calls).toMatchObject({ n: 1, task: "memoryNap" });
+		expect((await nappedAt(chatId)).s).toBe("2026-01-02T03:04:05.123456Z");
+		expect((await nappedAt(chatId)).memory_id).toBe(napMemoryId(chatId));
+		expect(await napMemory(chatId)).toMatchObject({ scope: "everyone", title: "Alpha title", body: "Alpha body about oat milk and running.", forgotten: false });
+		for (let i = 0; i < 3; i++) expect(await nap(complete)).toBe(0);
+		expect(calls.n).toBe(1);
+		expect((await nappedAt(chatId)).s).toBe("2026-01-02T03:04:05.123456Z");
+		expect(await eligible(chatId)).toBe(false);
+	});
+
+	it("leaves a chat that changed while the nap's model worked due again, marked at the revision the nap saw (not now)", async () => {
+		const { chatId } = await seedChat("2026-01-03T00:00:00.111111Z");
+		let moved = false;
+		const { calls, complete } = stub(async () => {
+			if (!moved) {
+				moved = true;
+				await stack.admin.query("UPDATE pim_app.conversations SET updated_at = '2026-01-03T00:00:00.222222Z'::timestamptz WHERE public_chat_id = $1", [chatId]);
+			}
+			return keep;
+		});
+		await nap(complete);
+		expect((await nappedAt(chatId)).s).toBe("2026-01-03T00:00:00.111111Z");
+		expect(await eligible(chatId)).toBe(true);
+		await nap(complete);
+		expect(calls.n).toBe(2);
+		expect((await nappedAt(chatId)).s).toBe("2026-01-03T00:00:00.222222Z");
+		expect(await eligible(chatId)).toBe(false);
+	});
+
+	it("converges a marker an older nap truncated to milliseconds on the next successful nap", async () => {
+		const { ownerId, chatId } = await seedChat("2026-01-04T05:06:07.333333Z");
+		await stack.admin.query("INSERT INTO pim_app.memories (id, owner_id, scope, title, body) VALUES ($1, $2, 'everyone', 'Old title', 'Old body')", [napMemoryId(chatId), ownerId]);
+		await stack.admin.query("INSERT INTO pim_app.chat_naps (owner_id, public_chat_id, napped_at, memory_id) VALUES ($1, $2, '2026-01-04T05:06:07.333Z'::timestamptz, $3)", [ownerId, chatId, napMemoryId(chatId)]);
+		const { calls, complete } = stub("Recovered title\nRecovered body.");
+		expect(await eligible(chatId)).toBe(true);
+		await nap(complete);
+		expect((await nappedAt(chatId)).s).toBe("2026-01-04T05:06:07.333333Z");
+		expect(await napMemory(chatId)).toMatchObject({ title: "Recovered title", body: "Recovered body.", forgotten: false });
+		expect(await eligible(chatId)).toBe(false);
+		await nap(complete);
+		expect(calls.n).toBe(1);
+	});
+
+	it("does not rewrite an unchanged memory or drop its tree summaries, rewrites a changed body in place, and drops them for a changed title", async () => {
+		const { ownerId, chatId } = await seedChat("2026-01-05T00:00:00.123456Z");
+		await stack.admin.query("INSERT INTO pim_app.memories (id, owner_id, scope, title, body) VALUES ($1, $2, 'everyone', 'Alpha title', 'Alpha body about oat milk and running.')", [napMemoryId(chatId), ownerId]);
+		const pos = Number((await stack.admin.query("SELECT pos FROM pim_app.memories WHERE id = $1", [napMemoryId(chatId)])).rows[0].pos);
+		expect(pos).toBe(0);
+		await stack.admin.query("INSERT INTO pim_app.memory_summaries (owner_id, scope, size, lo, text) VALUES ($1, 'everyone', 2, $2, 'sum-2'), ($1, 'everyone', 4, $2, 'sum-4'), ($1, 'everyone', 8, $2, 'sum-8')", [ownerId, pos]);
+		const before = await napMemory(chatId);
+
+		// The nap keeps exactly what is stored: no rewrite (its `updated_at` stands), no summary dropped, marker exact.
+		const same = stub(keep);
+		await nap(same.complete);
+		expect(await eligible(chatId)).toBe(false);
+		expect((await nappedAt(chatId)).s).toBe("2026-01-05T00:00:00.123456Z");
+		expect((await napMemory(chatId)).updated).toBe(before.updated);
+		expect(await summariesOf(ownerId)).toEqual([
+			{ size: 2, text: "sum-2" },
+			{ size: 4, text: "sum-4" },
+			{ size: 8, text: "sum-8" },
+		]);
+
+		// The chat moves on and only the body changes: the memory is rewritten, the summaries (made from titles) stand.
+		await stack.admin.query("UPDATE pim_app.conversations SET updated_at = '2026-01-05T00:00:00.456789Z'::timestamptz WHERE public_chat_id = $1", [chatId]);
+		await nap(stub("Alpha title\nAlpha body, revised to almond milk.").complete);
+		expect((await nappedAt(chatId)).s).toBe("2026-01-05T00:00:00.456789Z");
+		expect((await napMemory(chatId)).body).toBe("Alpha body, revised to almond milk.");
+		expect((await summariesOf(ownerId)).length).toBe(3);
+
+		// A changed title is what the summaries over this place were made from: they go, as before.
+		await stack.admin.query("UPDATE pim_app.conversations SET updated_at = '2026-01-05T00:00:00.789012Z'::timestamptz WHERE public_chat_id = $1", [chatId]);
+		await nap(stub("Alpha title revised\nAlpha body, revised to almond milk.").complete);
+		expect((await nappedAt(chatId)).s).toBe("2026-01-05T00:00:00.789012Z");
+		expect((await napMemory(chatId)).title).toBe("Alpha title revised");
+		expect(await summariesOf(ownerId)).toEqual([]);
+		expect(await eligible(chatId)).toBe(false);
+	});
+
+	it("marks a chat with nothing to keep at its exact revision, asks no model, and writes no memory", async () => {
+		const { chatId } = await seedChat("2026-01-06T07:08:09.999888Z", false);
+		const { calls, complete } = stub(keep);
+		expect(await nap(complete)).toBe(0);
+		expect(calls.n).toBe(0);
+		expect(await nappedAt(chatId)).toMatchObject({ s: "2026-01-06T07:08:09.999888Z", memory_id: null });
+		expect(await napMemory(chatId)).toBeUndefined();
+		expect(await eligible(chatId)).toBe(false);
+		await nap(complete);
+		expect(calls.n).toBe(0);
+	});
 });

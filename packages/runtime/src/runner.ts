@@ -1,33 +1,29 @@
-import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import {
 	type Conversation,
 	type ConversationId,
-	type EntryId,
-	type Cursor,
-	type EntryRecord,
-	ConversationBusy,
-	defineEntry,
 	Harness,
 	type HarnessOptions,
-	InboxDoc,
 	LiveDoc,
-	type SubmissionDraft,
 	type TaskId,
 } from "@earendil-works/pi-durable";
 import pg from "pg";
 import { ModelAdmission, admitModels, type AdmissionOptions } from "./admission.ts";
+import { BUILTIN_COMMANDS, type ChatAgent, type CommandHost, CommandRejected, type Input, withoutExplicit } from "./commands.ts";
 import { type Db } from "./db.ts";
 import { PartitionDirectory } from "./directory.ts";
 import { ExternalOperations } from "./external.ts";
 import { assertDurability, type DurabilityProfile } from "./durability.ts";
 import { type AmbiguousCommit, OwnershipLost } from "./errors.ts";
 import { type Lease, Steward, type StewardOptions } from "./ownership.ts";
-import { assessInspection, liveDueTimes, sleepUntil } from "./quiescence.ts";
+import { assessInspection, liveDueTimes } from "./quiescence.ts";
 import { type Command, type DurableSignal, PartitionInbox } from "./signals.ts";
 import type { EntryMedia } from "./entry-media.ts";
+import { abortWithin, DEFAULT_ABORT_GRACE_MS, DEFAULT_STALL_MS, RunWatch, stallNote } from "./watchdog.ts";
 import { PgPiStorage, reconcileAmbiguousCommit, type AmbiguousOutcome } from "./storage.ts";
+
+export { type ChatAgent, CommandRejected };
 
 export type PartitionContext = {
 	readonly ownerId: string;
@@ -53,20 +49,6 @@ export type RunnerEvent =
 	| { type: "drained"; ownerId: string; partitionId: string; handedOff: boolean }
 	/** The run watchdog stopped a chat whose run made no progress, or a stop that did not end the run recycled the partition (`recycled`). */
 	| { type: "stalled"; ownerId: string; partitionId: string; conversationId: number; recycled: boolean };
-
-export type ChatAgent = NonNullable<Parameters<Harness["createConversation"]>[0]["agent"]> & {
-	readonly explicit?: boolean;
-	/** Tools the chat does not have, by name: a chat's kind decides, and the tools stay registered for the chats that have them. The model is not offered them, `tool_search` does not find them and a `codemode` script cannot call them. */
-	readonly hideTools?: readonly string[];
-	/** Extensions the chat does not have, by name: their tools and the namespaces they declare are left out as with `hideTools`. */
-	readonly hideExtensions?: readonly string[];
-};
-const removing = (names: readonly string[]) => ({ remove: names.map((name) => ({ name }) as never) });
-const withoutExplicit = ({ explicit: _explicit, hideTools, hideExtensions, ...agent }: ChatAgent) => ({
-	...agent,
-	...(hideTools && hideTools.length > 0 ? { tools: removing(hideTools) } : {}),
-	...(hideExtensions && hideExtensions.length > 0 ? { extensions: removing(hideExtensions) } : {}),
-});
 
 export type RunnerOptions = {
 	readonly db: Db;
@@ -127,6 +109,9 @@ export type RunnerOptions = {
 
 const keyOf = (ownerId: string, partitionId: string): string => `${ownerId}\u0000${partitionId}`;
 
+/** How long a partition that failed to open waits for its next claim. */
+const OPEN_RETRY_MS = 5_000;
+
 /**
  * One partition loaded in this process: its fenced storage, its Harness, and the host work around them (the durable
  * inbox, the signals, and the decision whether the partition still needs a process).
@@ -149,8 +134,7 @@ export class ResidentPartition {
 	/** A signal whose task was not yet suspended when `resumeTask` ran: settled once the task has been seen to wait and wake, or to end. */
 	readonly #awaiting = new Map<number, { signal: DurableSignal; seenWaiting: boolean }>();
 	#seq = 0;
-	#watch: { fingerprint: string; since: number } | undefined;
-	#watchedAt = 0;
+	readonly #watch: RunWatch;
 	/** Tracks queued submissions with no open tasks across quiet assessments so orphaned historical rows cannot pin a partition awake forever. */
 	#orphanQueued: { key: string; since: number } | undefined;
 	/** Whether the partition may hold notes a previous owner left for its conversations (`pending_notes`); looked at when it opens, and until each is written. */
@@ -161,6 +145,7 @@ export class ResidentPartition {
 		this.lease = lease;
 		this.home = lease.kind === "home";
 		this.#touched = runner.clock();
+		this.#watch = new RunWatch(runner.stallMs);
 	}
 
 	get ownerId(): string {
@@ -224,6 +209,26 @@ export class ResidentPartition {
 		this.#ready = true;
 	}
 
+	/** This partition as the built-in commands (`./commands.ts`) reach it. */
+	#commandHost(): CommandHost {
+		const { runner, ownerId, partitionId } = this;
+		return {
+			ownerId,
+			partitionId,
+			harness: this.#harness,
+			storage: this.#storage,
+			chatAgent: runner.chatAgent,
+			beforeUserMessage: runner.beforeUserMessage,
+			report: (error) => runner.report(error),
+			routed: (publicChatId) => runner.directory.routeChat(ownerId, publicChatId),
+			heldGeneration: (conversation, context) => this.heldGeneration(conversation, context),
+			resumeHeld: (command, taskId) => this.resumeHeld(command, taskId),
+			recordSignal: (signal) => runner.inbox.recordSignal(ownerId, partitionId, signal),
+			applySignals: () => this.applySignals(),
+			stopRun: (conversation, context) => this.stopRun(conversation, context),
+		};
+	}
+
 	/** Serialised: apply durable signals, deliver commands, then see whether the partition can be released. */
 	pump(): Promise<void> {
 		if (this.#pumping === undefined) {
@@ -254,13 +259,7 @@ export class ResidentPartition {
 	 * handed off, and the next claim's recovery runs the abort handlers of what was marked.
 	 */
 	async stopRun(conversation: Conversation, context: Context, note?: { key: string; entry: unknown }): Promise<void> {
-		const aborted = conversation.abort(context).then(() => true);
-		aborted.catch(() => {});
-		const grace = this.runner.abortGraceMs;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const ended = await Promise.race([aborted, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), grace)))]);
-		clearTimeout(timer);
-		if (!ended) await this.recycle(Number(conversation.id), note);
+		if (!(await abortWithin(conversation, context, this.runner.abortGraceMs))) await this.recycle(Number(conversation.id), note);
 	}
 
 	/**
@@ -295,37 +294,17 @@ export class ResidentPartition {
 		await this.runner.steward.handOff(this.lease, "a stopped run did not end");
 	}
 
-	/** The run watchdog: a run whose tasks and live document have not changed for `stallMs` is stopped. */
+	/** The run watchdog (`./watchdog.ts`): a run that made no progress for `stallMs` is stopped. */
 	async #guard(): Promise<void> {
-		const stallMs = this.runner.stallMs;
-		const now = this.runner.clock();
-		if (stallMs <= 0 || now - this.#watchedAt < Math.min(stallMs / 4, 5_000)) return;
-		this.#watchedAt = now;
-		const inspection = await this.#harness.inspect(this.context);
-		const running = inspection.tasks.filter((t) => ["running", "pending", "completing"].includes(t.state.kind) && !((sleepUntil(t.record.state.checkpoint) ?? 0) > now));
-		if (running.length === 0) {
-			this.#watch = undefined;
-			return;
-		}
-		const conversations = [...new Set(running.map((t) => t.record.conversationId as number))].sort((a, b) => a - b);
-		const parts: unknown[] = running.map((t) => [t.record.id, t.state.kind]);
-		for (const id of conversations) parts.push(await this.#harness.snapshot(LiveDoc, id as ConversationId, this.context));
-		const fingerprint = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-		if (this.#watch?.fingerprint !== fingerprint) {
-			this.#watch = { fingerprint, since: now };
-			return;
-		}
-		if (now - this.#watch.since < stallMs) return;
-		const stuckSince = this.#watch.since;
-		this.#watch = undefined;
-		for (const id of conversations) {
+		const stalled = await this.#watch.check(this.#harness, this.context, this.runner.clock());
+		if (stalled === undefined) return;
+		for (const id of stalled.conversationIds) {
 			if (this.#disposed) return;
 			this.runner.emit({ type: "stalled", ownerId: this.ownerId, partitionId: this.partitionId, conversationId: id, recycled: false });
 			const conversation = await this.#harness.conversation(id as ConversationId, this.context);
 			if (!conversation) continue;
-			// The person finds out why the chat stopped: an error answer, which the model's context leaves out as it does any failed request. A stop that recycles the partition leaves it
-			// to the partition's next owner, who writes it under the same key: the note is written once, whoever writes it.
-			const note = { key: `stalled:${id}:${stuckSince}`, entry: { kind: "pi.assistant", model: [stalledNote(stallMs, this.runner.clock())] } };
+			// A stop that recycles the partition leaves the note to the partition's next owner, who writes it under the same key.
+			const note = stallNote(id, stalled.since, this.runner.stallMs, this.runner.clock());
 			await this.stopRun(conversation, this.context, note);
 			if (!this.#disposed) await conversation.submit({ type: "write", requestId: `note:${note.key}`, entry: note.entry } as never, this.context);
 		}
@@ -347,10 +326,12 @@ export class ResidentPartition {
 	}
 
 	async #runCommand(command: Command): Promise<void> {
-		const handler = command.kind === "create_conversation" ? createConversationCommand : (this.runner.commands[command.kind] ?? BUILTIN_COMMANDS[command.kind]);
+		const own = command.kind === "create_conversation" ? createConversationCommand : this.runner.commands[command.kind];
+		const builtin = BUILTIN_COMMANDS[command.kind];
 		try {
-			if (handler === undefined) throw new CommandRejected(`No handler for command kind ${command.kind}`);
-			await handler(this, command, this.context);
+			if (own !== undefined) await own(this, command, this.context);
+			else if (builtin !== undefined) await builtin(this.#commandHost(), command, this.context);
+			else throw new CommandRejected(`No handler for command kind ${command.kind}`);
 		} catch (error) {
 			if (!(error instanceof CommandRejected)) throw error;
 			this.runner.report(error);
@@ -502,241 +483,6 @@ export class ResidentPartition {
 	}
 }
 
-/** The answer that tells a person the watchdog stopped their chat's run. */
-const stalledNote = (stallMs: number, at: number) => ({
-	role: "assistant",
-	content: [],
-	api: "pim",
-	provider: "pim",
-	model: "watchdog",
-	usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-	stopReason: "error",
-	errorMessage: `Pim stopped this turn: nothing had happened in it for ${stallMs >= 60_000 ? `${Math.round(stallMs / 60_000)} minutes` : `${Math.round(stallMs / 1000)} seconds`}, so a tool or the model was stuck. Send your message again to retry.`,
-	timestamp: at,
-});
-
-/** A command the partition cannot ever run: it is completed, not retried. */
-export class CommandRejected extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "CommandRejected";
-	}
-}
-
-/** The entry that takes a conversation back to a person's message (`retryFromCommand`): what it omits is the retried turn and what came after it. */
-const RETRY_KIND = "pim.retry"; // also named in `projectEntries` (@pim/shared), which hides it
-const RetryEntry = defineEntry<{ from: number; request: string }>(RETRY_KIND);
-
-type Input = Extract<SubmissionDraft, { type: "input" }>["content"];
-
-const conversationOf = async (resident: ResidentPartition, command: Command, context: Context): Promise<Conversation> => {
-	if (command.conversationId === undefined) throw new CommandRejected(`Command ${command.commandId} names no conversation`);
-	const conversation = await resident.harness.conversation(command.conversationId as ConversationId, context);
-	if (conversation === undefined) throw new CommandRejected(`Conversation ${command.conversationId} is not in partition ${resident.partitionId}`);
-	return conversation;
-};
-
-/**
- * The chat's model is read again before each message, so a model chosen for this chat alone (or the agent's, or Settings') is the next turn's, and so is the reasoning effort the
- * application chose, for a chat that was made before it chose one as for a new one.
- */
-const refreshAgent = async (resident: ResidentPartition, conversation: Conversation, command: Command, context: Context): Promise<void> => {
-	if (command.publicChatId === undefined || resident.runner.chatAgent === undefined) return;
-	try {
-		const chosen = await resident.runner.chatAgent(resident.ownerId, command.publicChatId);
-		const wanted = chosen.explicit === false ? undefined : chosen.model;
-		const current = await conversation.agent(context);
-		// The tools and extensions its kind of chat does not have are left out, also for a chat made before they were; a chat that has them again (a chat that became an agent's again) gets them back.
-		const change = {
-			...(chosen.hideTools !== undefined ? { tools: chosen.hideTools.length > 0 ? removing(chosen.hideTools) : null } : {}),
-			...(chosen.hideExtensions !== undefined ? { extensions: chosen.hideExtensions.length > 0 ? removing(chosen.hideExtensions) : null } : {}),
-			...(wanted != null && (wanted.provider !== current.model?.provider || wanted.modelId !== current.model?.modelId) ? { model: wanted } : {}),
-			...(chosen.thinkingLevel !== undefined && chosen.thinkingLevel !== current.thinkingLevel ? { thinkingLevel: chosen.thinkingLevel } : {}),
-		};
-		if (Object.keys(change).length > 0) await conversation.configure(change, context);
-	} catch (error) {
-		resident.runner.report(error);
-	}
-};
-
-/** user_message, trigger_fire and coding_wake each put input in front of a conversation; the contract's `piRequestId` deduplicates a redelivery. */
-const inputCommand: CommandHandler = async (resident, command, context) => {
-	const conversation = await conversationOf(resident, command, context);
-	let content = (command.payload.content ?? command.payload.text) as Input | undefined;
-	if (content === undefined) throw new CommandRejected(`Command ${command.commandId} has no content`);
-	// A message written with `write` goes into the conversation without waking its agent (a hook's words): it is in its context from its next request.
-	if (command.payload.write === true) {
-		await conversation.submit({ type: "write", requestId: command.piRequestId, entry: { kind: "pim.write", model: [{ role: "user", content, timestamp: Date.now() }] } }, context);
-		return;
-	}
-	// A run held after its model request failed for good waits for a person: a retry asks the model again without saying the message twice, and a new message goes on with it.
-	const held = command.kind === "user_message" ? await resident.heldGeneration(conversation, context) : undefined;
-	// A retry the system asks for (a usage limit that reset) changes nothing for a chat that is no longer held: the person went on, or tried again, in the meantime.
-	if (held === undefined && command.payload.retry === true && command.payload.onlyIfHeld === true) return;
-	if (command.kind === "user_message") await refreshAgent(resident, conversation, command, context);
-	if (held !== undefined && command.payload.retry === true) return resident.resumeHeld(command, held);
-	const whenBusy = command.payload.whenBusy as "steer" | "followUp" | "reject" | undefined;
-	// What the host wants the agent to know before the person's words (the files that changed since it last saw them) goes first, in the same message.
-	let told: (() => Promise<void>) | undefined;
-	if (command.kind === "user_message" && command.publicChatId !== undefined && resident.runner.beforeUserMessage !== undefined) {
-		try {
-			const extra = await resident.runner.beforeUserMessage(resident.ownerId, command.publicChatId);
-			if (extra !== undefined && extra.before.length > 0) {
-				content = [...extra.before, ...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content)] as Input;
-				told = extra.taken;
-			}
-		} catch (error) {
-			resident.runner.report(error);
-		}
-	}
-	try {
-		await conversation.submit({ type: "input", content, requestId: command.piRequestId, ...(whenBusy === undefined ? {} : { whenBusy }) }, context);
-	} catch (error) {
-		// A message sent to be refused while the agent is at work was not taken, and never will be.
-		if (error instanceof ConversationBusy) throw new CommandRejected(`Conversation ${command.conversationId} is at work`);
-		throw error;
-	}
-	if (told !== undefined) await told().catch((error) => resident.runner.report(error));
-	if (held !== undefined) await resident.resumeHeld(command, held);
-};
-
-/**
- * Takes the conversation back to just after the person's message in entry `from` and asks the model again, in place: every later entry is left out of what the model reads
- * (pi's `omit` edit, so the entries stay and the prompt up to the message is exactly what it was, which keeps the provider's cache), and the Live projection hides them. A compaction
- * or a new context after the message is undone with it: the head marker in effect at the message is written again, so the context is what it was then, not what the
- * compaction made of it. A run at work is not cut off; one held after its request failed is the person's to end, which withdraws the messages queued behind it.
- * Redelivered, it does nothing the first time did not: the entry it wrote says which command wrote it.
- */
-const retryFromCommand: CommandHandler = async (resident, command, context) => {
-	const conversation = await conversationOf(resident, command, context);
-	const from = Number(command.payload.entry);
-	if (!Number.isSafeInteger(from)) throw new CommandRejected(`Command ${command.commandId} names no message to retry from`);
-	const live = await resident.harness.snapshot(LiveDoc, conversation.id, context);
-	if (live?.run !== undefined) {
-		if ((await resident.heldGeneration(conversation, context)) === undefined) throw new CommandRejected(`Conversation ${command.conversationId} is at work`);
-		await resident.stopRun(conversation, context);
-	}
-	await refreshAgent(resident, conversation, command, context);
-	await conversation.commit(async (tx) => {
-		const message = await tx.entry(from as EntryId);
-		if (message?.conversationId !== conversation.id || message.kind !== "pi.user") throw new CommandRejected(`Entry ${from} is not a message of conversation ${command.conversationId}`);
-		const later: EntryRecord[] = [];
-		for (let cursor: Cursor | undefined; ; ) {
-			const page = await tx.scanEntries({ conversationId: conversation.id, minEntryId: (from + 1) as EntryId, order: "ascending" }, 500, cursor);
-			later.push(...page.items);
-			if (page.next === undefined) break;
-			cursor = page.next;
-		}
-		if (later.some((entry) => entry.kind === RETRY_KIND && (entry.data as { request?: string } | undefined)?.request === command.piRequestId)) return;
-		// What a compaction or a reset after the message did to the context is undone by the marker that was in effect at it, or by the start of the conversation.
-		let restore: { head: EntryId; model?: EntryRecord["model"] } | undefined;
-		if (later.some((entry) => entry.head !== undefined)) {
-			let found: EntryRecord | undefined;
-			for (let cursor: Cursor | undefined; found === undefined; ) {
-				const page = await tx.scanEntries({ conversationId: conversation.id, maxEntryId: from as EntryId, order: "descending" }, 200, cursor);
-				found = page.items.find((entry) => entry.head !== undefined);
-				if (page.next === undefined) break;
-				cursor = page.next;
-			}
-			const first = found === undefined ? (await tx.scanEntries({ conversationId: conversation.id, order: "ascending" }, 1)).items[0] : undefined;
-			restore = found !== undefined ? { head: found.head!, ...(found.model === undefined ? {} : { model: found.model }) } : { head: first!.id };
-		}
-		if (later.length === 0 && restore === undefined) return;
-		await tx.appendEntry(RetryEntry, conversation.id, { edits: later.map((entry) => ({ target: entry.id, action: "omit" as const })), data: { from, request: command.piRequestId }, ...restore });
-	}, context);
-	await conversation.submit({ type: "continue", requestId: command.piRequestId }, context);
-};
-
-/**
- * Summarizes the older part of the conversation now, in place: pi-durable's own compaction (`Conversation.compact`), the one it runs by itself near the end of the model's context
- * window. The entries all stay; the summary entry names the first one the model still reads, so it is sent the summary and what came after. The conversation is not at work
- * meanwhile (a run, or a compaction already under way, is refused: the person asks again), and one with too little to summarize is left as it was. The summary is written once the
- * model has answered, which is after this command is done; a failed one is in the conversation's live document (`compactionFailure`).
- */
-const compactCommand: CommandHandler = async (resident, command, context) => {
-	const conversation = await conversationOf(resident, command, context);
-	const live = await resident.harness.snapshot(LiveDoc, conversation.id, context);
-	if (live?.run !== undefined || (live?.compactions?.length ?? 0) > 0) throw new CommandRejected(`Conversation ${command.conversationId} is at work`);
-	await refreshAgent(resident, conversation, command, context);
-	await conversation.compact(undefined, context);
-};
-
-/** approval_decision and task_wake become durable signals: the decision is in PostgreSQL before anything acts on it, and is applied now and at every later activation. */
-const signalCommand: CommandHandler = async (resident, command, context) => {
-	const taskId = Number(command.payload.taskId);
-	if (!Number.isSafeInteger(taskId)) throw new CommandRejected(`Command ${command.commandId} names no task`);
-	await resident.runner.inbox.recordSignal(resident.ownerId, resident.partitionId, {
-		key: `${command.kind}:${command.commandId}`,
-		kind: command.kind === "approval_decision" ? "approval" : "resume",
-		taskId,
-		...(typeof command.payload.callId === "string" ? { callId: command.payload.callId } : {}),
-		payload: command.payload,
-	});
-	await resident.applySignals();
-	void context;
-};
-
-const abortCommand: CommandHandler = async (resident, command, context) => {
-	await resident.stopRun(await conversationOf(resident, command, context), context);
-};
-
-const handoffCommand: CommandHandler = async (resident, command, context) => {
-	// The application names the summary it carries `summary` (`Conversations.handoff`); `handoff` is the runtime's own word for it.
-	const handoff = command.payload.handoff ?? command.payload.summary;
-	await (await conversationOf(resident, command, context)).reset(typeof handoff === "string" ? handoff : undefined, context);
-};
-
-/**
- * Forks the conversation the command is addressed to at the entry `at`, under the new chat's public id. The commit that creates the fork writes its
- * directory row, so a redelivered command finds the chat routed and does nothing.
- */
-const forkCommand: CommandHandler = async (resident, command, context) => {
-	const parent = await conversationOf(resident, command, context);
-	if (command.publicChatId === undefined) throw new CommandRejected(`Command ${command.commandId} names no chat for the fork`);
-	if (await resident.runner.directory.routeChat(resident.ownerId, command.publicChatId)) return;
-	resident.storage.reservePublicChatId(command.publicChatId);
-	await parent.fork(Number(command.payload.at) as EntryId, { ownership: { kind: "ownerless" } }, context);
-};
-
-/**
- * Changes a message queued behind the conversation's running turn, before the agent reads it: `steer` has it join the running work after the agent's
- * current step, `edit` replaces its content, `cancel` takes it back. A message the agent has read already, or that was taken back, is no longer there:
- * nothing changes, and nothing is retried. Only inputs are changed, never the entries Pim queued for itself.
- */
-const queueChangeCommand: CommandHandler = async (resident, command, context) => {
-	const conversation = await conversationOf(resident, command, context);
-	const id = Number(command.payload.id);
-	const change = command.payload.change;
-	if (!Number.isSafeInteger(id) || (change !== "steer" && change !== "cancel" && change !== "edit")) throw new CommandRejected(`Command ${command.commandId} names no change of a queued message`);
-	if (change === "edit" && command.payload.content === undefined) throw new CommandRejected(`Command ${command.commandId} edits a queued message to nothing`);
-	await conversation.commit(async (tx) => {
-		const items = (await tx.doc(InboxDoc, conversation.id)).items;
-		const index = items.findIndex((item) => item.id === id);
-		const item = items[index];
-		if (!item || item.mode === "write") return;
-		if (change === "steer") item.mode = "steer";
-		else if (change === "cancel") {
-			tx.settleSubmission(item.id, { status: "unanswered", reason: "aborted" });
-			items.splice(index, 1);
-		} else item.content = command.payload.content as typeof item.content;
-	}, context);
-};
-
-/** What each contract command kind does in the owning partition. */
-const BUILTIN_COMMANDS: Readonly<Record<string, CommandHandler>> = {
-	user_message: inputCommand,
-	trigger_fire: inputCommand,
-	coding_wake: inputCommand,
-	approval_decision: signalCommand,
-	task_wake: signalCommand,
-	abort: abortCommand,
-	compaction_handoff: handoffCommand,
-	fork: forkCommand,
-	queue_change: queueChangeCommand,
-	retry_from: retryFromCommand,
-	compact: compactCommand,
-};
-
 /**
  * Creates the first conversation of a new family partition. The commit that creates it also writes its directory row, so
  * routing and the conversation appear together; a redelivered command finds the conversation already there.
@@ -819,8 +565,8 @@ export class Runner {
 		this.admission = options.admission === undefined ? undefined : new ModelAdmission(options.admission);
 		this.commands = options.commands ?? {};
 		this.longWaitMs = options.longWaitMs ?? 60_000;
-		this.stallMs = options.stallMs ?? 600_000;
-		this.abortGraceMs = options.abortGraceMs ?? 10_000;
+		this.stallMs = options.stallMs ?? DEFAULT_STALL_MS;
+		this.abortGraceMs = options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
 		this.idleUnloadMs = options.idleUnloadMs ?? 30_000;
 		this.assessEveryMs = Math.max(50, Math.floor((options.pollMs ?? 500) * 2));
 		this.maxResident = options.maxResident ?? 64;
@@ -894,8 +640,9 @@ export class Runner {
 			await resident.open();
 		} catch (error) {
 			this.forget(resident);
-			// The lease goes back with its work intact; the next claim retries.
-			await this.steward.handOff(lease, "open failed").catch(() => {});
+			// The lease goes back with its work intact, to be claimed again a little later: taken back at once, a partition that
+			// cannot open would be claimed and fail for as long as the round ran, and the round would never end.
+			await this.steward.handOff(lease, "open failed", { retryInMs: OPEN_RETRY_MS }).catch(() => {});
 			throw error;
 		}
 		lease.startHeartbeat();
@@ -997,7 +744,8 @@ export class Runner {
 
 	async #tick(): Promise<void> {
 		try {
-			while (this.#running && !this.steward.draining && this.#resident.size < this.maxResident) {
+			// A round claims no more than it could hold, however many of them fail to open, so residents are always pumped.
+			for (let claims = 0; claims < this.maxResident && this.#running && !this.steward.draining && this.#resident.size < this.maxResident; claims++) {
 				const lease = await this.steward.claimNext(this.ownerId === undefined ? {} : { ownerId: this.ownerId });
 				if (lease === undefined) break;
 				this.#claimed = true;

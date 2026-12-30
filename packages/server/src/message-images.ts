@@ -28,8 +28,22 @@ const MAX_EDGE = 1568;
 const MAX_FITTED_BYTES = 700_000;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
+/** Whether a picture's file reaches its end, as far as that can be told without decoding it. */
+function reachesItsEnd(bytes: Uint8Array, type: string): boolean {
+	const tail = (...end: number[]) => end.every((byte, index) => bytes[bytes.length - end.length + index] === byte);
+	if (type === "image/png") return tail(0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82);
+	if (type === "image/jpeg") return tail(0xff, 0xd9);
+	if (type === "image/gif") return tail(0x3b);
+	// A RIFF file says how long it is.
+	return bytes.length >= 8 && Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).readUInt32LE(4) + 8 <= bytes.length;
+}
+
+/** The most a picture may weigh where it cannot be made smaller: what both apps scale theirs down to before sending. */
+const MAX_UNFITTED_BYTES = 1_000_000;
+
 /**
- * `bytes` as a picture a model takes: as it is when it is already small, else a JPEG scaled down until it fits. Null when the bytes are not a picture sharp can
+ * `bytes` as a picture a model takes: as it is when it is already small, else a JPEG scaled down until it fits. Where sharp cannot load, as in workerd,
+ * a whole picture no larger than the apps send is taken as it is. Null when the bytes are not a picture sharp can
  * fully read. Reading the header and size is not enough: a picture cut short part-way (a tool's clipped
  * output, a partial download) still shows a PNG or JPEG header and size, and sharp with `failOn: "none"`
  * happily hands it back, but a provider decoding the whole file rejects the request over it, and the
@@ -39,8 +53,9 @@ const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 export async function fitImage(bytes: Uint8Array): Promise<ImagePart | null> {
 	const type = sniffImage(bytes);
 	if (!type) return null;
+	const sharp = await loadSharp().catch(() => undefined);
+	if (!sharp) return bytes.length <= MAX_UNFITTED_BYTES && reachesItsEnd(bytes, type) ? { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: type } : null;
 	try {
-		const sharp = await loadSharp();
 		const source = sharp(bytes, { failOn: "truncated" });
 		const { width = 0, height = 0 } = await source.metadata();
 		if (width <= 0 || height <= 0) return null;

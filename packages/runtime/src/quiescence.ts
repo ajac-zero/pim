@@ -8,6 +8,8 @@ export type Assessment = {
 	readonly reasons: readonly string[];
 	/** True when at least one non-parked task needs an owner. */
 	readonly tasksNeedOwner?: boolean;
+	/** The tasks that are not parked. */
+	readonly running?: readonly number[];
 	/** Queued submission IDs whose conversation currently has no open tasks at all. */
 	readonly queuedWithoutTask?: readonly number[];
 };
@@ -67,8 +69,9 @@ export function assessInspection(inspection: HarnessInspection, now: number, opt
 		memo.set(task.record.id, result);
 		return result;
 	};
-	let tasksNeedOwner = false;
-	for (const task of inspection.tasks) if (!parked(task)) tasksNeedOwner = true;
+	const running: number[] = [];
+	for (const task of inspection.tasks) if (!parked(task)) running.push(task.record.id);
+	const tasksNeedOwner = running.length > 0;
 	let needsOwner = tasksNeedOwner;
 	const live = new Map<number, boolean>();
 	for (const task of inspection.tasks) live.set(task.record.conversationId, (live.get(task.record.conversationId) ?? true) && (memo.get(task.record.id) ?? false));
@@ -88,6 +91,7 @@ export function assessInspection(inspection: HarnessInspection, now: number, opt
 		nextDueAt: needsOwner || future.length === 0 ? undefined : Math.min(...future),
 		reasons,
 		tasksNeedOwner,
+		running,
 		queuedWithoutTask,
 	};
 }

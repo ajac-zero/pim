@@ -8,7 +8,7 @@ import { replyOfProjected, sentOfCall, type TranscriptMessage } from "@pim/share
 import type { App } from "@pim/app/app";
 import { BadRequestError, ConflictError } from "@pim/app/errors";
 import { ok, type Reply, type Route, route } from "@pim/app/http";
-import { transcriptPage } from "@pim/live/projections/snapshots";
+import { chatPage } from "../chat-pages.ts";
 import { messageParts } from "../message-images.ts";
 import { plainReply, textOf as partsText, widgetMarkdown, widgetsOf } from "../shared-chat.ts";
 
@@ -80,7 +80,7 @@ async function awaitOutcome(app: App, ownerId: string, chat: string, command: st
 	const since = (await acceptedAt(app, ownerId, chat, command)) ?? Date.now();
 	const until = Date.now() + timeoutMs;
 	for (;;) {
-		const found = outcomeOf((await transcriptPage(app.db.pool, ownerId, chat, { limit: 200 })).messages as TranscriptMessage[], since - 1000);
+		const found = outcomeOf((await chatPage(app, ownerId, chat, { limit: 200 })).messages as TranscriptMessage[], since - 1000);
 		if (found || Date.now() >= until) return found;
 		await new Promise((resolve) => setTimeout(resolve, 250));
 	}
@@ -148,7 +148,7 @@ export function apiClientRoutes(): Route[] {
 			await app.identity.authz.enforce(p, "api:read");
 			await app.conversations.get(p.ownerId, params[0]!);
 			const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined;
-			const page = await transcriptPage(app.db.pool, p.ownerId, params[0]!, { before: url.searchParams.get("before"), ...(limit === undefined ? {} : { limit }) });
+			const page = await chatPage(app, p.ownerId, params[0]!, { before: url.searchParams.get("before"), ...(limit === undefined ? {} : { limit }) });
 			const pending = (await app.conversations.pending(p.ownerId, params[0]!, 200)).filter((c) => !c.runtimeCommitted);
 			return ok({ session: params[0], busy: pending.length > 0 || page.messages.some((m) => m.partial), pending: pending.map((c) => c.commandId), messages: page.messages, nextBefore: page.nextBefore });
 		}),

@@ -54,6 +54,8 @@ export type ToolDeps = {
 	toolTimeoutMs?: number | undefined;
 	/** The public id of the chat that a pi conversation is. */
 	chatOf(conversationId: number | string): Promise<string | null>;
+	/** The stored records of a conversation's tool results, when they are not in `pim_runtime` (`AgentHostOptions.records`). */
+	toolResultsOf?: ((conversationId: number | string) => Promise<string>) | undefined;
 };
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
@@ -379,7 +381,10 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 		read("ui_state", "Read what the person has set in the ```ui blocks of your latest reply that has any, without waiting for a submit: sliders, checkboxes, drafts and submitted forms, with when each block last changed. Each block's id and label are in the result.", Type.Object({ block: O(S({ maxLength: 40, description: "Only this block, by the id a result gave, wherever in this chat it is." })) }), async (app, call, a) => {
 			const wanted = a.block === undefined ? undefined : String(a.block).trim();
 			// The newest message that holds ui blocks, or, for one block, the newest that holds that one.
-			const candidates = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT entry_id, message FROM pim_projection.chat_transcript_resolved($1, $2) WHERE NOT partial AND message->>'role' = 'assistant' AND message::text LIKE '%```ui%' ORDER BY position DESC LIMIT 50", [ownerId, call.chat])).rows)) as { entry_id: string; message: { parts?: Parameters<typeof uiProgramsOf>[0] } }[];
+			const elsewhere = call.chat ? await app.keptChats?.(ownerId, call.chat) : undefined;
+			const candidates = elsewhere
+				? (await elsewhere.page({ limit: 200 })).messages.filter((m) => !m.partial && m.role === "assistant").reverse().map((m) => ({ entry_id: m.id, message: { parts: m.parts as Parameters<typeof uiProgramsOf>[0] } }))
+				: ((await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT entry_id, message FROM pim_projection.chat_transcript_resolved($1, $2) WHERE NOT partial AND message->>'role' = 'assistant' AND message::text LIKE '%```ui%' ORDER BY position DESC LIMIT 50", [ownerId, call.chat])).rows)) as { entry_id: string; message: { parts?: Parameters<typeof uiProgramsOf>[0] } }[]);
 			const found = candidates.map((row) => ({ message: row.entry_id, blocks: uiProgramsOf(row.message?.parts ?? []) })).find((row) => row.blocks.size > 0 && (wanted === undefined || row.blocks.has(wanted)));
 			if (!found) return text(wanted === undefined ? "No reply of yours in this chat has ui blocks." : `No ui block ${wanted} in this chat.`, true);
 			const { message, blocks } = found;
@@ -736,7 +741,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	const registered = guarded.map((t) => stoppable(t, deps.toolTimeoutMs));
 	// One extension for each group of tools, so `codemode` lists them by namespace; the first holds the tools of no group, the prompt's sections and the reply hook.
 	return [
-		defineExtension({ name: "pim", tools: registered.filter((t) => !groupOf(nameOf(t))), sections: [...sections, ...connectors.sections], hooks: [replyHook({ ownerId, runtime, app: deps.app, fetch: fetcher, publicUrl, chatOf: deps.chatOf, principalOf })] }),
+		defineExtension({ name: "pim", tools: registered.filter((t) => !groupOf(nameOf(t))), sections: [...sections, ...connectors.sections], hooks: [replyHook({ ownerId, runtime, app: deps.app, fetch: fetcher, publicUrl, chatOf: deps.chatOf, principalOf, toolResultsOf: deps.toolResultsOf })] }),
 		...TOOL_GROUPS.map((group) => defineExtension({ name: `pim-${group.name}`, namespace: { name: group.name, description: group.description }, tools: registered.filter((t) => groupOf(nameOf(t)) === group) })),
 	];
 }

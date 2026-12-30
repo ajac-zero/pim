@@ -11,6 +11,12 @@ class TestRunnerDO extends RunnerDO {
 	runnerSteps = 0;
 	/** Runs inside runRunner, as a Runner commit arriving mid-turn would (via onCommit). */
 	onRunnerStep: (() => Promise<void>) | undefined;
+	/** When PostgreSQL next has work, as `owedAt` would read it. */
+	owed: number | null = null;
+
+	protected override async owedAt(): Promise<number | null> {
+		return this.owed;
+	}
 
 	protected override async project(): Promise<number> {
 		this.projectCalls++;
@@ -143,7 +149,7 @@ describe("RunnerDO", () => {
 		expect(runner.shardOwner()).toBe("o_shard");
 
 		const wake = await runner.fetch(new Request("http://runner/wake", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ownerId: "o_other" }) }));
-		expect(wake.status).toBe(200);
+		expect(wake.status).toBe(202);
 		expect(runner.shardOwner()).toBe("o_shard");
 
 		const status = await (runner.fetch(new Request("http://runner/status")) as Promise<Response>);
@@ -160,7 +166,7 @@ describe("RunnerDO", () => {
 		expect(runner.shardOwner()).toBeUndefined();
 
 		const wake = await runner.fetch(new Request("http://runner/wake", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ownerId: "o_first" }) }));
-		expect(wake.status).toBe(200);
+		expect(wake.status).toBe(202);
 		expect(runner.shardOwner()).toBe("o_first");
 		expect(await ctx.storage.get("ownerId")).toBe("o_first");
 
@@ -170,12 +176,79 @@ describe("RunnerDO", () => {
 		expect(woken.shardOwner()).toBe("o_first");
 	});
 
-	it("answers /wake with the drain summary", async () => {
+	it("answers /wake before anything drains, so no caller has to stay, and drains in the alarm", async () => {
 		const ctx = new FakeDOContext();
 		const runner = new TestRunnerDO(ctx as never, {});
+		runner.handed = 1;
 		const res = await runner.fetch(new Request("http://runner/wake", { method: "POST" }));
-		expect(res.status).toBe(200);
-		expect(await res.json()).toMatchObject({ ok: true, projected: 0, handed: 0, moreWork: false });
+		expect(res.status).toBe(202);
+		expect(runner.handed).toBe(1);
+		expect(ctx.storage.alarm!).toBeLessThanOrEqual(Date.now() + 100);
+		await runner.alarm();
+		expect(runner.handed).toBe(0);
+		expect(ctx.storage.alarm).toBeNull();
+	});
+
+	it("tries work that does not move further apart each time, at most five minutes, and at once again when something moves", async () => {
+		const ctx = new FakeDOContext();
+		const runner = new TestRunnerDO(ctx as never, {});
+		runner.owed = 0;
+		const nextIn = async () => {
+			const before = Date.now();
+			await runner.drain();
+			return Math.round((ctx.storage.alarm! - before) / 1000);
+		};
+		expect([await nextIn(), await nextIn(), await nextIn()]).toEqual([5, 10, 20]);
+		for (let drain = 0; drain < 6; drain++) await nextIn();
+		expect(await nextIn()).toBe(300);
+		runner.handed = 1;
+		expect(await nextIn()).toBe(5);
+		// Work that only comes due later is waited for, not polled.
+		runner.owed = Date.now() + 3_600_000;
+		expect(await nextIn()).toBe(3600);
+		runner.owed = null;
+		await runner.drain();
+		expect(ctx.storage.alarm).toBeNull();
+	});
+
+	it("says what kind of failure it was, and never keeps or returns the error's own words", async () => {
+		const ctx = new FakeDOContext();
+		const words = "SENSITIVE-DETAIL";
+		// As a Worker before this one left them.
+		await ctx.storage.put("trace", [`relay FAILED 1ms: ${words}`]);
+		await ctx.storage.put("lastError", { message: words });
+		class FailingRunnerDO extends TestRunnerDO {
+			protected override settle(): Promise<boolean> {
+				return Promise.reject(Object.assign(new Error(`permission denied for table ${words}`), { code: "42501", severity: "ERROR" }));
+			}
+			protected override owedAt(): Promise<number | null> {
+				// A code of no known kind is not passed on either.
+				return Promise.reject(Object.assign(new Error(`Network connection lost: ${words}`), { code: words }));
+			}
+		}
+		const runner = new FailingRunnerDO(ctx as never, {});
+		await runner.drain();
+		const status = (await (await runner.fetch(new Request("http://runner/status"))).json()) as { lastError: unknown; trace: string[] };
+		expect(JSON.stringify(status)).not.toContain(words);
+		expect(JSON.stringify([...ctx.storage.entries])).not.toContain(words);
+		expect(status.lastError).toEqual({ at: expect.any(Number), source: "owed", category: "network" });
+		expect(status.trace).toContainEqual(expect.stringMatching(/settle FAILED \d+ms: database 42501$/));
+	});
+
+	it("resets itself when a drain stops moving, with the alarm that takes the work up again already armed", async () => {
+		const ctx = new FakeDOContext();
+		class StuckRunnerDO extends TestRunnerDO {
+			protected override stallMs = 60;
+			protected override settle(): Promise<boolean> {
+				return new Promise(() => {});
+			}
+		}
+		const runner = new StuckRunnerDO(ctx as never, {});
+		void runner.drain();
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(ctx.aborts.length).toBeGreaterThan(0);
+		expect(ctx.storage.alarm).not.toBeNull();
+		expect(await ctx.storage.get("stall")).toMatchObject({ step: expect.stringContaining("settle start") });
 	});
 
 	it("interrupts an active quiet wait immediately when /wake arrives mid-drain", async () => {
@@ -199,6 +272,7 @@ describe("RunnerDO", () => {
 				};
 			}
 			protected override async settle() { return false; }
+			protected override async owedAt() { return null; }
 		}
 		const runner = new WaitingRunnerDO(ctx as never, {});
 		const started = Date.now();
@@ -208,7 +282,7 @@ describe("RunnerDO", () => {
 		const wakeRes = await runner.fetch(new Request("http://runner/wake", { method: "POST" }));
 		const summary = await draining;
 		const elapsed = Date.now() - started;
-		expect(wakeRes.status).toBe(200);
+		expect(wakeRes.status).toBe(202);
 		expect(summary.handed).toBe(1);
 		expect(runner.relays).toBeGreaterThanOrEqual(2);
 		expect(ticks).toBeGreaterThanOrEqual(2);
@@ -216,33 +290,27 @@ describe("RunnerDO", () => {
 		expect(elapsed).toBeLessThan(2_000);
 	});
 
-	it("re-drains immediately when /wake arrives during the previous drain's teardown", async () => {
+	it("keeps the alarm of a wake that arrives during a drain's teardown", async () => {
 		const ctx = new FakeDOContext();
 		let releaseMaintenance: (() => void) | undefined;
-		let maintenanceCalls = 0;
 		const maintenance = {
 			fetch: async () => {
-				maintenanceCalls++;
-				if (maintenanceCalls === 1) {
-					await new Promise<void>((resolve) => { releaseMaintenance = resolve; });
-				}
+				if (!releaseMaintenance) await new Promise<void>((resolve) => { releaseMaintenance = resolve; });
 				return new Response("ok");
 			},
 		};
 		const runner = new TestRunnerDO(ctx as never, { MAINTENANCE: new RecordingNamespace(maintenance as never) });
-		// Start drain #1; it finds 0 work and enters teardown (awaiting MAINTENANCE /wake).
-		const firstDrain = runner.drain();
+		// The first drain finds nothing and is in its teardown, waiting on Maintenance.
+		const draining = runner.drain();
 		await new Promise((r) => setTimeout(r, 20));
 		expect(releaseMaintenance).toBeDefined();
 
-		// A new message commits and posts /wake while drain #1 is mid-teardown.
 		runner.handed = 1;
-		const wakePromise = runner.fetch(new Request("http://runner/wake", { method: "POST" }));
+		expect((await runner.fetch(new Request("http://runner/wake", { method: "POST" }))).status).toBe(202);
 		releaseMaintenance!();
-		await firstDrain;
-		const wakeRes = await wakePromise;
-		expect(wakeRes.status).toBe(200);
-		expect(await wakeRes.json()).toMatchObject({ ok: true, handed: 1, moreWork: false });
+		await draining;
+		expect(ctx.storage.alarm).not.toBeNull();
+		await runner.alarm();
 		expect(runner.handed).toBe(0);
 	});
 

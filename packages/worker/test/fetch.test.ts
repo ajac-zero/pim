@@ -114,18 +114,19 @@ describe("workerFetch routing", () => {
 		expect(await res.json()).toMatchObject({ error: "not_found" });
 	});
 
-	it("routes /snapshot reads to the live snapshot handler, not the Gate", async () => {
-		// With no reachable database the snapshot handler answers its own 500; the Gate would 404.
-		const res = await workerFetch(new Request("http://localhost/snapshot/sidebar", { headers: { cookie: "pim_session=x" } }), envWith());
-		expect(res.status).toBe(500);
-		expect(await res.json()).toEqual({ error: "Unavailable" });
+	it("reads a body that no route did, so workerd does not reset the client's next request on the connection", async () => {
+		const request = new Request("http://localhost/api/nope", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
+		const res = await workerFetch(request, envWith());
+		expect(res.status).toBeGreaterThanOrEqual(400);
+		expect(request.bodyUsed).toBe(true);
 	});
 
-	it("routes /api/snapshot reads, as the web app calls them, to the live snapshot handler too", async () => {
-		for (const path of ["/api/snapshot/sidebar?limit=5", "/api/snapshot/chat/abc"]) {
+	it("answers snapshot reads, with and without /api, from the Gate's snapshot routes as Node does", async () => {
+		// With no reachable database the route answers the Gate's 500; a path no route serves would be a 404.
+		for (const path of ["/snapshot/sidebar", "/api/snapshot/sidebar?limit=5", "/api/snapshot/chat/abc"]) {
 			const res = await workerFetch(new Request(`http://localhost${path}`, { headers: { cookie: "pim_session=x" } }), envWith());
 			expect(res.status, path).toBe(500);
-			expect(await res.json()).toEqual({ error: "Unavailable" });
+			expect(await res.json()).toMatchObject({ error: "internal" });
 		}
 	});
 
@@ -179,6 +180,17 @@ describe("workerFetch routing", () => {
 		const legacy = await workerFetch(new Request("http://localhost/internal/runner-status", { headers: { "x-pim-debug": "debug-token-123456" } }), env);
 		expect(legacy.status).toBe(200);
 		expect(runnerNs.names).toEqual(["runner:o_shard", "runner"]);
+	});
+
+	it("sends the Runner's status read the ingress secret the object asks for, and only after the caller showed both", async () => {
+		const stub = new RecordingStub();
+		const env = envWith({ RUNNER: new RecordingNamespace(stub), PIM_DEBUG_TOKEN: "debug-token-123456", PIM_INGRESS_SECRET: "from-the-proxy" });
+		const read = (headers: Record<string, string>) => workerFetch(new Request("http://localhost/internal/runner-status?ownerId=o_a", { headers }), env);
+		expect((await read({ "x-pim-debug": "debug-token-123456" })).status).toBe(403);
+		expect((await read({ "x-pim-ingress-secret": "from-the-proxy" })).status).toBe(404);
+		expect(stub.calls).toEqual([]);
+		expect((await read({ "x-pim-ingress-secret": "from-the-proxy", "x-pim-debug": "debug-token-123456" })).status).toBe(200);
+		expect(new Headers(stub.calls[0]!.init?.headers).get("x-pim-ingress-secret")).toBe("from-the-proxy");
 	});
 
 	it("does not wake anything after a failed mutating request", async () => {

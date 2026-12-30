@@ -222,7 +222,7 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
  * What a commit's entries say of the conversation's context: its size, and which model answered last. An answer says how large its request was; a compaction or a reset (an entry that
  * names the first entry of the context, its `head`) changes what the context holds, so the context is read again from there.
  */
-async function contextOf(storage: PgPiStorage, conversationId: number, written: readonly EntryRecord[]): Promise<{ contextTokens: number; contextModel?: { provider: string; id: string } } | undefined> {
+export async function contextOf(storage: Pick<PgPiStorage, "scanEntries">, conversationId: number, written: readonly EntryRecord[]): Promise<{ contextTokens: number; contextModel?: { provider: string; id: string } } | undefined> {
 	const marker = written.findLast((entry) => entry.head !== undefined);
 	let tokens: number | undefined;
 	if (marker) {

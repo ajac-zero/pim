@@ -1,3 +1,4 @@
+import type { TranscriptMessage } from "@pim/shared/transcript";
 import { ChatGPT, type ChatGPTOptions } from "./chatgpt.ts";
 import { Agents } from "./agents.ts";
 import { ComputerApps } from "./computer-apps.ts";
@@ -28,6 +29,21 @@ import { Relay } from "./relay.ts";
 import { SignIn } from "./signin.ts";
 
 /** The application's services, built once over one database and one object store. Optional parts (a computer, a coding pool) are simply absent. */
+/**
+ * A chat whose records PostgreSQL does not hold, as one a conversation family keeps in its own Durable Object: what Pim reads of it from whoever does.
+ * The caller has already checked the chat is its owner's.
+ */
+export type KeptChat = {
+	/** A page of the transcript, as Live's snapshot of a chat answers it. */
+	page(options?: { before?: string | null; limit?: number }): Promise<{ messages: (TranscriptMessage & { partial: boolean; uiState: Record<string, unknown> })[]; nextBefore: string | null; queue: unknown[]; liveCursor: string | null }>;
+	/** The newest stored entries, newest first. */
+	entries(limit: number): Promise<{ kind?: string; model?: { role?: string; content?: unknown; directReply?: unknown; stopReason?: string }[] }[]>;
+	/** What became of the message sent with this request id. */
+	submission(requestId: string): Promise<{ status: string; reason?: unknown } | undefined>;
+	/** The status of one of the chat's tasks. */
+	taskStatus(taskId: number): Promise<string | undefined>;
+};
+
 export class App {
 	readonly identity: Identity;
 	readonly conversations: Conversations;
@@ -65,6 +81,8 @@ export class App {
 
 	/** Tells a person's open apps what happened at once (a canvas to open, a file that changed); connected to the bus by the process that has one. */
 	readonly notices = new Notices();
+	/** The chats kept elsewhere than PostgreSQL's runtime tables and projections; undefined for one that is kept there. Unset, every chat is. */
+	keptChats: ((ownerId: string, publicChatId: string) => Promise<KeptChat | undefined>) | undefined;
 
 	constructor(readonly db: Db, store: ObjectStore, opts: { hideSuspended?: boolean; providers?: Partial<Record<ProviderId, ProviderSettings>>; crypto?: EnvelopeCrypto; appKey?: string; fetchTools?: ToolFetcher; exchange?: CodeExchanger; transcripts?: TranscriptSource; chatgpt?: ChatGPTOptions; env?: Record<string, string | undefined>; mcpReplyWaitMs?: number; allowHttpConnectors?: boolean; mailer?: Mailer } = {}) {
 		this.identity = new Identity(db, opts.env ? () => opts.env! : undefined);

@@ -9,6 +9,12 @@ import { R2ObjectStore } from "./r2-objects.ts";
  * no meaning here (workerd has no filesystem) and is ignored.
  */
 export interface WorkerEnv {
+	/** The conversation families (`family:<ownerId>:<partitionId>` objects of `ConversationFamilyDO`); nothing routes chats to them yet. */
+	readonly FAMILY?: WorkerDONamespace;
+	/** Each owner's search index (`search:<ownerId>` objects of `UserIndexDO`). */
+	readonly USER_INDEX?: WorkerDONamespace;
+	/** The queue between a family's export and its owner's index; the Worker's `queue` handler consumes it. */
+	readonly SEARCH_QUEUE?: { send(message: unknown): Promise<unknown> };
 	readonly LIVE_RELAY?: WorkerDONamespace;
 	readonly MAINTENANCE?: WorkerDONamespace;
 	readonly RUNNER?: WorkerDONamespace;
@@ -19,6 +25,8 @@ export interface WorkerEnv {
 	/** This Worker itself, as a service binding: how a Durable Object reaches the Gate isolate's sayings endpoint. */
 	readonly SELF?: { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
 	readonly PIM_PUBLIC_URL?: string;
+	/** `off` keeps new chats on PostgreSQL; chats already in conversation families stay there until handed back (`./family/handback.ts`). */
+	readonly PIM_FAMILY_CHATS?: string;
 	readonly PIM_DATABASE_URL?: string;
 	/** The sandboxd sidecar codemode scripts run on (`services/sandboxd`); unset, codemode cannot run. */
 	readonly PIM_SANDBOXD_URL?: string;

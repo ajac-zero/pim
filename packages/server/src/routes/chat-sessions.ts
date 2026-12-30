@@ -7,7 +7,7 @@
  * a running turn lives in the runtime's inbox; the chat's projection shows it, and a change to a queued message goes to the runtime as a command.
  */
 import { DEFAULT_COMPACTION_POLICY } from "@earendil-works/pi-durable";
-import { fromPerson, isReplyReminder, withoutFileChanges } from "@pim/shared/transcript";
+import { fromPerson, isReplyReminder, type TranscriptMessage, withoutFileChanges } from "@pim/shared/transcript";
 import { checkUiState } from "@pim/ui-lang";
 import { MAX_WIDGETS } from "@pim/shared/widgets";
 import { loadWidgets, widgetRefs } from "../agent-widgets.ts";
@@ -17,7 +17,7 @@ import type { App } from "@pim/app/app";
 import { BadRequestError, CapabilityUnavailableError, ConflictError, NotFoundError } from "@pim/app/errors";
 import { ok, type Route, route } from "@pim/app/http";
 import type { Principal } from "@pim/contracts/identity";
-import { transcriptPage } from "@pim/live/projections/snapshots";
+import { chatPage } from "../chat-pages.ts";
 import { chatActivity } from "./activity.ts";
 import { cacheHitRatio, MAX_TURN_HISTORY, turnHistory } from "./cache-usage.ts";
 import { modelFacts } from "./model.ts";
@@ -57,6 +57,19 @@ export async function sessionView(app: App, p: Principal, id: string) {
  * Null when nothing comes before that message, and undefined when `message` is no such message of the chat.
  */
 async function forkPoint(app: App, p: Principal, chat: string, message: string, before: boolean): Promise<string | null | undefined> {
+	const kept = await app.keptChats?.(p.ownerId, chat);
+	if (kept) {
+		// Read back to the message, then the same choice as below over the pages.
+		let messages: Awaited<ReturnType<typeof kept.page>>["messages"] = [];
+		for (let from: string | null = null; ; ) {
+			const page = await kept.page({ before: from, limit: 200 });
+			messages = [...page.messages.filter((m) => !m.partial), ...messages];
+			const at = messages.findIndex((m) => m.id === message);
+			// What comes just before the message may be on the page before.
+			if ((at > 0 || (at === 0 && !page.nextBefore)) || !page.nextBefore) return forkPointOf(messages, at, before);
+			from = page.nextBefore;
+		}
+	}
 	return app.db.owner(p.ownerId, async (tx) => {
 		const rows = (sql: string, ...values: unknown[]) => tx.query(`SELECT entry_id, message FROM pim_projection.chat_transcript_resolved(public.pim_current_owner_id(), $1) WHERE NOT partial AND ${sql}`, [chat, ...values]).then((r) => r.rows);
 		const found = (await rows("entry_id = $2", message))[0];
@@ -72,6 +85,21 @@ async function forkPoint(app: App, p: Principal, chat: string, message: string, 
 		}
 		return end;
 	});
+}
+
+/** `forkPoint` over a transcript, oldest first, with the message at `at`. */
+function forkPointOf(messages: readonly TranscriptMessage[], at: number, before: boolean): string | null | undefined {
+	const found = messages[at];
+	if (!found || found.role !== (before ? "user" : "assistant")) return undefined;
+	if (before) return messages[at - 1]?.id ?? null;
+	const calls = new Set<string>(found.parts.flatMap((part) => (part.type === "tool-call" ? [part.id] : [])));
+	let end = found.id;
+	for (const next of messages.slice(at + 1, at + 1 + calls.size)) {
+		const result = next.parts[0];
+		if (next.role !== "tool" || result?.type !== "tool-result" || !calls.delete(result.id)) break;
+		end = next.id;
+	}
+	return end;
 }
 
 /** A fork's title: its chat's, numbered after the forks with that title the person still has, as "Trip (fork #2)"; none for a chat without one. */
@@ -95,7 +123,10 @@ const queuedText = (content: QueuedInput["content"]) => (typeof content === "str
 async function changeQueued(app: App, p: Principal, chat: string, id: number, change: "steer" | "cancel" | { text: string }): Promise<void> {
 	await app.identity.authz.enforce(p, "api:write");
 	await sessionView(app, p, chat);
-	const queue = await app.db.owner(p.ownerId, async (tx) => ((await tx.query("SELECT queue FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.queue ?? []) as QueuedInput[]);
+	const kept = await app.keptChats?.(p.ownerId, chat);
+	const queue = kept
+		? ((await kept.page({ limit: 1 })).queue as QueuedInput[])
+		: await app.db.owner(p.ownerId, async (tx) => ((await tx.query("SELECT queue FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.queue ?? []) as QueuedInput[]);
 	const item = queue.find((queued) => queued.id === id);
 	if (!item) throw new ConflictError("The agent has this message already", "not_queued");
 	if (!fromPerson(queuedText(withoutFileChanges(item.content as never) as QueuedInput["content"]))) throw new NotFoundError("No such message of yours is queued");
@@ -308,7 +339,7 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			await app.identity.authz.enforce(p, "api:read");
 			const row = (await app.db.owner(p.ownerId, async (tx) => (await tx.query(`${TASKS} WHERE t.task_id = $1 AND t.started_by = $2`, [params[1]!, chatId(params[0]!)])).rows))[0];
 			if (!row) throw new NotFoundError("No such task");
-			const messages = row.task_chat ? (await transcriptPage(app.db.pool, p.ownerId, row.task_chat as string)).messages : [];
+			const messages = row.task_chat ? (await chatPage(app, p.ownerId, row.task_chat as string)).messages : [];
 			return ok({ ...taskView(row), messages });
 		}),
 		// Asks the model again in a chat whose last request failed. A run held after the failure goes on where it stopped, with the message the person wrote and no second copy of it; one that ended before runs were held is sent that message again. A chat that is not waiting like that says so.
@@ -316,7 +347,7 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const p = await principal();
 			const id = chatId(params[0]!);
 			await sessionView(app, p, id);
-			const messages = (await transcriptPage(app.db.pool, p.ownerId, id)).messages.filter((m) => !m.partial);
+			const messages = (await chatPage(app, p.ownerId, id)).messages.filter((m) => !m.partial);
 			const last = messages.at(-1);
 			// The harness's own delivery reminders are user entries too, but not what the person asked.
 			const asked = messages.findLast((m) => m.role === "user" && !isReplyReminder(m.parts.map((part) => (part.type === "text" ? part.text : "")).join("")));
@@ -335,7 +366,7 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const view = await sessionView(app, p, id);
 			const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT kind FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [id])).rows))[0];
 			if (chat.kind === "visit") throw new BadRequestError("A chat with someone else's agent can't be retried from a message");
-			const messages = (await transcriptPage(app.db.pool, p.ownerId, id)).messages.filter((m) => !m.partial);
+			const messages = (await chatPage(app, p.ownerId, id)).messages.filter((m) => !m.partial);
 			const message = messages.find((m) => m.id === params[1]);
 			const said = message?.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 			if (message?.role !== "user" || !/^\d+$/.test(message.id) || !fromPerson(said ?? "")) throw new BadRequestError("Retry from one of your own messages in this chat");
@@ -460,15 +491,24 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const rows = await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT block, version, state, submitted, updated_at FROM pim_app.ui_states WHERE message_id = $1", [params[0]!])).rows);
 			return ok({ blocks: Object.fromEntries(rows.map((r) => [r.block as string, { version: r.version as number, state: r.state, submitted: r.submitted as boolean, updatedAt: ms(r.updated_at) }])) });
 		}),
-		route("PUT", "/api/messages/:id/ui-state/:block", async ({ app, principal, params, json }) => {
+		route("PUT", "/api/messages/:id/ui-state/:block", async ({ app, principal, params, url, json }) => {
 			const p = await principal();
 			await app.identity.authz.enforce(p, "api:write");
 			const b = await json();
 			if (!Number.isInteger(b.version) || b.version < 0) throw new BadRequestError("version must be the version you last read, 0 for none");
 			if (b.submitted !== undefined && typeof b.submitted !== "boolean") throw new BadRequestError("submitted must be true or false");
 			const [message, block] = [params[0]!, params[1]!];
+			// A message of a chat kept elsewhere is read from whoever keeps it; the page names the chat.
+			const chat = url.searchParams.get("chat");
+			let elsewhere: { message: { parts?: Parameters<typeof uiProgramsOf>[0] } } | undefined;
+			if (chat && /^\d+$/.test(message)) {
+				await sessionView(app, p, chatId(chat));
+				const kept = await app.keptChats?.(p.ownerId, chat);
+				const found = (await kept?.page({ before: String(Number(message) + 1), limit: 1 }))?.messages.find((m) => m.id === message);
+				if (found) elsewhere = { message: { parts: found.parts as Parameters<typeof uiProgramsOf>[0] } };
+			}
 			return app.db.owner(p.ownerId, async (tx) => {
-				const found = (await tx.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND entry_id = $2 LIMIT 1", [p.ownerId, message])).rows[0];
+				const found = elsewhere ?? (await tx.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND entry_id = $2 LIMIT 1", [p.ownerId, message])).rows[0];
 				if (!found) throw new NotFoundError(`No such message ${message}`);
 				// A block the message does not hold has no state; one it does is kept only as its program allows (`checkUiState`: shapes, sizes, at most 32 KB).
 				const program = uiProgramsOf(found.message?.parts ?? []).get(block);

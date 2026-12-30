@@ -84,6 +84,44 @@ describe("owner-scoped relay and task settler", () => {
 		expect(await runtimeCommands(B)).toEqual([`cmd-${B}`]);
 	});
 
+	it("a family on another host that cannot be reached keeps its own commands in order and holds up no other", async () => {
+		const owner = "o_shard_c";
+		const [down, up] = [randomUUID(), randomUUID()];
+		await stack.admin.query("INSERT INTO pim_app.accounts (owner_id, username, status) VALUES ($1, 'shard-c', 'active')", [owner]);
+		for (const partitionId of [down, up]) {
+			const chatId = randomUUID();
+			await stack.admin.query("INSERT INTO pim_app.partitions (owner_id, partition_id) VALUES ($1, $2)", [owner, partitionId]);
+			await stack.admin.query("INSERT INTO pim_app.conversations (public_chat_id, owner_id, partition_id, conversation_id) VALUES ($1, $2, $3, 1)", [chatId, owner, partitionId]);
+			await stack.admin.query("INSERT INTO pim_runtime.partitions (owner_id, partition_id, kind, holder_id, lease_expires_at) VALUES ($1, $2, 'family', 'do:family', 'infinity')", [owner, partitionId]);
+			for (const n of partitionId === down ? [1, 2] : [3]) {
+				await stack.admin.query("INSERT INTO pim_app.accepted_commands (owner_id, command_id, kind, public_chat_id, pi_request_id, payload) VALUES ($1, $2, 'user_message', $3, $2, '{\"content\":\"hi\"}'::jsonb)", [owner, `c${n}`, chatId]);
+				await stack.admin.query("INSERT INTO pim_app.command_inbox (owner_id, command_id) VALUES ($1, $2)", [owner, `c${n}`]);
+			}
+		}
+		let reachable = false;
+		const delivered: string[] = [];
+		const gateway = new CommandRelay({
+			pool: runtimePool,
+			db: stack.runtime,
+			inbox: new PartitionInbox(stack.runtime),
+			directory: new PartitionDirectory(stack.runtime),
+			holder: `worker-runner:${owner}`,
+			ownerId: owner,
+			// One claim at a time, fewer than wait for the family that is down: what was admitted after them is still reached.
+			batch: 1,
+			elsewhere: async (command) => {
+				if (!reachable && command.partitionId === down) throw new Error("unreachable");
+				delivered.push(command.commandId);
+			},
+		});
+
+		expect(await gateway.tick()).toBe(1);
+		expect(delivered).toEqual(["c3"]);
+		reachable = true;
+		expect(await gateway.tick()).toBe(2);
+		expect(delivered).toEqual(["c3", "c1", "c2"]);
+	});
+
 	it("a settler scoped to A ends only A's settled task; an unscoped settler then ends B's", async () => {
 		expect(await settleTasks({ pool: runtimePool, db: stack.runtime, app, ownerId: A })).toBe(true);
 		expect(await taskStatus(A)).toBe("failed");

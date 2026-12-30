@@ -619,12 +619,17 @@ export class V2Link {
         chat.messages = chat.messages.filter((known) => !gone.has(known.id));
         chat.stream = this.#drawn(chat);
       } else if (event.kind === "message" || event.kind === "message.partial") {
-        const { message, partial } = event.data as {
+        const { message, partial, replaces } = event.data as {
           message: V2Message;
           partial: boolean;
+          replaces?: string;
         };
         const m = { ...message, partial };
         if (!partial) {
+          // A snapshot taken mid-answer holds what was written so far, which this takes the place of: kept, it would be drawn again from the cache.
+          if (replaces !== undefined) {
+            chat.messages = chat.messages.filter((k) => k.id !== replaces);
+          }
           if (
             chat.messages.some((known) => known.id === m.id && !known.partial)
           )

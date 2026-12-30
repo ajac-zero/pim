@@ -307,11 +307,12 @@ function UiProgramView({
   if (writer.current === null) {
     writer.current = new UiStateWriter(
       (version, state, submitted) =>
-        pim.saveUiState(messageRef.current as string, blockRef.current, {
-          version,
-          state,
-          submitted,
-        }),
+        pim.saveUiState(
+          messageRef.current as string,
+          blockRef.current,
+          { version, state, submitted },
+          ...(reply.chat ? ([reply.chat] as const) : ([] as const)),
+        ),
       // Submitted from elsewhere: it is as it was submitted here too.
       (stored) => {
         adoptSeeded(

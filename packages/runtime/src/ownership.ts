@@ -299,9 +299,10 @@ export class Steward {
 
 	/**
 	 * Give a partition up while it still has work: the next Runner claims it at once. Used when this Runner drains or
-	 * cannot keep running a partition it holds (the wake intent is persisted before the lease is cleared).
+	 * cannot keep running a partition it holds (the wake intent is persisted before the lease is cleared). With `retryInMs`,
+	 * for a partition that just failed here, it is claimed only after that long unless new work arrives for it.
 	 */
-	async handOff(lease: Lease, reason: string): Promise<void> {
+	async handOff(lease: Lease, reason: string, options: { retryInMs?: number } = {}): Promise<void> {
 		await lease.stopHeartbeat();
 		await this.db.transaction(lease.ownerId, async (client) => {
 			const held = await client.query(
@@ -310,9 +311,10 @@ export class Steward {
 			);
 			if (held.rowCount === 0) return;
 			await client.query(
-				`INSERT INTO ${S}.due_work (owner_id, partition_id, state, activation_seq, reason) VALUES ($1, $2, 'needs_owner', 1, $3)
-				 ON CONFLICT (owner_id, partition_id) DO UPDATE SET state = 'needs_owner', next_due_at = NULL, activation_seq = ${S}.due_work.activation_seq + 1, reason = $3, updated_at = clock_timestamp()`,
-				[lease.ownerId, lease.partitionId, reason],
+				`INSERT INTO ${S}.due_work (owner_id, partition_id, state, next_due_at, activation_seq, reason)
+				 VALUES ($1, $2, CASE WHEN $4::int IS NULL THEN 'needs_owner' ELSE 'quiescent' END, clock_timestamp() + ($4::int * interval '1 millisecond'), 1, $3)
+				 ON CONFLICT (owner_id, partition_id) DO UPDATE SET state = excluded.state, next_due_at = excluded.next_due_at, activation_seq = ${S}.due_work.activation_seq + 1, reason = $3, updated_at = clock_timestamp()`,
+				[lease.ownerId, lease.partitionId, reason, options.retryInMs ?? null],
 			);
 		});
 		lease.lose("handed off");

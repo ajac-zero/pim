@@ -1953,7 +1953,29 @@ export function resetChatRepl(sessionId: string): Promise<{ ok: boolean }> {
   });
 }
 
+/** What `/api/search` answers: matches, and how much of the person's history they can be from. */
+export type MessageSearch = {
+  hits: {
+    chatId: string;
+    title: string;
+    /** Set for a match in a message, with its snippet. */
+    messageId?: string;
+    snippet?: string;
+    archived: boolean;
+  }[];
+  index: {
+    complete: boolean;
+    /** Families the index is behind, by why. */
+    behind: Record<string, number>;
+    /** Older chats the index does not cover. */
+    unindexedChats: number;
+    changesPending: boolean;
+  };
+};
+
 export const pim = {
+  searchMessages: (query: string) =>
+    call<MessageSearch>(`/search?q=${encodeURIComponent(query)}&limit=20`),
   memory: () =>
     call<{
       count: number;
@@ -2033,16 +2055,20 @@ export const pim = {
     call<{ blocks: Record<string, StoredUiState> }>(
       `/messages/${message}/ui-state`,
     ).then((body) => body.blocks),
-  /** Saves a block's state over `version`, the one last read (0 for none); a 409's body has what is kept. */
+  /** Saves a block's state over `version`, the one last read (0 for none); a 409's body has what is kept. `chat` is the message's chat, where it is known. */
   saveUiState: (
     message: string,
     block: string,
     body: { version: number; state: UiState; submitted: boolean },
+    chat?: string,
   ) =>
-    call<StoredUiState>(`/messages/${message}/ui-state/${block}`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
+    call<StoredUiState>(
+      `/messages/${message}/ui-state/${block}${chat ? `?chat=${chat}` : ""}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+      },
+    ),
   readSession: (id: string, responseAt: number) =>
     call<Session>(`/sessions/${id}/read`, {
       method: "POST",

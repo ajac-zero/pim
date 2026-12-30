@@ -18,15 +18,21 @@ import type { ForgeParts } from "./forge-assembly.ts";
 import type { Authenticate, Caller, Handler } from "@pim/forge/http/common";
 import type { Pool } from "pg";
 
-/** Shared chats and exports read the projected transcript a person sees, as that chat's owner; a public link shows `shared`, the part of it the person read. */
-export function projectedTranscripts(pool: Pool): TranscriptSource {
+/** A page of a chat's transcript, as `transcriptPage` answers it. */
+export type TranscriptPages = (ownerId: string, chatId: string, options: { before?: string | null; limit?: number }) => Promise<Awaited<ReturnType<typeof transcriptPage>>>;
+
+/**
+ * Shared chats and exports read the projected transcript a person sees, as that chat's owner; a public link shows `shared`, the part of it the person read.
+ * A host that keeps chats elsewhere than PostgreSQL's projections says where each page comes from (`pages`, such as `chatPage`).
+ */
+export function projectedTranscripts(pool: Pool, pages: TranscriptPages = (ownerId, chatId, options) => transcriptPage(pool, ownerId, chatId, options)): TranscriptSource {
 	const source: TranscriptSource = {
-		read: async (ownerId, chatId, limit) => (await transcriptPage(pool, ownerId, chatId, { limit })).messages,
+		read: async (ownerId, chatId, limit) => (await pages(ownerId, chatId, { limit })).messages,
 		// Page by page back to the first message, so an export is whole however long the chat is.
 		readAll: async (ownerId, chatId) => {
 			const all: unknown[] = [];
 			for (let before: string | null = null; ; ) {
-				const page: Awaited<ReturnType<typeof transcriptPage>> = await transcriptPage(pool, ownerId, chatId, { before, limit: MAX_PAGE });
+				const page: Awaited<ReturnType<typeof transcriptPage>> = await pages(ownerId, chatId, { before, limit: MAX_PAGE });
 				all.unshift(...page.messages);
 				if (!page.nextBefore) return all;
 				before = page.nextBefore;
@@ -65,13 +71,13 @@ export function snapshotRoutes(pool: Pool): Route[] {
 					const summary = row ? summaryOf(row, s.summary) : s.summary;
 					return { ...s, updatedAt: row ? new Date(row.updated_at).getTime() : s.updatedAt, title: row?.title ?? s.title, unread: row?.unread ?? s.unread, ...(row ? { summary } : {}) };
 				});
-				// The projection learns of a chat only when the Runner first commits to it, a moment after the chat is made. Until then a new chat
-				// (a chat that was just made) is listed from the application's own table, so the page opening it finds it.
+				// The projection learns of a chat a moment after the chat is made. Until then a new chat (just made, or still with no row at all) is
+				// listed from the application's own table, so a page finds it whatever has or has not run since.
 				// Tagged chats also load here regardless of age or pagination, retaining their full projected state.
 				// A Done or searched page holds only what was asked for.
 				if (!url.searchParams.has("after") && !done && !query) {
 					const known = new Set(sessions.map((s) => s.chatId));
-					const fresh = await chats("c.deleted_at IS NULL AND (cardinality(c.tags) > 0 OR c.public_chat_id IN (SELECT public_chat_id FROM pim_app.conversations WHERE deleted_at IS NULL AND archived_at IS NULL AND kind = 'normal' AND updated_at > now() - interval '10 minutes' ORDER BY updated_at DESC LIMIT 20)) ORDER BY c.updated_at DESC", []);
+					const fresh = await chats("c.deleted_at IS NULL AND (cardinality(c.tags) > 0 OR c.public_chat_id IN (SELECT n.public_chat_id FROM pim_app.conversations n WHERE n.deleted_at IS NULL AND n.archived_at IS NULL AND n.kind = 'normal' AND (n.updated_at > now() - interval '10 minutes' OR NOT EXISTS (SELECT 1 FROM pim_projection.sidebar_session_projection x WHERE x.owner_id = n.owner_id AND x.chat_id = n.public_chat_id::text)) ORDER BY n.updated_at DESC LIMIT 20)) ORDER BY c.updated_at DESC", []);
 					for (const r of fresh) if (!known.has(r.id) && !kept.has(r.id)) sessions.unshift({
 						chatId: r.id, title: r.title, busy: r.busy, unread: r.unread ?? false, stalled: r.stalled ?? false,
 						updatedAt: new Date(r.updated_at).getTime(),
@@ -90,7 +96,10 @@ export function snapshotRoutes(pool: Pool): Route[] {
 			run: async ({ app, principal, url, params }): Promise<Reply> => {
 				const p = await principal();
 				await app.identity.authz.enforce(p, "api:read");
-				return ok(await transcriptPage(pool, p.ownerId, params[1]!, { kind: params[0] as "chat" | "coding", before: url.searchParams.get("before"), ...(limit(url) === undefined ? {} : { limit: limit(url)! }) }));
+				const page = { before: url.searchParams.get("before"), ...(limit(url) === undefined ? {} : { limit: limit(url)! }) };
+				// A chat kept elsewhere is read from whoever keeps it.
+				const kept = params[0] === "chat" ? await app.keptChats?.(p.ownerId, params[1]!) : undefined;
+				return ok(kept ? await kept.page(page) : await transcriptPage(pool, p.ownerId, params[1]!, { kind: params[0] as "chat" | "coding", ...page }));
 			},
 		},
 	];

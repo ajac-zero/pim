@@ -9,6 +9,9 @@ export const ROOT_SESSION = String(ROOT_CONVERSATION_ID);
 
 export type PartitionKind = "home" | "family";
 
+/** The `holder_id` of a partition whose records live in its own Durable Object, under a lease that never runs out. */
+export const FAMILY_HOLDER = "do:family";
+
 /**
  * Where conversations live. A partition is one conversation family (a conversation and every fork of it); the
  * directory is the only translation between a pi conversation id (or a public chat UUID) and the partition that holds it.

@@ -22,7 +22,7 @@ import { LiveClient, type LiveSocket, type LiveUpdate } from "@pim/shared/live-c
 import { replyOfMessage, replyOfProjected, type TranscriptMessage } from "@pim/shared/transcript";
 import { Miniflare, Response } from "miniflare";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, afterAll, beforeAll, describe, expect, it } from "vitest";
 import { MockSandboxd } from "../../server/test/support/mock-sandboxd.ts";
 import type { FamilyCaller, FamilyReply, FamilyScope, FamilySnapshot } from "../src/do/family.ts";
 import { buildWorker, compatibilityDate } from "./support/build.ts";
@@ -37,9 +37,11 @@ const DRIVER = `export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
 		// To the Gate as a browser sends it, with the Host the page was opened at. Miniflare would put its own address there.
-		if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/")) {
+		if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/") || url.pathname === "/internal/runner-status") {
 			const forwarded = new Request(request);
 			forwarded.headers.set("host", url.host);
+			// As the proxy in front of a deployment does; a Worker with no ingress secret ignores it.
+			forwarded.headers.set("x-pim-ingress-secret", "proxy-secret");
 			return env.PIM.fetch(forwarded);
 		}
 		if (url.pathname === "/maintenance") return env.MAINTENANCE.getByName("maintenance").fetch("http://pim/run", { method: "POST" });
@@ -719,8 +721,8 @@ async function indexed(ownerId: string, query: string): Promise<Hit[]> {
 	return ((await response.json()) as { hits?: Hit[] }).hits ?? [];
 }
 
-async function fault(name: "indexDown" | "queueLost" | "familyDown", on: boolean): Promise<void> {
-	await (await mf.getWorker("pim")).fetch(`http://localhost/__fault?name=${name}&on=${on ? 1 : 0}`);
+async function fault(name: "indexDown" | "queueLost" | "familyDown" | "wakeLost" | "runnerHang" | "familyHang", on: boolean | string): Promise<void> {
+	await (await mf.getWorker("pim")).fetch(`http://localhost/__fault?name=${name}&on=${typeof on === "string" ? on : on ? 1 : 0}`);
 }
 
 const searchState = async (chat: Chat) => (await value(rpc<{ search: SearchState | null }>(chat.scope, "status"))).search;
@@ -2031,6 +2033,147 @@ const fromObject = async (partitionId: string) => (await pool.query<{ n: number 
 		model.onTurn = undefined;
 		expect(await usersAtGate(ada, chat)).toEqual(["a slow commit", "first while unsure", "second while unsure"]);
 		expect(await written(scope)).toBe(seq);
+	});
+});
+
+// ---- commands admitted after a handover: the Gate's own wakes and the objects' own alarms, and nothing woken by hand ----
+
+(adminUrl ? describe : describe.skip)("commands admitted after conversation families were handed back", () => {
+	// As a deployment behind a proxy: search bound, and every request to the Worker carrying the ingress secret.
+	beforeAll(() => setUp({ search: true, asLogin: true, bindings: { PIM_INGRESS_SECRET: "proxy-secret", PIM_DEBUG_TOKEN: "debug-token-123456" } }), 300_000);
+	afterAll(tearDown);
+
+	// A test that fails leaves nothing broken for the next.
+	afterEach(async () => {
+		proxy.failOn = undefined;
+		for (const name of ["wakeLost", "runnerHang", "familyHang"] as const) await fault(name, false);
+	});
+
+	/** What each request to the model was last told. */
+	const asked: string[] = [];
+	beforeAll(() => {
+		model.onTurn = (turn) => {
+			const said = turn.lastUser.split("\n").at(-1)!;
+			asked.push(said);
+			setTimeout(() => turn.finish(`heard ${said}`), 200);
+		};
+	});
+	afterAll(() => void (model.onTurn = undefined));
+
+	/** The chat has the message once, one answer to it, and the model was asked once. */
+	async function answeredOnce(chat: string, text: string): Promise<void> {
+		const ada = people.ada!;
+		await answeredAtGate(ada, chat, `heard ${text}`);
+		await restAtGate(ada, chat);
+		expect((await usersAtGate(ada, chat)).filter((said) => said === text)).toHaveLength(1);
+		expect((await answersOf(ada, chat)).filter((answer) => answer === `heard ${text}`)).toHaveLength(1);
+		expect(asked.filter((said) => said === text)).toHaveLength(1);
+	}
+	const nothingWaits = () =>
+		until("no command to be left waiting", async () => (await pool.query("SELECT 1 FROM pim_app.command_inbox UNION ALL SELECT 1 FROM pim_runtime.command_inbox WHERE done_at IS NULL")).rowCount === 0, 60_000);
+	/** A chat of PostgreSQL's that was a family's, empty until now. */
+	async function movedChat(): Promise<string> {
+		const chat = await newChatAtGate(people.ada!);
+		await handBack(people.ada!, { ownerId: people.ada!.caller.ownerId, partitionId: await partitionOf(chat) });
+		return chat;
+	}
+	const runnerStatus = async () => {
+		const response = await mf.dispatchFetch(`http://localhost/internal/runner-status?ownerId=${people.ada!.caller.ownerId}`, { headers: { "x-pim-debug": "debug-token-123456", "x-pim-ingress-secret": "proxy-secret" } });
+		expect(response.status).toBe(200);
+		return (await response.json()) as { lastError: { message: string } | null; lastStall: { step: string } | null; nextAlarm: number | null };
+	};
+
+	it("answers what is sent to both holders after an empty and a populated family were handed back", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const [empty, other, full] = [await newChatAtGate(ada), await newChatAtGate(ada), await newChatAtGate(ada)];
+		await sendAtGate(ada, full, "first of full");
+		await answeredOnce(full, "first of full");
+		await until("search to find it", async () => (await search(ada, "first of full")).hits.length > 0);
+		await handBack(ada, { ownerId: ada.caller.ownerId, partitionId: await partitionOf(empty) });
+		await sendAtGate(ada, empty, "into the empty one");
+		await answeredOnce(empty, "into the empty one");
+		await handBack(ada, { ownerId: ada.caller.ownerId, partitionId: await partitionOf(full) });
+		await Promise.all([sendAtGate(ada, full, "after the handover"), sendAtGate(ada, other, "still a family")]);
+		await answeredOnce(full, "after the handover");
+		await answeredOnce(other, "still a family");
+		// PostgreSQL's Runner may still hold the one it just answered; no object does.
+		expect(await holderOf(full)).not.toBe("do:family");
+		expect(await holderOf(other)).toBe("do:family");
+		await nothingWaits();
+		// At rest the Runner holds no alarm.
+		await until("the Runner to sleep", async () => (await runnerStatus()).nextAlarm === null, 60_000);
+	});
+
+	it("serves every other chat while one PostgreSQL partition cannot be opened, and answers it once it can", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const [broken, family] = [await movedChat(), await newChatAtGate(ada)];
+		await quiet(2_000);
+		// Only the PostgreSQL Runner's open reads this.
+		proxy.failOn = "owner_id_allocators WHERE owner_id = $1\0";
+		await sendAtGate(ada, broken, "into the broken one");
+		await wait(2_000);
+		await sendAtGate(ada, family, "past the broken one");
+		await answeredOnce(family, "past the broken one");
+		// Tried again now and then, not in a loop (which tried hundreds of times in this long).
+		const before = logged.length;
+		await wait(10_000);
+		expect(logged.slice(before).match(/runner error: relation/g)?.length ?? 0).toBeLessThanOrEqual(5);
+		expect((await runnerStatus()).lastError?.message).toContain("does not exist");
+		proxy.failOn = undefined;
+		await answeredOnce(broken, "into the broken one");
+		await nothingWaits();
+	});
+
+	it("is taken up by its own alarm when the Runner is lost in the middle of a drain", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await movedChat();
+		await quiet(2_000);
+		await fault("runnerHang", true);
+		await sendAtGate(ada, chat, "while the Runner is lost");
+		await until("the command to reach the runtime", async () => (await pool.query("SELECT 1 FROM pim_runtime.command_inbox WHERE done_at IS NULL")).rowCount! > 0);
+		await start({ search: true });
+		await answeredOnce(chat, "while the Runner is lost");
+		await nothingWaits();
+	});
+
+	it("resets a Runner whose drain stopped moving, and finishes what waited behind it", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const [stuck, family] = [await movedChat(), await newChatAtGate(ada)];
+		await quiet(2_000);
+		await fault("runnerHang", "stall");
+		await sendAtGate(ada, stuck, "into a stuck drain");
+		await wait(1_000);
+		await sendAtGate(ada, family, "behind a stuck drain");
+		await answeredOnce(stuck, "into a stuck drain");
+		await answeredOnce(family, "behind a stuck drain");
+		expect((await runnerStatus()).lastStall?.step).toContain("start");
+		await nothingWaits();
+	});
+
+	it("has maintenance make up a wake that never reached the Runner", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const chat = await movedChat();
+		await quiet(2_000);
+		await fault("wakeLost", true);
+		await sendAtGate(ada, chat, "nobody was woken");
+		await wait(3_000);
+		expect(asked).not.toContain("nobody was woken");
+		await fault("wakeLost", false);
+		await answeredOnce(chat, "nobody was woken");
+		await nothingWaits();
+	});
+
+	it("does not let a family that never takes its command hold up another chat", { timeout: 180_000 }, async () => {
+		const ada = people.ada!;
+		const [silent, family] = [await newChatAtGate(ada), await newChatAtGate(ada)];
+		await fault("familyHang", await partitionOf(silent));
+		await sendAtGate(ada, silent, "to a silent family");
+		await sendAtGate(ada, family, "behind a silent family");
+		await answeredOnce(family, "behind a silent family");
+		expect(asked).not.toContain("to a silent family");
+		await fault("familyHang", false);
+		await answeredOnce(silent, "to a silent family");
+		await nothingWaits();
 	});
 });
 

@@ -136,7 +136,9 @@ export async function proxySocket(url: string): Promise<Response> {
 }
 
 /**
- * The built Worker with a few things added for the test. The index, the search queue and the families' reads can be made to fail (`/__fault`):
+ * The built Worker with a few things added for the test. The index, the search queue and the families' reads can be made to fail (`/__fault`), a Runner shard can lose
+ * its wakes or hang as it starts its Runner (`wakeLost`, `runnerHang`: with `stall`, it then gives up on a stuck drain in seconds), and one family can be told to never answer
+ * what is delivered to it (`familyHang`, by partition):
  * the real index then refuses every call, the real queue's deliveries are dropped unread, and a family answers no read of its chats. The family object can be told to lose the confirmation of its next submission's commit: the write reaches
  * SQLite and the real `sync()` runs, then `sync()` rejects, so the object cannot know it landed (workerd itself gives no way to fail a `sync()`). It can also be told to
  * confirm its next commit late, which holds up whatever that commit is part of, such as stopping a run. And it says so
@@ -146,11 +148,24 @@ export const LOSSY_ENTRY = `
 import * as built from "./index.js";
 export * from "./index.js";
 const faults = { indexDown: false, queueLost: false, familyDown: false };
+const wake = built.RunnerDO.prototype.fetch;
+built.RunnerDO.prototype.fetch = async function (request) {
+	if (faults.wakeLost && new URL(request.url).pathname === "/wake") return new Response("lost", { status: 503 });
+	return wake.call(this, request);
+};
+const createRunner = built.RunnerDO.prototype.createRunner;
+built.RunnerDO.prototype.createRunner = function () {
+	if (!faults.runnerHang) return createRunner.call(this);
+	if (faults.runnerHang === "stall") this.stallMs = 3000;
+	faults.runnerHang = false;
+	return new Promise(() => {});
+};
 export default {
 	async fetch(request, env, ctx) {
 		const url = new URL(request.url);
 		if (url.pathname !== "/__fault") return built.default.fetch(request, env, ctx);
-		faults[url.searchParams.get("name")] = url.searchParams.get("on") === "1";
+		const on = url.searchParams.get("on");
+		faults[url.searchParams.get("name")] = on === "1" ? true : on === "0" ? false : on;
 		return new Response("ok");
 	},
 	async queue(batch, env) {
@@ -171,6 +186,11 @@ for (const method of ["page", "snapshot", "liveBounds", "liveRead", "liveResolve
 		return read.apply(this, args);
 	};
 }
+const deliver = built.ConversationFamilyDO.prototype.deliver;
+built.ConversationFamilyDO.prototype.deliver = async function (scope, command) {
+	if (faults.familyHang === scope.partitionId) return new Promise(() => {});
+	return deliver.call(this, scope, command);
+};
 export class ConversationFamilyDO extends built.ConversationFamilyDO {
 	constructor(ctx, env) {
 		super(ctx, env);

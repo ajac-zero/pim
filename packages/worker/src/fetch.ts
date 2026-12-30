@@ -98,7 +98,8 @@ export async function workerFetch(request: Request, env: WorkerEnv, ctx?: Worker
 	if (url.pathname === "/internal/runner-status" && typeof env.PIM_DEBUG_TOKEN === "string" && env.PIM_DEBUG_TOKEN.length >= 16 && request.headers.get("x-pim-debug") === env.PIM_DEBUG_TOKEN) {
 		const ownerId = url.searchParams.get("ownerId") ?? request.headers.get("x-pim-owner-id") ?? undefined;
 		const stub = env.RUNNER?.getByName(runnerNameFor(ownerId));
-		return stub ? stub.fetch("http://pim/status") : json({ error: "no runner" }, 501);
+		// The object asks of every request what the proxy was asked for above: this one is the Worker's own.
+		return stub ? stub.fetch("http://pim/status", { headers: env.PIM_INGRESS_SECRET ? { "x-pim-ingress-secret": env.PIM_INGRESS_SECRET } : {} }) : json({ error: "no runner" }, 501);
 	}
 
 	let response: Response;

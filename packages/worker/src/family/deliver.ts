@@ -8,15 +8,22 @@ import { CommandHeld, type ElsewhereCommand } from "@pim/server/command-relay";
 import { Db as RuntimeDb } from "@pim/runtime/db";
 import { FAMILY_HOLDER } from "@pim/runtime/directory";
 import { PartitionInbox } from "@pim/runtime/signals";
+import { settledWithin } from "@pim/runtime/watchdog";
 import type { WorkerEnv } from "../env.ts";
 import { familyOf } from "./changes.ts";
+
+/** How long a family has to store a command: one that does not answer must not hold up the owner's other chats. */
+const DELIVER_MS = 15_000;
 
 /** A refusal is the family's answer and ends the command; anything thrown leaves it queued. */
 export async function deliverToFamily(env: WorkerEnv, command: ElsewhereCommand): Promise<void> {
 	if (!env.FAMILY) throw new Error("A chat is kept in a conversation family, and FAMILY is not bound");
 	const { ownerId, partitionId, ...delivered } = command;
 	const scope = { ownerId, partitionId, kind: "family" as const };
-	const answer = await familyOf(env, scope).deliver(scope, delivered);
+	const delivering = Promise.resolve(familyOf(env, scope).deliver(scope, delivered));
+	// Delivered again later, it is still taken once: the family stores it by its command id.
+	if (!(await settledWithin(delivering.catch(() => undefined), DELIVER_MS))) throw new Error("A conversation family did not take a command in time");
+	const answer = await delivering;
 	// A family being handed back takes new work once PostgreSQL holds it.
 	if (!answer.ok && answer.code === "family_draining") throw new CommandHeld(answer.message);
 	if (!answer.ok) console.warn("family refused a command", JSON.stringify({ kind: command.kind, commandId: command.commandId, status: answer.status, code: answer.code }));

@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { Projector } from "@pim/live/projections/projector";
-import { PartitionDirectory } from "@pim/runtime/directory";
+import { FAMILY_HOLDER, PartitionDirectory } from "@pim/runtime/directory";
 import { Db as RuntimeDb } from "@pim/runtime/db";
 import { entryMedia } from "@pim/runtime/entry-media";
 import { Runner } from "@pim/runtime/runner";
@@ -18,6 +18,7 @@ import { MemoryEventLog } from "@pim/live/server/log-store";
 import type { Pool } from "pg";
 import { LiveRelayPulse } from "../pulse.ts";
 import { keyringOfEnv, liveRelayBusOf, liveRelayPost, ownerIdOfShardName, runtimeOf, wakeObject } from "../runtime.ts";
+import { ARM_AHEAD_MS, armAlarm } from "../sink/alarm.ts";
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -42,12 +43,17 @@ export interface DrainableRunner {
  * `runner` name is unscoped and drains any owner's work): the Runner, relay, projector and
  * task settler it builds are scoped to its owner, with a per-owner steward holder. A command
  * admission (the Worker's mutating routes), a maintenance pass that admitted work, or an
- * alarm wakes it; it drains in order —
+ * alarm records that there is work; the drain itself runs in the object's alarm, an
+ * invocation of its own, so no caller that gives up takes it along. It drains in order —
  * the projector over the runtime, Forge and chat sources (its pulse bridged to the
  * `LiveRelayDO`, so open sockets hear of the commits), the command relay into the
  * runtime's inboxes, the runtime Runner itself, and the task settler — repeating while
  * a step still finds work, then stopping the Runner and closing its database
- * connections so Neon can suspend. An alarm is armed only when work remains for a retry;
+ * connections so Neon can suspend.
+ *
+ * An alarm is armed before anything runs, so a drain that dies with the object is taken up
+ * again, and a drain that stops making progress resets the object. Afterwards it is armed
+ * only for what PostgreSQL still owes this shard, further apart each time nothing moved;
  * idle is no alarm, no timer and no connection.
  *
  * The Runner it wakes is the real one: `@pim/server`'s agent host (the model catalog from
@@ -63,6 +69,13 @@ export interface DrainableRunner {
  */
 /** The Runner isolate only projects: the relay object, which serves the sockets, learns its replay window from the hints this isolate sends it, so this log holds next to nothing. */
 const runnerLog = (pool: Pool) => new MemoryEventLog({ pool, maxEventsPerTopic: 1, maxBytes: 1_048_576 });
+
+/** The alarm kept armed while a drain runs, and the first wait after one that moved nothing of what is owed. */
+const RETRY_MS = 5_000;
+/** The longest such wait: work that cannot move is tried this often, never in a loop. */
+const MAX_RETRY_MS = 300_000;
+/** A drain that starts and ends no step, hands nothing over and commits nothing for this long is stuck. */
+const STALL_MS = 120_000;
 
 export class RunnerDO extends DurableObject<WorkerEnv> {
 	/** The owner this shard serves, from its name (`runner:<ownerId>`), storage, or its first wake naming one; undefined is the legacy unscoped object, which drains any owner's work. */
@@ -84,6 +97,10 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	/** Set when /wake arrives mid-drain so runRunner breaks its quiet wait immediately and relays newly admitted commands. */
 	#wakeRequested = false;
 	#wakeInterrupt: (() => void) | undefined;
+	/** When the drain under way last moved. */
+	#progressAt = 0;
+	/** See `STALL_MS`. */
+	protected stallMs = STALL_MS;
 
 	constructor(ctx: WorkerDOState, env: WorkerEnv) {
 		super(ctx, env);
@@ -137,9 +154,16 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 
 	/** A timestamped step mark, kept in memory and in storage so `/status` can say where a drain is, or where it stopped. */
 	#mark(step: string): void {
+		this.#progressAt = Date.now();
 		this.#trace.push(`${new Date().toISOString()} ${step}`);
 		if (this.#trace.length > 80) this.#trace.splice(0, this.#trace.length - 80);
 		void this.ctx.storage.put("trace", this.#trace).catch(() => undefined);
+	}
+
+	/** What a step said went wrong, kept for `/status`: a drain that carries on past a failure shows no other sign of it. */
+	#failed(source: string, error: unknown): void {
+		console.error(source, error);
+		void this.ctx.storage.put("lastError", { at: Date.now(), source, message: error instanceof Error ? error.message : String(error) }).catch(() => undefined);
 	}
 
 	async #timed<T>(name: string, run: () => Promise<T>): Promise<T> {
@@ -191,13 +215,13 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					// A resident committed (a streaming partial, busy=true, a reply): project it now,
 					// mid-turn, instead of waiting for runRunner to return and the next drain round.
 					onCommit: (commit) => {
-						this.#lastCommitAt = Date.now();
+						this.#lastCommitAt = this.#progressAt = Date.now();
 						void this.projectSoon(commit).catch(() => undefined);
 					},
 					onEvent: (event) => {
 						if (event.type === "stalled") console.error("runner", `stopped a stalled run in chat ${event.conversationId} of ${event.ownerId}`);
 					},
-					onReport: (error) => console.error("runner", error),
+					onReport: (error) => this.#failed("runner", error),
 				});
 				runnerRef.runner = runner;
 				this.#host = host;
@@ -283,7 +307,10 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			const db = new RuntimeDb(pool);
 			this.#relayDb = db;
 			const inbox = new PartitionInbox(db);
-			this.#relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: this.#ownerId ? `worker-runner:${this.#ownerId}` : "worker-runner", ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), onError: (e) => console.error("relay", e), elsewhere: (command) => deliverToFamily(this.env, command) });
+			this.#relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: this.#ownerId ? `worker-runner:${this.#ownerId}` : "worker-runner", ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), onError: (e) => this.#failed("relay", e), elsewhere: async (command) => {
+				await deliverToFamily(this.env, command);
+				this.#progressAt = Date.now();
+			} });
 		}
 		let handed = 0;
 		let undelivered = false;
@@ -297,6 +324,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		}
 		for (let pass = 0; pass < 100; pass++) {
 			const moved = await this.#relay.tick();
+			this.#progressAt = Date.now();
 			handed += moved;
 			if (moved === 0) break;
 		}
@@ -345,6 +373,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		let more = false;
 		for (let pass = 0; pass < 100; pass++) {
 			more = await settleTasks(options);
+			this.#progressAt = Date.now();
 			if (!more) break;
 		}
 		return more;
@@ -355,6 +384,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		if (this.#draining) return this.#draining;
 		this.#draining = (async (): Promise<DrainSummary> => {
 			await this.#ownerLoaded;
+			// Armed before anything runs: a drain that dies with the object is taken up again by this alarm.
+			await this.ctx.storage.setAlarm(Date.now() + RETRY_MS);
 			this.#mark("drain begin");
 			let projected = 0;
 			let handed = 0;
@@ -402,18 +433,90 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork: moreWork || this.#wakeRequested };
 			this.#mark(`drain end ${JSON.stringify(summary)}`);
 			await this.ctx.storage.put("lastDrain", { at: Date.now(), ...summary }).catch(() => undefined);
-			if (summary.moreWork) await this.ctx.storage.setAlarm(Date.now() + 5_000).catch(() => undefined);
-			else await this.ctx.storage.deleteAlarm().catch(() => undefined);
+			await this.#rearm(summary).catch((error: unknown) => this.#failed("runner alarm", error));
 			await wakeObject(this.env, this.env.MAINTENANCE, "maintenance", "/wake");
 			// Only a drained Runner is stopped: one whose residents are still running (or a fresh /wake arrived during teardown) stays up.
 			if ((this.#runner?.residents.length ?? 0) === 0 && !this.#wakeRequested) await this.#shutdownRunner().catch((error) => console.error("runner shutdown", error));
 			this.#relay = undefined;
 			if (!this.#wakeRequested) await closeWorkerPools("runner").catch(() => undefined);
 			return summary;
-		})().finally(() => {
+		})();
+		const watch = this.#watch();
+		this.#draining = this.#draining.finally(() => {
+			clearInterval(watch);
 			this.#draining = undefined;
 		});
 		return this.#draining;
+	}
+
+	/**
+	 * A step that never ends would hold every later wake behind it. A drain that has not moved for `stallMs` resets the object,
+	 * which ends everything it was doing, and the alarm armed when it began starts over.
+	 */
+	#watch(): ReturnType<typeof setInterval> {
+		this.#progressAt = Date.now();
+		return setInterval(() => {
+			if (Date.now() - this.#progressAt <= this.stallMs) return;
+			this.#progressAt = Date.now();
+			const step = this.#trace.at(-1);
+			console.error("runner drain stalled", step);
+			// Synced first: a reset discards what has not reached the disk.
+			void this.ctx.storage
+				.put("lastStall", { at: Date.now(), step })
+				.then(() => this.ctx.storage.sync())
+				.catch(() => undefined)
+				.then(() => this.ctx.abort("the drain stopped making progress"));
+		}, Math.min(5_000, this.stallMs / 4));
+	}
+
+	/** Arms the alarm for what PostgreSQL still owes this shard, or clears it. */
+	async #rearm(summary: DrainSummary): Promise<void> {
+		const owedAt = await this.owedAt().catch((error: unknown) => {
+			this.#failed("runner owed", error);
+			return Date.now();
+		});
+		const owed = owedAt !== null || summary.moreWork;
+		const moved = summary.handed > 0 || summary.projected > 0 || (this.#runner?.residents.length ?? 0) > 0;
+		// Drains in a row that left work owed and moved none of it: each waits twice as long as the one before.
+		const idle = owed && !moved ? ((await this.ctx.storage.get<number>("idleDrains")) ?? 0) + 1 : 0;
+		await this.ctx.storage.put("idleDrains", idle);
+		// Decided and set with no await between, so that the alarm of a wake that arrives now is not overwritten.
+		if (this.#wakeRequested) await this.ctx.storage.setAlarm(Date.now() + ARM_AHEAD_MS);
+		else if (!owed) await this.ctx.storage.deleteAlarm();
+		else await this.ctx.storage.setAlarm(Math.max(owedAt ?? 0, Date.now() + Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** Math.max(0, idle - 1))));
+	}
+
+	/**
+	 * When PostgreSQL next has work for this shard: a command admitted and not taken, or a partition that needs a Runner or
+	 * comes due. A conversation family's partition counts only while the runtime's inbox holds something to hand it. Null when
+	 * nothing is owed.
+	 */
+	protected async owedAt(): Promise<number | null> {
+		const client = await workerPool(this.env, { name: "runner" }).connect();
+		try {
+			await client.query("BEGIN");
+			await client.query("SELECT set_config('pim.scope', 'all', true)");
+			const { rows } = await client.query<{ at: Date | null }>(
+				`SELECT min(at) AS at FROM (
+					SELECT greatest(available_at, claimed_until) AS at FROM pim_app.command_inbox WHERE $1::text IS NULL OR owner_id = $1
+					UNION ALL
+					SELECT CASE WHEN d.state = 'needs_owner' THEN coalesce(p.lease_expires_at, now()) ELSE greatest(d.next_due_at, p.lease_expires_at) END
+					FROM pim_runtime.due_work d JOIN pim_runtime.partitions p USING (owner_id, partition_id)
+					WHERE ($1::text IS NULL OR d.owner_id = $1) AND p.holder_id IS DISTINCT FROM $2 AND (d.state = 'needs_owner' OR d.next_due_at IS NOT NULL)
+					UNION ALL
+					SELECT now() FROM pim_runtime.command_inbox c JOIN pim_runtime.partitions p USING (owner_id, partition_id)
+					WHERE ($1::text IS NULL OR c.owner_id = $1) AND p.holder_id = $2 AND c.done_at IS NULL
+				) owed`,
+				[this.#ownerId ?? null, FAMILY_HOLDER],
+			);
+			await client.query("COMMIT");
+			return rows[0]?.at?.getTime() ?? null;
+		} catch (error) {
+			await client.query("ROLLBACK").catch(() => undefined);
+			throw error;
+		} finally {
+			client.release();
+		}
 	}
 
 	async alarm(): Promise<void> {
@@ -433,15 +536,14 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			const body = (await request.json().catch(() => ({}))) as { ownerId?: unknown };
 			if (typeof body.ownerId === "string" && body.ownerId) await this.#bindOwner(body.ownerId);
 			this.signalWake();
-			let summary = await this.drain();
-			// If /wake arrived during the previous drain's teardown (after its last relay pass),
-			// #wakeRequested is still true: run a fresh drain immediately so no command is ever stranded.
-			while (this.#wakeRequested) summary = await this.drain();
-			return json({ ok: true, ...summary });
+			// Answered once the work is recorded. The drain runs in the alarm, so a caller that gives up (a Gate's `waitUntil`
+			// ends after 30 seconds) takes nothing with it; one under way hears the wake at once.
+			await armAlarm(this.ctx.storage, Date.now());
+			return json({ ok: true }, 202);
 		}
 		if (url.pathname === "/status") {
 			await this.#ownerLoaded;
-			return json({ draining: this.#draining !== undefined, ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), lastDrain: (await this.ctx.storage.get("lastDrain")) ?? null, trace: this.#trace.length > 0 ? this.#trace : ((await this.ctx.storage.get("trace")) ?? []), nextAlarm: await this.ctx.storage.getAlarm() });
+			return json({ draining: this.#draining !== undefined, ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), lastDrain: (await this.ctx.storage.get("lastDrain")) ?? null, lastError: (await this.ctx.storage.get("lastError")) ?? null, lastStall: (await this.ctx.storage.get("lastStall")) ?? null, trace: this.#trace.length > 0 ? this.#trace : ((await this.ctx.storage.get("trace")) ?? []), nextAlarm: await this.ctx.storage.getAlarm() });
 		}
 		return json({ error: "not found" }, 404);
 	}

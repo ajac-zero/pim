@@ -74,6 +74,8 @@ interface WorkerDOStorage {
 	deleteAlarm(): Promise<void>;
 	/** Drops everything the object stores, its SQLite database included. An armed alarm stays. */
 	deleteAll(): Promise<void>;
+	/** Resolves once what was written has reached the disk. */
+	sync(): Promise<void>;
 	list(options?: { prefix?: string }): Promise<Map<string, unknown>>;
 }
 
@@ -100,6 +102,8 @@ interface WorkerDOState {
 	readonly container?: WorkerContainerLike;
 	/** The object's id: `name` is the name it was addressed by (`getByName`), the per-owner shard key (`runner:<ownerId>`, `live:<ownerId>`); absent or nameless for objects addressed otherwise. */
 	readonly id?: { readonly name?: string };
+	/** Resets the object: what it has under way ends, and its storage and alarm stay. */
+	abort(reason?: string): void;
 	/** Keeps the object's isolate working on a promise nobody waits for. */
 	waitUntil(promise: Promise<unknown>): void;
 	/** Holds the object until the promise settles; how the object loads its state before serving. */

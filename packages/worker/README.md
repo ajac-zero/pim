@@ -39,13 +39,17 @@ an external sidecar.
   `@pim/app`'s `nextMaintenanceDueAt` (the same computation the Node role's timer
   uses), a pass of the portable sweeps when it fires — waking only the Runner shards
   of owners with pending work — and a `/wake` endpoint to
-  reschedule when a trigger changes. Nothing polls.
+  reschedule when a trigger changes. While a command waits to be taken it also looks again
+  30 seconds later and wakes that owner's shard, in case the first wake never arrived.
+  Nothing polls.
 - `src/do/runner.ts` — `RunnerDO`: one shard per owner (`runner:<ownerId>`; the legacy
-  `runner` name is unscoped), woken on command admission or by maintenance, it
-  drains the projector, the command relay, the runtime Runner and the task settler —
-  each scoped to the shard's owner — to
-  idle, bridges live hints to `LiveRelayDO`, arms an alarm only while work remains, and
-  closes its database connections so Neon can suspend. The Runner is the real one:
+  `runner` name is unscoped), woken on command admission or by maintenance. `/wake`
+  records that there is work and answers 202 at once; the drain runs in the object's
+  alarm, so a caller that gives up (a Gate's `waitUntil` ends after 30 seconds) takes
+  nothing with it. A drain takes the projector, the command relay, the runtime Runner and
+  the task settler — each scoped to the shard's owner — to idle, bridges live hints to
+  `LiveRelayDO`, and closes its database connections so Neon can suspend. The Runner is
+  the real one:
   `@pim/server`'s agent host (model catalog, prompt sections, the tool registry) over
   `@pim/runtime`'s durable Runner, codemode on the sandboxd sidecar (`src/codemode.ts`),
   and the
@@ -54,6 +58,17 @@ an external sidecar.
   connection. Forge's coding assembly and the host-operations tools are left out (no
   Docker, no host filesystem, no host daemon in workerd): the coding tools answer that
   they cannot run, and no turn depends on them.
+
+  An alarm is armed before a drain begins, so one lost with its isolate is taken up
+  again. A drain that makes no progress for two minutes resets the object, and that alarm
+  starts over. Afterwards the alarm is armed only for what PostgreSQL still owes the
+  shard, from 5 seconds up to 5 minutes apart while nothing moves. A partition that fails
+  to open is left for 5 seconds (or until new work arrives for it) and holds up no other.
+
+  To see what a shard is doing, set `PIM_DEBUG_TOKEN` (16 characters or more) and read
+  `GET /internal/runner-status?ownerId=o_...` with it in `x-pim-debug`, through the proxy
+  where `PIM_INGRESS_SECRET` is set. `lastError` is the latest failure the drain carried
+  on past, `lastStall` the step a drain stopped at before the object was reset.
 - `src/r2-objects.ts` — `R2ObjectStore`, `ObjectStore` over the `OBJECTS` R2 binding.
   Without the binding, `PIM_S3_*` selects `S3ObjectStore`, so a self-hosted `workerd`
   against MinIO or SeaweedFS behaves identically.

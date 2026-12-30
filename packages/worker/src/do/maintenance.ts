@@ -9,7 +9,7 @@ import { closeWorkerPools, envRecordOf, objectStoreOfEnv, publicUrlOf, workerPoo
 import { eraseFamilies, ownersBehind, relayChatChanges } from "../family/changes.ts";
 import { runtimeOf, wakeRunner } from "../runtime.ts";
 
-/** How long after a hand-over of chat changes is missed maintenance makes it. */
+/** How long after a hand-over of chat changes, or a Runner's wake, is missed maintenance makes it. */
 const RELAY_RETRY_MS = 30_000;
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -72,6 +72,12 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 				return owners.length;
 			});
 		}
+		// A command still waiting: its Runner's wake may never have reached it.
+		await step(async () => {
+			const owners = await this.waitingOwnerIds();
+			for (const owner of owners) await wakeRunner(this.env, owner);
+			return owners.length;
+		});
 		await step(() => trimForgeOutbox(pool));
 		const notified = await step(() =>
 			notifyPass(app, pool, { vapid: vapidFromEnv(record), subject: record.PIM_VAPID_SUBJECT || publicUrlOf(this.env), allowPrivate: record.PIM_PUSH_ALLOW_PRIVATE === "1" }),
@@ -83,8 +89,26 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 	protected async nextDueAt(): Promise<number | null> {
 		const pool = workerPool(this.env, { name: "maintenance" });
 		const due = await nextMaintenanceDueAt(pool, { lookbackMs: LOOKBACK_MS, renewMarginMs: RENEW_MARGIN_MS });
-		if (!this.env.FAMILY || (await ownersBehind(pool)).length === 0) return due;
+		const missed = (await this.waitingOwnerIds()).length > 0 || (this.env.FAMILY && (await ownersBehind(pool)).length > 0);
+		if (!missed) return due;
 		return Math.min(due ?? Number.MAX_SAFE_INTEGER, Date.now() + RELAY_RETRY_MS);
+	}
+
+	/** The owners with a command the Gate admitted that no runtime or conversation family has taken yet. */
+	protected async waitingOwnerIds(): Promise<string[]> {
+		const client = await workerPool(this.env, { name: "maintenance" }).connect();
+		try {
+			await client.query("BEGIN");
+			await client.query("SELECT set_config('pim.scope', 'all', true)");
+			const { rows } = await client.query<{ owner_id: string }>("SELECT DISTINCT owner_id FROM pim_app.command_inbox ORDER BY owner_id LIMIT 500");
+			await client.query("COMMIT");
+			return rows.map((row) => row.owner_id);
+		} catch (error) {
+			await client.query("ROLLBACK").catch(() => undefined);
+			throw error;
+		} finally {
+			client.release();
+		}
 	}
 
 	/**

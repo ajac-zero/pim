@@ -182,6 +182,17 @@ describe("workerFetch routing", () => {
 		expect(runnerNs.names).toEqual(["runner:o_shard", "runner"]);
 	});
 
+	it("sends the Runner's status read the ingress secret the object asks for, and only after the caller showed both", async () => {
+		const stub = new RecordingStub();
+		const env = envWith({ RUNNER: new RecordingNamespace(stub), PIM_DEBUG_TOKEN: "debug-token-123456", PIM_INGRESS_SECRET: "from-the-proxy" });
+		const read = (headers: Record<string, string>) => workerFetch(new Request("http://localhost/internal/runner-status?ownerId=o_a", { headers }), env);
+		expect((await read({ "x-pim-debug": "debug-token-123456" })).status).toBe(403);
+		expect((await read({ "x-pim-ingress-secret": "from-the-proxy" })).status).toBe(404);
+		expect(stub.calls).toEqual([]);
+		expect((await read({ "x-pim-ingress-secret": "from-the-proxy", "x-pim-debug": "debug-token-123456" })).status).toBe(200);
+		expect(new Headers(stub.calls[0]!.init?.headers).get("x-pim-ingress-secret")).toBe("from-the-proxy");
+	});
+
 	it("does not wake anything after a failed mutating request", async () => {
 		const runner = new RecordingStub();
 		const ctx = new FakeExecutionContext();

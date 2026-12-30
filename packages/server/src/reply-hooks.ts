@@ -24,6 +24,7 @@ export type ReplyDeps = {
 	publicUrl: (raw: string) => Promise<URL>;
 	chatOf(conversationId: number | string): Promise<string | null>;
 	principalOf(app: App, chat: string | null): Promise<Principal>;
+	toolResultsOf?: ((conversationId: number | string) => Promise<string>) | undefined;
 };
 
 type Block = { type: string; text?: string };
@@ -60,7 +61,7 @@ async function keepImages(deps: ReplyDeps, conversationId: number | string, show
 	const chat = await deps.chatOf(conversationId);
 	if (!app || !chat) return copies;
 	// What the tools of this chat returned; the old protocol's own results (`send_to_user`'s copies, `ui_state`'s) are not a tool giving an image.
-	const seen = (await runtime.read<{ record: string }>(ownerId, "SELECT record FROM pim_runtime.entries WHERE owner_id = $1 AND conversation_id = $2 AND record LIKE '%\"role\":\"toolResult\"%' AND record NOT LIKE '%\"toolName\":\"send_to_user\"%' AND record NOT LIKE '%\"toolName\":\"ui_state\"%'", [ownerId, conversationId])).rows.map((r) => r.record).join("\n");
+	const seen = deps.toolResultsOf ? await deps.toolResultsOf(conversationId) : (await runtime.read<{ record: string }>(ownerId, "SELECT record FROM pim_runtime.entries WHERE owner_id = $1 AND conversation_id = $2 AND record LIKE '%\"role\":\"toolResult\"%' AND record NOT LIKE '%\"toolName\":\"send_to_user\"%' AND record NOT LIKE '%\"toolName\":\"ui_state\"%'", [ownerId, conversationId])).rows.map((r) => r.record).join("\n");
 	const p = await deps.principalOf(app, chat);
 	for (const url of shown.filter((candidate) => seen.includes(candidate)).slice(0, MAX_REPLY_IMAGES)) {
 		const got = await fetchImage(url, deps.publicUrl, deps.fetch);

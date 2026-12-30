@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -6,6 +7,9 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 const packageRoot = resolve(import.meta.dirname, "../..");
+
+/** The date the Worker deploys with, so the tests run it as it deploys. */
+export const compatibilityDate = /"compatibility_date": "([^"]+)"/.exec(readFileSync(join(packageRoot, "wrangler.jsonc"), "utf8"))![1]!;
 
 /**
  * Builds the Worker exactly as a deploy would, without deploying: `wrangler deploy --dry-run`

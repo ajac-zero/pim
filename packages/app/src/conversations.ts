@@ -120,7 +120,7 @@ export class Conversations {
 			// Whatever wakes a Done chat brings it back to the list, as the person's own message does (`resume`), in the same transaction that accepts the command.
 			if (chatId && WAKES.has(input.kind)) await reopen(tx, chatId);
 			if (input.kind === "fork") {
-				chatId = await fork(tx, p.ownerId, chatId!, uuidFrom(`${p.ownerId}\nfork\n${input.commandId}`), payload.title as string | undefined);
+				chatId = await createFork(tx, p.ownerId, chatId!, uuidFrom(`${p.ownerId}\nfork\n${input.commandId}`), payload.title as string | undefined);
 				result = { forkedChatId: chatId };
 			} else if (input.kind === "abort") {
 				// What the agent waited on from the person is withdrawn with the run: no request is left that nothing can wake.
@@ -475,7 +475,7 @@ export async function createChat(tx: Tx, ownerId: string, input: NewChat, partit
 }
 
 /** A fork stays in its parent's family: pi's fork needs the parent's entries in the same storage. */
-async function fork(tx: Tx, ownerId: string, parentId: string, id: string, title?: string): Promise<string> {
+export async function createFork(tx: Tx, ownerId: string, parentId: string, id: string, title?: string): Promise<string> {
 	const parent = await requireChat(tx, parentId);
 	if (parent.ephemeral_agent) throw new BadRequestError("A temporary agent's chat can't be forked: the temporary agent is not kept.");
 	const chat = await createChat(tx, ownerId, { id, agentId: parent.agent_id, title: title ?? parent.title, kind: "normal" }, parent.partition_id);

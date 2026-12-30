@@ -54,6 +54,8 @@ export type ToolDeps = {
 	toolTimeoutMs?: number | undefined;
 	/** The public id of the chat that a pi conversation is. */
 	chatOf(conversationId: number | string): Promise<string | null>;
+	/** The stored records of a conversation's tool results, when they are not in `pim_runtime` (`AgentHostOptions.records`). */
+	toolResultsOf?: ((conversationId: number | string) => Promise<string>) | undefined;
 };
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
@@ -736,7 +738,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	const registered = guarded.map((t) => stoppable(t, deps.toolTimeoutMs));
 	// One extension for each group of tools, so `codemode` lists them by namespace; the first holds the tools of no group, the prompt's sections and the reply hook.
 	return [
-		defineExtension({ name: "pim", tools: registered.filter((t) => !groupOf(nameOf(t))), sections: [...sections, ...connectors.sections], hooks: [replyHook({ ownerId, runtime, app: deps.app, fetch: fetcher, publicUrl, chatOf: deps.chatOf, principalOf })] }),
+		defineExtension({ name: "pim", tools: registered.filter((t) => !groupOf(nameOf(t))), sections: [...sections, ...connectors.sections], hooks: [replyHook({ ownerId, runtime, app: deps.app, fetch: fetcher, publicUrl, chatOf: deps.chatOf, principalOf, toolResultsOf: deps.toolResultsOf })] }),
 		...TOOL_GROUPS.map((group) => defineExtension({ name: `pim-${group.name}`, namespace: { name: group.name, description: group.description }, tools: registered.filter((t) => groupOf(nameOf(t)) === group) })),
 	];
 }

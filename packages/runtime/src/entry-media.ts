@@ -27,6 +27,9 @@ export const mediaPrefix = (ownerId: string): string => `owners/${ownerId}/media
 
 export const SHA256 = /^[0-9a-f]{64}$/;
 
+/** The pictures a stored entry record names, by their hashes, as `offload` writes them. */
+export const mediaRefsIn = (record: string): string[] => [...record.matchAll(/"mediaRef":\{"sha256":"([0-9a-f]{64})"/g)].map((match) => match[1]!);
+
 type Part = Record<string, unknown>;
 const isImage = (part: unknown): part is Part => typeof part === "object" && part !== null && (part as Part).type === "image";
 const hasInline = (part: Part): boolean => typeof part.data === "string" && part.data !== "";

@@ -11,7 +11,7 @@ import { App } from "@pim/app/app";
 import { Db } from "@pim/app/db";
 import { S3ObjectStore } from "@pim/app/objects";
 import { migrateAll } from "@pim/server/migrate";
-import { buildWorker } from "./support/build.ts";
+import { buildWorker, compatibilityDate } from "./support/build.ts";
 
 /**
  * The end-to-end workerd conformance proof: the wrangler-built bundle in real workerd
@@ -331,7 +331,7 @@ suite("workerd end-to-end conformance", () => {
 			],
 			modulesRoot: dir,
 			compatibilityFlags: ["nodejs_compat"],
-			compatibilityDate: "2025-04-01",
+			compatibilityDate,
 			durableObjects: { LIVE_RELAY: "LiveRelayDO", MAINTENANCE: "MaintenanceDO", RUNNER: "RunnerDO" },
 			...(s3Endpoint ? {} : { r2Buckets: ["OBJECTS"] }),
 			bindings: {

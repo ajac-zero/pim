@@ -164,8 +164,10 @@ export class MemoryEventLog implements EventLog {
 	}
 
 	async bounds(ownerId: string, topic: string): Promise<{ head: number; min: number | null }> {
+		// The topic is read after PostgreSQL answers, so it holds what was appended meanwhile, the first event included.
+		const row = this.#heads ? await this.#heads.row(ownerId, topic) : null;
 		const held = this.#topic(ownerId, topic);
-		const head = this.#heads ? ((await this.#heads.row(ownerId, topic))?.seq ?? 0) : (held?.head ?? 0);
+		const head = this.#heads ? (row?.seq ?? 0) : (held?.head ?? 0);
 		return { head, min: held?.held[0]?.event.seq ?? null };
 	}
 
@@ -186,8 +188,10 @@ export class MemoryEventLog implements EventLog {
 	}
 
 	async resolve(ownerId: string, topic: string, cursor: ProjectionCursor): Promise<Resolved> {
+		// As in `bounds`: the events are taken after PostgreSQL answers.
+		const head = this.#heads ? await this.#heads.row(ownerId, topic) : null;
 		const held = this.#topic(ownerId, topic);
-		return resolveCursor(held?.held.map((entry) => entry.event) ?? [], this.#heads ? await this.#heads.row(ownerId, topic) : null, cursor);
+		return resolveCursor(held?.held.map((entry) => entry.event) ?? [], head, cursor);
 	}
 
 	async clearOwner(ownerId: string): Promise<void> {

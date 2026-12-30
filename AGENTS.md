@@ -11,7 +11,7 @@ Pim is one self-hosted server (`packages/server`, from one image, with one role 
 - `@pim/triggers`: the triggers spec, conditions, validation and time scheduler, and pim-computer's protocol, which the application and the computer's triggers runtime share (`docs/triggers.md`).
 - `@pim/coding`: the coding subsystem that needs no server: workspaces, harnesses, orbs, the git broker, the vault, tools and pools. Its `test/support/` holds fixtures and fakes that Forge's tests use too.
 - `@pim/contracts`: the seams the server's packages share (identity, authorization, the runtime, live and forge seams, platform interfaces, process roles) and the foundation migration. It imports nothing from Pim.
-- `@pim/runtime`: pi-durable's PostgreSQL storage, conversation-family partitions under fenced leases, and the Runner.
+- `@pim/runtime`: pi-durable's PostgreSQL storage (and one for a Durable Object's SQLite, which nothing hosts yet), conversation-family partitions under fenced leases, and the Runner.
 - `@pim/app`: the application: accounts, passkeys, the Gate HTTP API, agents, conversations, approvals, memory, apps, objects, Canvas and Relay. Its migrations are `0200`–`0299`.
 - `@pim/live`: live delivery: PostgreSQL projections, the live event log and the `Live` WebSocket service. Its tests start a private PostgreSQL and NATS when installed (`packages/live/README.md`).
 - `@pim/forge`: coding threads: the pool scheduler, harness ports, grants, the git broker and the model gateway.

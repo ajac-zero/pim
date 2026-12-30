@@ -1,3 +1,4 @@
+import type { Pool } from "pg";
 import { describe, expect, it } from "vitest";
 import type { LiveEvent } from "../src/contracts.ts";
 import { MemoryEventLog } from "../src/server/log-store.ts";
@@ -6,7 +7,50 @@ import { ADA, C1, GRACE, P1 } from "./support/fixtures.ts";
 const TOPIC = `chat:${C1}`;
 const event = (seq: number, patch: Partial<LiveEvent> = {}, version = 1): LiveEvent => ({ topic: TOPIC, seq, cursor: { partitionId: P1, projectionVersion: version, commitSeq: BigInt(seq) }, kind: "message", replaceableKey: null, data: { text: `m${seq}` }, ...patch });
 
+/** A pool whose read of a topic's head answers when the test says, with the newest event's seq it then has. */
+function deferredHead() {
+	let asked!: (answer: (seq: number) => void) => void;
+	const pending = new Promise<(seq: number) => void>((resolve) => (asked = resolve));
+	const query = (sql: string) => {
+		if (!sql.startsWith("SELECT head_seq")) return Promise.resolve({ rows: [] });
+		return new Promise((resolve) => asked((seq) => resolve({ rows: [{ head_seq: String(seq), partition_id: P1, projection_version: 1, commit_seq: String(seq) }] })));
+	};
+	return { pool: { connect: async () => ({ query, release: () => {} }) } as unknown as Pool, pending };
+}
+
 describe("MemoryEventLog", () => {
+	it("sees a topic's first event when it is appended while PostgreSQL is still answering for the head", async () => {
+		const bounding = deferredHead();
+		const first = new MemoryEventLog({ pool: bounding.pool });
+		const bounds = first.bounds(ADA, TOPIC);
+		const answerBounds = await bounding.pending;
+		await first.append(ADA, event(1));
+		answerBounds(1);
+		expect(await bounds).toEqual({ head: 1, min: 1 });
+
+		// The head has moved past the cursor, so only the log itself can place it.
+		const resolving = deferredHead();
+		const second = new MemoryEventLog({ pool: resolving.pool });
+		const resolved = second.resolve(ADA, TOPIC, event(1).cursor);
+		const answerResolve = await resolving.pending;
+		await second.append(ADA, event(1));
+		answerResolve(2);
+		expect(await resolved).toEqual({ seq: 1 });
+	});
+
+	it("still has a gap, or a reset, where PostgreSQL knows of events the log never got", async () => {
+		const answered = async <T>(run: (log: MemoryEventLog) => Promise<T>) => {
+			const head = deferredHead();
+			const read = run(new MemoryEventLog({ pool: head.pool }));
+			(await head.pending)(3);
+			return read;
+		};
+		expect(await answered((log) => log.bounds(ADA, TOPIC))).toEqual({ head: 3, min: null });
+		expect(await answered((log) => log.resolve(ADA, TOPIC, event(1).cursor))).toEqual({ missing: "expired" });
+		expect(await answered((log) => log.resolve(ADA, TOPIC, event(1, {}, 2).cursor))).toEqual({ missing: "projection_version" });
+		expect(await answered((log) => log.resolve(ADA, TOPIC, event(3).cursor))).toEqual({ seq: 3 });
+	});
+
 	it("replays what was appended, in seq order, after a cursor and up to a limit", async () => {
 		const log = new MemoryEventLog();
 		for (const seq of [1, 2, 4, 3, 5]) await log.append(ADA, event(seq));

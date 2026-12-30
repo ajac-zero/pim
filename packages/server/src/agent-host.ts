@@ -107,6 +107,11 @@ export type AgentHostOptions = {
 	codemodeSandbox?: CodemodeSandboxBase | undefined;
 	/** The host-operations tools, offered to an admin's agents; a deployment with no host daemon (workerd) turns them off, and the tools are left out entirely. Default on. */
 	hostops?: boolean | undefined;
+	/**
+	 * Where a partition's conversations are read when PostgreSQL's runtime tables do not hold them, as in a Durable Object that keeps them in its own SQLite: the chat a
+	 * conversation is, and the stored records of the results its tools returned. Absent, both are read from `pim_runtime`.
+	 */
+	records?: { chatOf(conversationId: number | string): Promise<string | null>; toolResultsOf(conversationId: number | string): Promise<string> } | undefined;
 };
 
 /** What the catalog calls a provider the deployment shares with everyone. */
@@ -580,7 +585,7 @@ export function createAgentHost(options: AgentHostOptions) {
 		return held;
 	};
 	const publicChatId = async (ownerId: string, conversationId: number | string): Promise<string | null> =>
-		(await db.read<{ public_chat_id: string }>(ownerId, "SELECT public_chat_id FROM pim_runtime.conversation_partitions WHERE owner_id = $1 AND conversation_id = $2", [ownerId, conversationId])).rows[0]?.public_chat_id ?? null;
+		options.records ? options.records.chatOf(conversationId) : (await db.read<{ public_chat_id: string }>(ownerId, "SELECT public_chat_id FROM pim_runtime.conversation_partitions WHERE owner_id = $1 AND conversation_id = $2", [ownerId, conversationId])).rows[0]?.public_chat_id ?? null;
 
 	/**
 	 * Tracing, when the deployment sends traces: pi's own spans, given to each partition's Harness and to the model calls no chat asked for. The chat a span's conversation is, and the
@@ -845,12 +850,12 @@ export function createAgentHost(options: AgentHostOptions) {
 		});
 	}
 
-	const harnessOptions = async (partition: PartitionContext): Promise<HarnessOptions> => {
+	const harnessOptions = async (partition: Pick<PartitionContext, "ownerId" | "partitionId"> & Partial<PartitionContext>): Promise<HarnessOptions> => {
 		const ownerId = partition.ownerId;
 		const models = await refreshCatalog(ownerId);
 		const metered = meter(limited(failover.wrap(models, ownerId), ownerId), (message, model, task) => void recordCall(ownerId, "background", null, null, `mc_${randomUUID()}`, message, model, undefined, task));
 		const registry = createRegistry();
-		const deps: ToolDeps = { ownerId, partitionId: partition.partitionId, runtime: db, app: options.app, forge: options.forge, relay: options.relay, fetch: bindFetch(options.fetch), now, toolTimeoutMs: options.stallMs?.tool, crypto: options.crypto, allowPrivateConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", chatOf: (conversationId) => publicChatId(ownerId, conversationId) };
+		const deps: ToolDeps = { ownerId, partitionId: partition.partitionId, runtime: db, app: options.app, forge: options.forge, relay: options.relay, fetch: bindFetch(options.fetch), now, toolTimeoutMs: options.stallMs?.tool, crypto: options.crypto, allowPrivateConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", chatOf: (conversationId) => publicChatId(ownerId, conversationId), ...(options.records ? { toolResultsOf: options.records.toolResultsOf } : {}) };
 		const ctx = (conversationId: number | string) => publicChatId(ownerId, conversationId).then((chat) => readContext(ownerId, chat));
 		/** Whether a computer is connected, asked once for the sections of one request. */
 		const computers = new Map<string, Promise<boolean>>();

@@ -59,6 +59,9 @@ interface WorkerWebSocket {
 	readonly readyState: number;
 	readonly bufferedAmount?: number;
 	addEventListener(type: string, callback: (event: { data?: unknown; code?: number; reason?: string }) => void): void;
+	/** Keeps a small value with the socket across hibernation; absent on the fakes of tests that do not use it. */
+	serializeAttachment?(value: unknown): void;
+	deserializeAttachment?(): unknown;
 }
 
 /** A Durable Object's storage: key-value pairs and the one exact-deadline alarm. */
@@ -69,6 +72,8 @@ interface WorkerDOStorage {
 	setAlarm(scheduledTime: number): Promise<void>;
 	getAlarm(): Promise<number | null>;
 	deleteAlarm(): Promise<void>;
+	/** Drops everything the object stores, its SQLite database included. An armed alarm stays. */
+	deleteAll(): Promise<void>;
 	list(options?: { prefix?: string }): Promise<Map<string, unknown>>;
 }
 

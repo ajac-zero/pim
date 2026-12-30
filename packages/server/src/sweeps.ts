@@ -3,6 +3,7 @@ import type { App } from "@pim/app/app";
 import { ForbiddenError, NotFoundError } from "@pim/app/errors";
 import { forgePartitionId } from "./forge-source.ts";
 import type { ObjectStore } from "@pim/contracts/platform";
+import { FAMILY_HOLDER } from "@pim/runtime/directory";
 import { mediaKey } from "@pim/runtime/entry-media";
 import type { Pool } from "pg";
 
@@ -104,14 +105,26 @@ const ERASED_SCHEMAS = ["pim_runtime", "pim_projection", "pim_forge"];
  * the order that lets a failure be tried again: its objects (images, app files, uploads), its rows in the runtime, the projections and Forge, and last
  * the application's own (`purgeOwner`), which also marks the account `deleted`, so an account that is still `deleting` is one not yet fully erased. `beforeErasing` runs
  * first, for what must be undone elsewhere while the rows still say what it is (the native connectors' grants, revoked at their providers; best effort).
+ * `eraseElsewhere` erases what an owner's rows point to outside PostgreSQL and the object store (the Worker's conversation families and search index):
+ * unlike the first it must succeed, or the account is left for the next sweep. Without it, an account with a family in a Durable Object is left alone.
  * Returns the owners finished. Gitea repositories and workspaces Forge made are not reached from here.
  */
-export async function sweepErasures(app: App, pool: Pool, objects: ObjectStore, limit = 5, beforeErasing?: (ownerId: string) => Promise<void>): Promise<string[]> {
+export async function sweepErasures(app: App, pool: Pool, objects: ObjectStore, limit = 5, beforeErasing?: (ownerId: string) => Promise<void>, eraseElsewhere?: (ownerId: string) => Promise<void>): Promise<string[]> {
 	const owners = (await app.db.anonymous(async (tx) => (await tx.query("SELECT owner_id FROM pim_app.accounts WHERE status = 'deleting' ORDER BY status_changed_at LIMIT $1", [limit])).rows)).map((r) => r.owner_id as string);
 	const done: string[] = [];
 	for (const owner of owners) {
 		// What leaves the platform first, while the account's connectors can still be read: its grants at other services (Google's, for the connectors Pim once implemented itself) are revoked, so erasing a person leaves nothing of theirs valid there.
 		await beforeErasing?.(owner).catch((error) => console.error("erasure: revoking grants", owner, error));
+		try {
+			if (eraseElsewhere) await eraseElsewhere(owner);
+			else if ((await app.db.owner(owner, async (tx) => (await tx.query("SELECT 1 FROM pim_runtime.partitions WHERE owner_id = $1 AND holder_id = $2 LIMIT 1", [owner, FAMILY_HOLDER])).rows)).length > 0) {
+				console.error("erasure", owner, "conversation families are kept in Durable Objects; only the Worker can erase them");
+				continue;
+			}
+		} catch (error) {
+			console.error("erasure", owner, error);
+			continue;
+		}
 		const keys = (await app.db.owner(owner, async (tx) => (await tx.query("SELECT key FROM pim_app.objects")).rows)).map((r) => r.key as string);
 		for (const key of keys) await objects.delete(key);
 		const client = await pool.connect();

@@ -1,7 +1,7 @@
 {
   "name": "@pim/runtime",
   "version": "0.1.0",
-  "description": "Pim's portable persistent runtime: a PostgreSQL storage adapter for pi-durable, conversation-family partitioning, fenced ownership and the Runner host. Depends on @pim/shared and never on the Worker.",
+  "description": "Pim's portable persistent runtime: PostgreSQL and Durable Object SQLite storage adapters for pi-durable, conversation-family partitioning, fenced ownership and the Runner host. Depends on @pim/shared and never on the Worker.",
   "private": true,
   "type": "module",
   "license": "FSL-1.1-ALv2",
@@ -23,6 +23,8 @@
   "devDependencies": {
     "@types/node": "^24.19.1",
     "@types/pg": "^8.15.5",
+    "esbuild": "0.28.2",
+    "miniflare": "4.20260730.0",
     "typescript": "^7.0.2",
     "vitest": "^4.1.11"
   }

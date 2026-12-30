@@ -32,7 +32,10 @@ const SYSTEM = [
 	"Use only what the conversation says. If nothing in it is worth remembering, reply with the single word NOTHING.",
 ].join(" ");
 
-type Candidate = { owner_id: string; public_chat_id: string; title: string | null; agent_id: string | null; updated_at: Date };
+// `updated_at` is the chat's revision the nap saw, as text with Postgres's full microsecond precision: a JavaScript
+// `Date` (what the driver makes of a timestamptz) keeps only milliseconds, so writing it back as `napped_at` would
+// leave the chat forever a fraction of a millisecond ahead of its own marker, and due again on every pass.
+type Candidate = { owner_id: string; public_chat_id: string; title: string | null; agent_id: string | null; updated_at: string };
 type Piece = { type?: string; text?: string; name?: string; arguments?: { message?: unknown } };
 
 /** What the person said and what their agent replied, one turn after another (what the agent only thought, its progress notes and its tool calls are left out); a long chat keeps its latest part. */
@@ -76,7 +79,7 @@ export const napMemoryId = (chatId: string) => `m_nap_${createHash("sha256").upd
 export async function napPass(options: NapOptions, failed = new Map<string, number>(), now = Date.now()): Promise<number> {
 	const { pool, db, app } = options;
 	const idle = Number(options.env.PIM_MEMORY_NAP_IDLE_SECONDS ?? 600);
-	const due = (await pool.query<Candidate>("SELECT * FROM pim_app.nap_candidates($1, $2)", [idle, CHATS_PER_PASS + failed.size])).rows.filter((c) => (failed.get(c.public_chat_id) ?? 0) <= now).slice(0, CHATS_PER_PASS);
+	const due = (await pool.query<Candidate>("SELECT owner_id, public_chat_id, title, agent_id, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS updated_at FROM pim_app.nap_candidates($1, $2)", [idle, CHATS_PER_PASS + failed.size])).rows.filter((c) => (failed.get(c.public_chat_id) ?? 0) <= now).slice(0, CHATS_PER_PASS);
 	let written = 0;
 	for (const chat of due) {
 		try {
@@ -105,13 +108,18 @@ export async function napPass(options: NapOptions, failed = new Map<string, numb
 					return own ? ((own.scope as string | null) ?? `agent-${own.id}`) : "everyone";
 				})();
 				if (keep) {
+					// A memory the nap would write unchanged is not rewritten: the row, its `updated_at` in the memory
+					// log and the 0712 trigger it fires are churn for nothing when a chat moved on but what was kept
+					// from it did not change. The chat's marker still advances below, in the same transaction.
+					const title = first.replace(/^[#*\s]+|[*\s]+$/g, "").slice(0, 120);
+					const body = rest.join("\n").trim() || first.trim();
 					await tx.query(
-						"INSERT INTO pim_app.memories (id, owner_id, scope, title, body) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (owner_id, id) DO UPDATE SET scope = $3, title = $4, body = $5, updated_at = now(), deleted_at = NULL",
-						[id, chat.owner_id, scope, first.replace(/^[#*\s]+|[*\s]+$/g, "").slice(0, 120), rest.join("\n").trim() || first.trim()],
+						"INSERT INTO pim_app.memories (id, owner_id, scope, title, body) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (owner_id, id) DO UPDATE SET scope = $3, title = $4, body = $5, updated_at = now(), deleted_at = NULL WHERE memories.scope IS DISTINCT FROM $3 OR memories.title IS DISTINCT FROM $4 OR memories.body IS DISTINCT FROM $5 OR memories.deleted_at IS NOT NULL",
+						[id, chat.owner_id, scope, title, body],
 					);
 				} else await tx.query("UPDATE pim_app.memories SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL", [id]);
 				await tx.query(
-					"INSERT INTO pim_app.chat_naps (owner_id, public_chat_id, napped_at, memory_id) VALUES ($1, $2, $3, $4) ON CONFLICT (owner_id, public_chat_id) DO UPDATE SET napped_at = $3, memory_id = $4",
+					"INSERT INTO pim_app.chat_naps (owner_id, public_chat_id, napped_at, memory_id) VALUES ($1, $2, $3::timestamptz, $4) ON CONFLICT (owner_id, public_chat_id) DO UPDATE SET napped_at = $3::timestamptz, memory_id = $4",
 					[chat.owner_id, chat.public_chat_id, chat.updated_at, keep ? id : null],
 				);
 			});

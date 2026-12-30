@@ -111,15 +111,19 @@ describe("the agent host's model catalog", () => {
 		expect(JSON.stringify(result(bodies[1]).content)).not.toContain("Error:");
 	});
 
-	it("sends no `thinking` parameter to a non-Claude model behind an Anthropic-messages endpoint, which refuses it, and still does to Claude and to a model the person says reasons", async () => {
+	it("sends no `thinking` parameter to a non-Claude model behind an Anthropic-messages endpoint, which refuses it, and still does to Claude", async () => {
 		const bodies: any[] = [];
 		const real = globalThis.fetch;
 		globalThis.fetch = (async (_url: unknown, init?: RequestInit) => (bodies.push(JSON.parse(String(init?.body))), new Response("{}", { status: 500 }))) as typeof fetch;
 		try {
-			// gpt-6.1-sol is in pi-ai's OpenAI catalog as a reasoning model: that is what made the first request fail with "Unknown parameter: 'thinking'".
-			const gateway = compatibleProvider("ai-gateway", "AI Gateway", "http://127.0.0.1:1/anthropic", [{ id: "claude-sonnet-5-5" }, { id: "gpt-6.1-sol" }, { id: "gemini-4-carbon" }, { id: "told-to-think", reasoning: true }], () => "k", "anthropic-messages");
+			// gpt-6.1-sol is in pi-ai's OpenAI catalog as a reasoning model; gpt-6-luna and told-to-think carry the
+			// `reasoning` flag a gateway's model listing records for a model that reasons natively. Neither makes the
+			// Anthropic `thinking` parameter one the endpoint accepts: that flag says the model reasons, not that a
+			// Messages-speaking gateway fronting it forwards Anthropic's parameter (it answered 400, "Unknown
+			// parameter: 'thinking'", for gpt-6-luna, which also silenced the memory nap and tree behind it).
+			const gateway = compatibleProvider("ai-gateway", "AI Gateway", "http://127.0.0.1:1/anthropic", [{ id: "claude-sonnet-5-5" }, { id: "gpt-6.1-sol" }, { id: "gemini-4-carbon" }, { id: "told-to-think", reasoning: true }, { id: "gpt-6-luna", reasoning: true }], () => "k", "anthropic-messages");
 			const context = { messages: [{ role: "user", content: "go", timestamp: 1 }] };
-			const ids = ["claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-carbon", "told-to-think"];
+			const ids = ["claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-carbon", "told-to-think", "gpt-6-luna"];
 			// Both what a chat asks for (a low effort) and what a turn that asks for none sends.
 			for (const options of [{ reasoning: "low" }, {}]) {
 				for (const id of ids) {
@@ -127,18 +131,102 @@ describe("the agent host's model catalog", () => {
 					await (gateway as any).streamSimple(model, context, { apiKey: "k", maxRetries: 0, ...options }).result();
 				}
 			}
+			// The capability the adapter reads: Claude reasons through this transport, the others do not take its parameter.
+			expect(gateway.getModels().map((m: any) => [m.id, m.reasoning])).toEqual([
+				["claude-sonnet-5-5", true],
+				["gpt-6.1-sol", false],
+				["gemini-4-carbon", false],
+				["told-to-think", false],
+				["gpt-6-luna", false],
+			]);
 		} finally {
 			globalThis.fetch = real;
 		}
-		expect(bodies.map((b) => b.model)).toEqual([...["claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-carbon", "told-to-think"], ...["claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-carbon", "told-to-think"]]);
+		expect(bodies.map((b) => b.model)).toEqual([...["claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-carbon", "told-to-think", "gpt-6-luna"], ...["claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-carbon", "told-to-think", "gpt-6-luna"]]);
 		const thinking = (at: number) => bodies[at].thinking;
+		// With an effort asked for, only Claude is sent the parameter.
 		expect(thinking(0)).toBeDefined();
 		expect(thinking(1)).toBeUndefined();
 		expect(thinking(2)).toBeUndefined();
-		expect(thinking(3)).toBeDefined();
-		// With no effort asked for, Claude is told so explicitly and a model that does not take the parameter is told nothing.
-		expect(thinking(5)).toBeUndefined();
+		expect(thinking(3)).toBeUndefined();
+		expect(thinking(4)).toBeUndefined();
+		// With no effort asked for, a model that does not take the parameter is told nothing.
 		expect(thinking(6)).toBeUndefined();
+		expect(thinking(7)).toBeUndefined();
+		expect(thinking(9)).toBeUndefined();
+	});
+
+	it("keeps an explicit reasoning off for a Claude model behind an Anthropic-messages endpoint", async () => {
+		const bodies: any[] = [];
+		const real = globalThis.fetch;
+		globalThis.fetch = (async (_url: unknown, init?: RequestInit) => (bodies.push(JSON.parse(String(init?.body))), new Response("{}", { status: 500 }))) as typeof fetch;
+		try {
+			const gateway = compatibleProvider("ai-gateway", "AI Gateway", "http://127.0.0.1:1/anthropic", [{ id: "claude-sonnet-5-5", reasoning: false }], () => "k", "anthropic-messages");
+			const model = gateway.getModels()[0] as any;
+			expect(model.reasoning).toBe(false);
+			await (gateway as any).streamSimple(model, { messages: [{ role: "user", content: "go", timestamp: 1 }] }, { apiKey: "k", maxRetries: 0, reasoning: "low" }).result();
+		} finally {
+			globalThis.fetch = real;
+		}
+		expect(bodies).toHaveLength(1);
+		expect(bodies[0].thinking).toBeUndefined();
+	});
+
+	it("answers background memory work on a gateway GPT model flagged reasoning, instead of failing on the `thinking` it must not send", async () => {
+		// The gateway as it answered in production: a Messages-shaped request carrying Anthropic's `thinking` for a
+		// GPT model is refused whole (400), so the nap and the tree got no answer at all and no marker could converge.
+		const bodies: any[] = [];
+		const real = globalThis.fetch;
+		const sse = (text: string) =>
+			new Response(
+				[
+					["message_start", { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "gpt-6-luna", content: [], stop_reason: null, usage: { input_tokens: 4, output_tokens: 0 } } }],
+					["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }],
+					["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }],
+					["content_block_stop", { type: "content_block_stop", index: 0 }],
+					["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }],
+					["message_stop", { type: "message_stop" }],
+				]
+					.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)
+					.join(""),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body));
+			bodies.push(body);
+			if ("thinking" in body) return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "Unknown parameter: 'thinking'." } }), { status: 400, headers: { "content-type": "application/json" } });
+			return sse(body.model === "gpt-6-luna" ? "Alpha title\nAlpha body" : "Sum 0-1");
+		}) as typeof fetch;
+		const db = {
+			read: async (_owner: string, sql: string) => {
+				if (sql.includes("runner_providers"))
+					return {
+						rows: [
+							{
+								p: [
+									{
+										id: "ai-gateway",
+										kind: "openai_compatible",
+										config: { name: "AI Gateway", url: "http://127.0.0.1:1/anthropic", api: "anthropic-messages", models: [{ id: "gpt-6-luna", reasoning: true }, { id: "claude-sonnet-5-5" }] },
+										secret: null,
+									},
+								],
+							},
+						],
+					};
+				if (sql.includes("runner_utility_model")) return { rows: [{ m: { provider: "ai-gateway", id: "gpt-6-luna" } }] };
+				return { rows: [] };
+			},
+		} as unknown as RuntimeDb;
+		try {
+			const host = createAgentHost({ db, env: {} });
+			expect(await host.complete("o_ada", "You keep memory.", "Chat: hi\n\nPerson: I like tea.", undefined, "memoryNap")).toBe("Alpha title\nAlpha body");
+			expect(await host.complete("o_ada", "You compress memory.", "Compress memories #0-1", 200, "memoryTree")).toBe("Alpha title\nAlpha body");
+		} finally {
+			globalThis.fetch = real;
+		}
+		expect(bodies.map((b) => b.model)).toEqual(["gpt-6-luna", "gpt-6-luna"]);
+		for (const body of bodies) expect(body).not.toHaveProperty("thinking");
 	});
 
 	it("sends a gateway's non-Claude model tool schemas Vertex takes, and Claude's as the tool gave them", async () => {

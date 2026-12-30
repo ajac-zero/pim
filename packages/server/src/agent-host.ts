@@ -260,6 +260,7 @@ function messagesProvider(id: string, name: string, baseUrl: string, models: Con
 			const catalogued = known.get(m.id) as any;
 			const { supportsMidConvoEffort: _e, supportsMidConvoSystemMessages: _s, supportsMidConvoToolChanges: _t, allowedFallbackModels: _f, ...compat } = catalogued?.compat ?? {};
 			const shape = described(m, 200_000);
+			const claude = Boolean(catalogued) || /^(anthropic\/)?claude/i.test(m.id);
 			return {
 				id: m.id,
 				name: m.name ?? m.id,
@@ -267,9 +268,15 @@ function messagesProvider(id: string, name: string, baseUrl: string, models: Con
 				provider: id,
 				baseUrl,
 				...shape,
-				// `thinking` is Anthropic's request parameter: pi-ai sends it (to turn thinking on, or `{type: "disabled"}`) for every model it believes reasons, and an endpoint that fronts another maker's model
-				// refuses it (OpenAI's: "Unknown parameter: 'thinking'"). `described` takes `reasoning` from any maker's catalog, so here a model that is not Claude reasons only when the person said so.
-				reasoning: m.reasoning ?? (catalogued || /^(anthropic\/)?claude/i.test(m.id) ? shape.reasoning : false),
+				// `thinking` is Anthropic's request parameter, so only a Claude model behind this transport takes it:
+				// pi-ai sends it (on, or `{type: "disabled"}` when no effort was asked for) for every model it believes
+				// reasons, and an endpoint fronting another maker's model refuses the whole request for it ("Unknown
+				// parameter: 'thinking'"), however the model reasons on its own API. The `reasoning` flag a listing or
+				// another maker's catalog records says a model reasons natively; it is not evidence this endpoint
+				// forwards Anthropic's parameter, so it decides nothing here for a model that is not Claude. For Claude
+				// it still does (an explicit off stays off, the catalog's shape otherwise), and a person's chosen effort
+				// still reaches another maker's model on its native transport, never as this parameter.
+				reasoning: claude ? (m.reasoning ?? shape.reasoning) : false,
 				...(catalogued ? { compat, ...(catalogued.thinkingLevelMap ? { thinkingLevelMap: catalogued.thinkingLevelMap } : {}) } : {}),
 			};
 		}),

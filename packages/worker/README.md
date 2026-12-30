@@ -40,7 +40,8 @@ an external sidecar.
   uses), a pass of the portable sweeps when it fires — waking only the Runner shards
   of owners with pending work — and a `/wake` endpoint to
   reschedule when a trigger changes. While a command waits to be taken it also looks again
-  30 seconds later and wakes that owner's shard, in case the first wake never arrived.
+  30 seconds later and wakes that owner's shard, in case the first wake never arrived;
+  it takes owners in turn, 500 a pass, and leaves a command that is not due yet.
   Nothing polls.
 - `src/do/runner.ts` — `RunnerDO`: one shard per owner (`runner:<ownerId>`; the legacy
   `runner` name is unscoped), woken on command admission or by maintenance. `/wake`
@@ -68,7 +69,9 @@ an external sidecar.
   To see what a shard is doing, set `PIM_DEBUG_TOKEN` (16 characters or more) and read
   `GET /internal/runner-status?ownerId=o_...` with it in `x-pim-debug`, through the proxy
   where `PIM_INGRESS_SECRET` is set. `lastError` is the latest failure the drain carried
-  on past, `lastStall` the step a drain stopped at before the object was reset.
+  on past: where it happened, a category, a code where there is a known one (PostgreSQL's
+  SQLSTATE, a network code) and the time. `lastStall` is the step a drain stopped at before
+  the object was reset. The errors' own words are in the Worker's log only.
 - `src/r2-objects.ts` — `R2ObjectStore`, `ObjectStore` over the `OBJECTS` R2 binding.
   Without the binding, `PIM_S3_*` selects `S3ObjectStore`, so a self-hosted `workerd`
   against MinIO or SeaweedFS behaves identically.

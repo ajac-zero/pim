@@ -77,6 +77,24 @@ const MAX_RETRY_MS = 300_000;
 /** A drain that starts and ends no step, hands nothing over and commits nothing for this long is stuck. */
 const STALL_MS = 120_000;
 
+/** What `/status` says of a failure: a kind and a code of known shape, never the error's own words, which can quote what a provider, PostgreSQL or the network sent. */
+type Failure = { readonly category: "database" | "network" | "timeout" | "limit" | "other"; readonly code?: string };
+
+const NETWORK_CODES: ReadonlySet<string> = new Set(["EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENOTFOUND", "EPIPE"]);
+
+/** The error's words are read only to choose among the categories. */
+function failureOf(error: unknown): Failure {
+	const { name, code, severity, message } = (error ?? {}) as { name?: unknown; code?: unknown; severity?: unknown; message?: unknown };
+	if (typeof code === "string" && NETWORK_CODES.has(code)) return { category: "network", code };
+	// `pg` sets `severity` on what PostgreSQL itself refused, and its code is the five-character SQLSTATE.
+	if (typeof severity === "string" && typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return { category: "database", code };
+	const said = typeof message === "string" ? message : "";
+	if (/too many (subrequests|open connections)/i.test(said)) return { category: "limit" };
+	if (code === "ETIMEDOUT" || name === "TimeoutError" || /timeout|timed out/i.test(said)) return { category: "timeout" };
+	if (/network|connection (terminated|lost|closed)/i.test(said)) return { category: "network" };
+	return { category: "other" };
+}
+
 export class RunnerDO extends DurableObject<WorkerEnv> {
 	/** The owner this shard serves, from its name (`runner:<ownerId>`), storage, or its first wake naming one; undefined is the legacy unscoped object, which drains any owner's work. */
 	#ownerId: string | undefined;
@@ -111,6 +129,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			.blockConcurrencyWhile(async () => {
 				if (this.#ownerId === undefined) this.#ownerId = (await ctx.storage.get<string>("ownerId").catch(() => undefined)) ?? undefined;
 				if (this.#ownerId !== undefined) await ctx.storage.put("ownerId", this.#ownerId).catch(() => undefined);
+				// Where an earlier Worker kept errors as they were worded.
+				for (const key of ["trace", "lastError", "lastStall"]) await ctx.storage.delete(key).catch(() => undefined);
 			})
 			.catch(() => undefined);
 	}
@@ -157,13 +177,13 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		this.#progressAt = Date.now();
 		this.#trace.push(`${new Date().toISOString()} ${step}`);
 		if (this.#trace.length > 80) this.#trace.splice(0, this.#trace.length - 80);
-		void this.ctx.storage.put("trace", this.#trace).catch(() => undefined);
+		void this.ctx.storage.put("steps", this.#trace).catch(() => undefined);
 	}
 
-	/** What a step said went wrong, kept for `/status`: a drain that carries on past a failure shows no other sign of it. */
-	#failed(source: string, error: unknown): void {
+	/** The latest failure a drain carried on past, kept for `/status`, which would show no other sign of it. The error itself goes to the Worker's log only. */
+	#failed(source: "runner" | "relay" | "owed" | "alarm", error: unknown): void {
 		console.error(source, error);
-		void this.ctx.storage.put("lastError", { at: Date.now(), source, message: error instanceof Error ? error.message : String(error) }).catch(() => undefined);
+		void this.ctx.storage.put("failure", { at: Date.now(), source, ...failureOf(error) }).catch(() => undefined);
 	}
 
 	async #timed<T>(name: string, run: () => Promise<T>): Promise<T> {
@@ -174,7 +194,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			this.#mark(`${name} ok ${Date.now() - started}ms`);
 			return result;
 		} catch (error) {
-			this.#mark(`${name} FAILED ${Date.now() - started}ms: ${error instanceof Error ? error.message : String(error)}`);
+			const { category, code } = failureOf(error);
+			this.#mark(`${name} FAILED ${Date.now() - started}ms: ${category}${code ? ` ${code}` : ""}`);
 			throw error;
 		}
 	}
@@ -433,7 +454,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork: moreWork || this.#wakeRequested };
 			this.#mark(`drain end ${JSON.stringify(summary)}`);
 			await this.ctx.storage.put("lastDrain", { at: Date.now(), ...summary }).catch(() => undefined);
-			await this.#rearm(summary).catch((error: unknown) => this.#failed("runner alarm", error));
+			await this.#rearm(summary).catch((error: unknown) => this.#failed("alarm", error));
 			await wakeObject(this.env, this.env.MAINTENANCE, "maintenance", "/wake");
 			// Only a drained Runner is stopped: one whose residents are still running (or a fresh /wake arrived during teardown) stays up.
 			if ((this.#runner?.residents.length ?? 0) === 0 && !this.#wakeRequested) await this.#shutdownRunner().catch((error) => console.error("runner shutdown", error));
@@ -462,7 +483,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			console.error("runner drain stalled", step);
 			// Synced first: a reset discards what has not reached the disk.
 			void this.ctx.storage
-				.put("lastStall", { at: Date.now(), step })
+				.put("stall", { at: Date.now(), step })
 				.then(() => this.ctx.storage.sync())
 				.catch(() => undefined)
 				.then(() => this.ctx.abort("the drain stopped making progress"));
@@ -472,7 +493,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	/** Arms the alarm for what PostgreSQL still owes this shard, or clears it. */
 	async #rearm(summary: DrainSummary): Promise<void> {
 		const owedAt = await this.owedAt().catch((error: unknown) => {
-			this.#failed("runner owed", error);
+			this.#failed("owed", error);
 			return Date.now();
 		});
 		const owed = owedAt !== null || summary.moreWork;
@@ -543,7 +564,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		}
 		if (url.pathname === "/status") {
 			await this.#ownerLoaded;
-			return json({ draining: this.#draining !== undefined, ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), lastDrain: (await this.ctx.storage.get("lastDrain")) ?? null, lastError: (await this.ctx.storage.get("lastError")) ?? null, lastStall: (await this.ctx.storage.get("lastStall")) ?? null, trace: this.#trace.length > 0 ? this.#trace : ((await this.ctx.storage.get("trace")) ?? []), nextAlarm: await this.ctx.storage.getAlarm() });
+			return json({ draining: this.#draining !== undefined, ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), lastDrain: (await this.ctx.storage.get("lastDrain")) ?? null, lastError: (await this.ctx.storage.get("failure")) ?? null, lastStall: (await this.ctx.storage.get("stall")) ?? null, trace: this.#trace.length > 0 ? this.#trace : ((await this.ctx.storage.get("steps")) ?? []), nextAlarm: await this.ctx.storage.getAlarm() });
 		}
 		return json({ error: "not found" }, 404);
 	}

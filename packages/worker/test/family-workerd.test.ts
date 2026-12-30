@@ -25,7 +25,10 @@ import pg from "pg";
 import { afterEach, afterAll, beforeAll, describe, expect, it } from "vitest";
 import { MockSandboxd } from "../../server/test/support/mock-sandboxd.ts";
 import type { FamilyCaller, FamilyReply, FamilyScope, FamilySnapshot } from "../src/do/family.ts";
+import { MaintenanceDO } from "../src/do/maintenance.ts";
+import { closeWorkerPools } from "../src/env.ts";
 import { buildWorker, compatibilityDate } from "./support/build.ts";
+import { FakeDOContext } from "./support/fakes.ts";
 import { LOSSY_ENTRY, PostgresProxy, proxySocket, StandInModel, StandInService } from "./support/family.ts";
 
 const adminUrl = process.env.PIM_WORKERD_E2E_DATABASE_URL ?? process.env.PIM_V2_PG_URL;
@@ -2080,7 +2083,7 @@ const fromObject = async (partitionId: string) => (await pool.query<{ n: number 
 	const runnerStatus = async () => {
 		const response = await mf.dispatchFetch(`http://localhost/internal/runner-status?ownerId=${people.ada!.caller.ownerId}`, { headers: { "x-pim-debug": "debug-token-123456", "x-pim-ingress-secret": "proxy-secret" } });
 		expect(response.status).toBe(200);
-		return (await response.json()) as { lastError: { message: string } | null; lastStall: { step: string } | null; nextAlarm: number | null };
+		return (await response.json()) as { lastError: { source: string; category: string; code?: string } | null; lastStall: { step: string } | null; nextAlarm: number | null };
 	};
 
 	it("answers what is sent to both holders after an empty and a populated family were handed back", { timeout: 180_000 }, async () => {
@@ -2118,7 +2121,8 @@ const fromObject = async (partitionId: string) => (await pool.query<{ n: number 
 		const before = logged.length;
 		await wait(10_000);
 		expect(logged.slice(before).match(/runner error: relation/g)?.length ?? 0).toBeLessThanOrEqual(5);
-		expect((await runnerStatus()).lastError?.message).toContain("does not exist");
+		// PostgreSQL's code for a relation that is not there, and nothing of what it said.
+		expect((await runnerStatus()).lastError).toEqual({ at: expect.any(Number), source: "runner", category: "database", code: "42P01" });
 		proxy.failOn = undefined;
 		await answeredOnce(broken, "into the broken one");
 		await nothingWaits();
@@ -2174,6 +2178,49 @@ const fromObject = async (partitionId: string) => (await pool.query<{ n: number 
 		await fault("familyHang", false);
 		await answeredOnce(silent, "to a silent family");
 		await nothingWaits();
+	});
+});
+
+// ---- maintenance's sweep for commands whose wake was lost, read as the deployment's login ----
+
+(adminUrl ? describe : describe.skip)("maintenance's look for commands still waiting", () => {
+	beforeAll(() => setUp({ asLogin: true }), 300_000);
+	afterAll(async () => {
+		await closeWorkerPools("maintenance");
+		await tearDown();
+	});
+
+	class Probe extends MaintenanceDO {
+		owners = (limit: number) => this.waitingOwnerIds(limit);
+		next = () => this.nextDueAt();
+	}
+	/** A command of this owner's, waiting since now, claimed or put off by `later` seconds. */
+	async function waiting(person: Person, later: { claimed?: number; available?: number } = {}): Promise<void> {
+		const ownerId = person.caller.ownerId;
+		const chat = await app.conversations.create(person.caller, {});
+		await pool.query("INSERT INTO pim_app.accepted_commands (owner_id, command_id, kind, public_chat_id, pi_request_id, payload) VALUES ($1, $2::text, 'user_message', $2::uuid, $2::text, '{}'::jsonb)", [ownerId, chat]);
+		await pool.query("INSERT INTO pim_app.command_inbox (owner_id, command_id, available_at, claimed_until) VALUES ($1, $2, now() + make_interval(secs => $3), now() + make_interval(secs => $4::int))", [ownerId, chat, later.available ?? 0, later.claimed ?? null]);
+	}
+
+	it("gets to every owner though the first ones never move, and leaves a command that is not due until it is", { timeout: 120_000 }, async () => {
+		const probe = new Probe(new FakeDOContext() as never, { PIM_DATABASE_URL: databaseUrl });
+		const owners = [];
+		for (const name of ["wim", "wren", "wyn", "cleo", "lark"]) owners.push(await newPerson(name));
+		const [claimed, later] = owners.splice(3) as [Person, Person];
+		owners.sort((a, b) => (a.caller.ownerId < b.caller.ownerId ? -1 : 1));
+		for (const person of owners) await waiting(person);
+		await waiting(claimed, { claimed: 3_600 });
+		await waiting(later, { available: 7_200 });
+		const [first, second, third] = owners.map((person) => person.caller.ownerId);
+		// Nothing is taken between passes, as with commands that fail for good.
+		expect([await probe.owners(2), await probe.owners(2), await probe.owners(2)]).toEqual([[first, second], [third, first], [second, third]]);
+		expect((await probe.next())! - Date.now()).toBeLessThanOrEqual(30_000);
+
+		await pool.query("DELETE FROM pim_app.command_inbox WHERE owner_id = ANY($1)", [[first, second, third]]);
+		expect(await probe.owners(2)).toEqual([]);
+		const until_ = (await probe.next())! - Date.now();
+		expect(until_).toBeGreaterThan(3_500_000);
+		expect(until_).toBeLessThanOrEqual(3_600_000);
 	});
 });
 

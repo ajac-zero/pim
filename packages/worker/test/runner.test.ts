@@ -211,6 +211,30 @@ describe("RunnerDO", () => {
 		expect(ctx.storage.alarm).toBeNull();
 	});
 
+	it("says what kind of failure it was, and never keeps or returns the error's own words", async () => {
+		const ctx = new FakeDOContext();
+		const words = "SENSITIVE-DETAIL";
+		// As a Worker before this one left them.
+		await ctx.storage.put("trace", [`relay FAILED 1ms: ${words}`]);
+		await ctx.storage.put("lastError", { message: words });
+		class FailingRunnerDO extends TestRunnerDO {
+			protected override settle(): Promise<boolean> {
+				return Promise.reject(Object.assign(new Error(`permission denied for table ${words}`), { code: "42501", severity: "ERROR" }));
+			}
+			protected override owedAt(): Promise<number | null> {
+				// A code of no known kind is not passed on either.
+				return Promise.reject(Object.assign(new Error(`Network connection lost: ${words}`), { code: words }));
+			}
+		}
+		const runner = new FailingRunnerDO(ctx as never, {});
+		await runner.drain();
+		const status = (await (await runner.fetch(new Request("http://runner/status"))).json()) as { lastError: unknown; trace: string[] };
+		expect(JSON.stringify(status)).not.toContain(words);
+		expect(JSON.stringify([...ctx.storage.entries])).not.toContain(words);
+		expect(status.lastError).toEqual({ at: expect.any(Number), source: "owed", category: "network" });
+		expect(status.trace).toContainEqual(expect.stringMatching(/settle FAILED \d+ms: database 42501$/));
+	});
+
 	it("resets itself when a drain stops moving, with the alarm that takes the work up again already armed", async () => {
 		const ctx = new FakeDOContext();
 		class StuckRunnerDO extends TestRunnerDO {
@@ -224,7 +248,7 @@ describe("RunnerDO", () => {
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		expect(ctx.aborts.length).toBeGreaterThan(0);
 		expect(ctx.storage.alarm).not.toBeNull();
-		expect(await ctx.storage.get("lastStall")).toMatchObject({ step: expect.stringContaining("settle start") });
+		expect(await ctx.storage.get("stall")).toMatchObject({ step: expect.stringContaining("settle start") });
 	});
 
 	it("interrupts an active quiet wait immediately when /wake arrives mid-drain", async () => {

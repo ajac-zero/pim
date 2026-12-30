@@ -11,6 +11,8 @@ import { runtimeOf, wakeRunner } from "../runtime.ts";
 
 /** How long after a hand-over of chat changes, or a Runner's wake, is missed maintenance makes it. */
 const RELAY_RETRY_MS = 30_000;
+/** Owners one pass wakes for commands still waiting; the next pass goes on from there. */
+const WAKE_LIMIT = 500;
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -75,7 +77,7 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 		// A command still waiting: its Runner's wake may never have reached it.
 		await step(async () => {
 			const owners = await this.waitingOwnerIds();
-			for (const owner of owners) await wakeRunner(this.env, owner);
+			await this.#wakeShards(owners);
 			return owners.length;
 		});
 		await step(() => trimForgeOutbox(pool));
@@ -89,20 +91,45 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 	protected async nextDueAt(): Promise<number | null> {
 		const pool = workerPool(this.env, { name: "maintenance" });
 		const due = await nextMaintenanceDueAt(pool, { lookbackMs: LOOKBACK_MS, renewMarginMs: RENEW_MARGIN_MS });
-		const missed = (await this.waitingOwnerIds()).length > 0 || (this.env.FAMILY && (await ownersBehind(pool)).length > 0);
-		if (!missed) return due;
-		return Math.min(due ?? Number.MAX_SAFE_INTEGER, Date.now() + RELAY_RETRY_MS);
+		const waiting = await this.waitingDueAt();
+		const behind = this.env.FAMILY && (await ownersBehind(pool)).length > 0;
+		const retry = Date.now() + RELAY_RETRY_MS;
+		const times = [due, behind ? retry : null, waiting === null ? null : Math.max(waiting, retry)].filter((time) => time !== null);
+		return times.length === 0 ? null : Math.min(...times);
 	}
 
-	/** The owners with a command the Gate admitted that no runtime or conversation family has taken yet. */
-	protected async waitingOwnerIds(): Promise<string[]> {
+	/**
+	 * Owners with a command the Gate admitted, not yet taken, that is due and that no relay has claimed. Those after the ones
+	 * named last time come first, so that owners whose commands never move cannot keep the others from their turn.
+	 */
+	protected async waitingOwnerIds(limit = WAKE_LIMIT): Promise<string[]> {
+		const after = (await this.ctx.storage.get<string>("waitingAfter")) ?? "";
+		const rows = await this.#acrossOwners<{ owner_id: string }>(
+			`SELECT owner_id FROM (
+				SELECT DISTINCT owner_id FROM pim_app.command_inbox WHERE available_at <= now() AND (claimed_until IS NULL OR claimed_until < now())
+			) waiting ORDER BY owner_id <= $1, owner_id LIMIT $2`,
+			[after, limit],
+		);
+		const owners = rows.map((row) => row.owner_id);
+		if (owners.length > 0) await this.ctx.storage.put("waitingAfter", owners.at(-1));
+		return owners;
+	}
+
+	/** When the earliest command still waiting is due: one that is claimed, or put off, only once that is over. */
+	protected async waitingDueAt(): Promise<number | null> {
+		const rows = await this.#acrossOwners<{ at: Date | null }>("SELECT min(greatest(available_at, claimed_until)) AS at FROM pim_app.command_inbox");
+		return rows[0]?.at?.getTime() ?? null;
+	}
+
+	/** A read across owners, under the `pim.scope = 'all'` admission. */
+	async #acrossOwners<T extends Record<string, unknown>>(query: string, values: unknown[] = []): Promise<T[]> {
 		const client = await workerPool(this.env, { name: "maintenance" }).connect();
 		try {
 			await client.query("BEGIN");
 			await client.query("SELECT set_config('pim.scope', 'all', true)");
-			const { rows } = await client.query<{ owner_id: string }>("SELECT DISTINCT owner_id FROM pim_app.command_inbox ORDER BY owner_id LIMIT 500");
+			const { rows } = await client.query<T>(query, values);
 			await client.query("COMMIT");
-			return rows.map((row) => row.owner_id);
+			return rows;
 		} catch (error) {
 			await client.query("ROLLBACK").catch(() => undefined);
 			throw error;
@@ -151,6 +178,10 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 			await wakeRunner(this.env);
 			return;
 		}
+		await this.#wakeShards(owners);
+	}
+
+	async #wakeShards(owners: readonly string[]): Promise<void> {
 		for (let at = 0; at < owners.length; at += 8) await Promise.all(owners.slice(at, at + 8).map((ownerId) => wakeRunner(this.env, ownerId)));
 	}
 
